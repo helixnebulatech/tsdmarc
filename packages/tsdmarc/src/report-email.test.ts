@@ -7,6 +7,7 @@ import { readdirSync, readFileSync } from 'node:fs';
 import path from 'node:path';
 import { gzipSync } from 'node:zlib';
 
+import { zipSync } from 'fflate';
 import { afterEach, describe, expect, it } from 'vitest';
 
 import { createParserConfig, newSeenAggregateReportIds } from './config';
@@ -14,6 +15,8 @@ import {
   EmailTooLargeError,
   InvalidDMARCReport,
   InvalidFailureReport,
+  InvalidSMTPTLSReport,
+  MessageLimitExceeded,
   ParserError,
 } from './errors';
 import { DEBUG, captureLogs, type LogCapture } from './log';
@@ -363,6 +366,15 @@ const POISON_HEADER_EMAIL = new TextEncoder().encode(
 // Far past the (emulated) recursion limit wherever the message is
 // re-serialized; still parses in milliseconds.
 const POISON_NESTING_LEVELS = 400;
+/** Every structure limit of `checkMessageLimits()` off. */
+const NO_STRUCTURE_LIMITS = {
+  maxMimeParts: 0,
+  maxPartDepth: 0,
+  maxBoundaryTests: 0,
+  maxHeaderFieldLength: 0,
+  maxHeaderLines: 0,
+  maxAddressHeaderChars: 0,
+} as const;
 const SHALLOW_NESTING_LEVELS = 50;
 
 /** `levels` nested multipart/mixed parts around one text part. */
@@ -449,10 +461,36 @@ describe('TestParseReportEmail (11.1.0)', () => {
   });
 
   it('testDeeplyNestedMultipartRaisesParserError', async () => {
-    const deep = await parseReportEmail(
+    // The message limits reject this many multiparts before parsing.
+    const limited = await parseReportEmail(
       nestedMultipartEmail(POISON_NESTING_LEVELS),
       { offline: true },
     ).catch((caught: unknown) => caught);
+    expect(limited).toBeInstanceOf(InvalidDMARCReport);
+    expect((limited as Error).message).toContain('max_depth (100)');
+
+    // Without them, multiparts are walked, never serialized, so the nesting
+    // alone no longer reaches the recursion limit.
+    const unlimited = { offline: true, ...NO_STRUCTURE_LIMITS };
+    const walked = await parseReportEmail(
+      nestedMultipartEmail(POISON_NESTING_LEVELS),
+      unlimited,
+    ).catch((caught: unknown) => caught);
+    expect(walked).toBeInstanceOf(InvalidDMARCReport);
+    expect((walked as Error).message).toContain('is not a valid report');
+    // A failure report's sample is serialized, so the same nesting as its
+    // sample still reaches the recursion guard.
+    const sample = new TextDecoder().decode(
+      nestedMultipartEmail(POISON_NESTING_LEVELS),
+    );
+    const report =
+      'Subject: s\nContent-Type: multipart/report; boundary=r\n\n' +
+      '--r\nContent-Type: message/feedback-report\n\n' +
+      'Feedback-Type: auth-failure\n\n' +
+      `--r\nContent-Type: message/rfc822\n\n${sample}--r--\n`;
+    const deep = await parseReportEmail(report, unlimited).catch(
+      (caught: unknown) => caught,
+    );
     expect(deep).toBeInstanceOf(ParserError);
     expect((deep as Error).message).toContain('recursion');
 
@@ -737,60 +775,64 @@ describe('classifyParsedEmail', () => {
 });
 
 describe('deeply nested MIME parts (RecursionError like Python)', () => {
-  /** A message of `depth` nested multiparts (or message/rfc822 parts). */
-  const nested = (depth: number, kind: 'multipart' | 'rfc822'): string => {
-    const lines = [
-      'From: a@b.c',
-      'To: d@e.f',
-      'Subject: test',
-      'MIME-Version: 1.0',
-    ];
+  /** `depth` nested multiparts around a text part. */
+  const nested = (depth: number): string => {
+    let message = 'Subject: s\n';
     for (let level = 0; level < depth; level += 1) {
-      lines.push(
-        ...(kind === 'rfc822'
-          ? ['Content-Type: message/rfc822', '']
-          : [
-              `Content-Type: multipart/mixed; boundary="b${level}"`,
-              '',
-              `--b${level}`,
-            ]),
+      message += `Content-Type: multipart/mixed; boundary=b${level}\n\n--b${level}\n`;
+    }
+    message += 'Content-Type: text/plain\n\nx\n';
+    for (let level = depth - 1; level >= 0; level -= 1) {
+      message += `--b${level}--\n`;
+    }
+    return message;
+  };
+  /** A failure report whose message/rfc822 sample is `sample`. */
+  const failureReport = (sample: string): string =>
+    'Subject: s\nContent-Type: multipart/report; boundary=r\n\n' +
+    '--r\nContent-Type: message/feedback-report\n\n' +
+    'Feedback-Type: auth-failure\n\n' +
+    `--r\nContent-Type: message/rfc822\n\n${sample}--r--\n`;
+  const unlimited = { ...OFFLINE, ...NO_STRUCTURE_LIMITS };
+
+  // Measured with parsedmarc 11.3.0 on Python 3.14, called from a module's
+  // top level with check_message_limits() patched out: a sample of 246
+  // nested multiparts is serialized, 247 raise RecursionError from
+  // `str(payload_obj[0])`, which parse_report_email wraps in a ParserError
+  // (also through parse_report_file). Parts outside a sample are no longer
+  // serialized, so the nesting alone parses.
+  it('serializes a sample of 246 levels, and 247 raise a ParserError', async () => {
+    await expect(
+      parseReportEmail(failureReport(nested(STR_PART_MAX_NESTING)), unlimited),
+    ).rejects.toThrow("Missing value: 'source_ip'");
+    for (const parse of [
+      (text: string) => parseReportEmail(text, unlimited),
+      (text: string) =>
+        parseReportFile(new TextEncoder().encode(text), unlimited),
+    ]) {
+      const error = await parse(
+        failureReport(nested(STR_PART_MAX_NESTING + 1)),
+      ).then(
+        () => null,
+        (rejection: unknown) => rejection,
+      );
+      expect(error).toBeInstanceOf(ParserError);
+      expect((error as Error).message).toBe(
+        'Unable to parse message with subject "s": maximum recursion depth exceeded',
+      );
+      expect(((error as Error).cause as Error).name).toBe('RecursionError');
+    }
+  });
+
+  it('walks multipart and message/rfc822 chains without serializing them', async () => {
+    const rfc822 = `Subject: s\n${'Content-Type: message/rfc822\n\n'.repeat(400)}x: y\n\nz\n`;
+    for (const text of [nested(400), rfc822]) {
+      // oxlint-disable-next-line no-await-in-loop -- one after the other
+      await expect(parseReportEmail(text, unlimited)).rejects.toThrow(
+        'Message with subject "s" is not a valid report',
       );
     }
-    lines.push('Content-Type: text/plain', '', 'hello');
-    if (kind === 'multipart') {
-      for (let level = depth - 1; level >= 0; level -= 1) {
-        lines.push(`--b${level}--`);
-      }
-    }
-    return `${lines.join('\r\n')}\r\n`;
-  };
-
-  // Measured with parsedmarc on Python 3.14, called from a module's top
-  // level: 247 levels parse, 248 raise RecursionError from `str(part)` in
-  // parse_report_email, which 11.1.0 wraps in a ParserError (also through
-  // parse_report_file).
-  for (const kind of ['multipart', 'rfc822'] as const) {
-    it(`${kind}: 247 levels parse, 248 raise a ParserError`, async () => {
-      await expect(
-        parseReportEmail(nested(STR_PART_MAX_NESTING + 1, kind), OFFLINE),
-      ).rejects.toThrow('Message with subject "test" is not a valid report');
-      for (const parse of [
-        (text: string) => parseReportEmail(text, OFFLINE),
-        (text: string) =>
-          parseReportFile(new TextEncoder().encode(text), OFFLINE),
-      ]) {
-        const error = await parse(nested(STR_PART_MAX_NESTING + 2, kind)).then(
-          () => null,
-          (rejection: unknown) => rejection,
-        );
-        expect(error).toBeInstanceOf(ParserError);
-        expect((error as Error).message).toBe(
-          'Unable to parse message with subject "test": maximum recursion depth exceeded',
-        );
-        expect(((error as Error).cause as Error).name).toBe('RecursionError');
-      }
-    });
-  }
+  });
 });
 
 describe('email limits (not in parsedmarc)', () => {
@@ -801,10 +843,15 @@ describe('email limits (not in parsedmarc)', () => {
   const offline = (extra: Record<string, unknown> = {}) =>
     createParserConfig({ offline: true, alwaysUseLocalFiles: true, ...extra });
 
-  it('has 50 MiB and 10,000 MIME boundary lines as defaults', () => {
+  it("has 50 MiB and mailsuite's structure limits as defaults", () => {
     const config = createParserConfig();
     expect(config.maxEmailSize).toBe(50 * 1024 * 1024);
     expect(config.maxMimeParts).toBe(10_000);
+    expect(config.maxPartDepth).toBe(100);
+    expect(config.maxBoundaryTests).toBe(20_000_000);
+    expect(config.maxHeaderFieldLength).toBe(65_536);
+    expect(config.maxHeaderLines).toBe(100_000);
+    expect(config.maxAddressHeaderChars).toBe(262_144);
   });
 
   it('rejects an email over maxEmailSize before parsing it', async () => {
@@ -824,65 +871,85 @@ describe('email limits (not in parsedmarc)', () => {
   });
 
   it('counts the size of text in UTF-8 bytes, and of bytes as given', () => {
-    const limits = { maxEmailSize: 3, maxMimeParts: 0 };
+    const limits = { maxEmailSize: 3 };
     expect(() => checkEmailLimits('abc', limits)).not.toThrow();
     expect(() => checkEmailLimits('abé', limits)).toThrow(EmailTooLargeError);
     expect(() => checkEmailLimits(Uint8Array.of(1, 2, 3, 4), limits)).toThrow(
       'Email of 4 bytes exceeds the 3 byte size limit',
     );
     expect(() =>
-      checkEmailLimits('x'.repeat(100), { maxEmailSize: 0, maxMimeParts: 0 }),
+      checkEmailLimits('x'.repeat(100), { maxEmailSize: 0 }),
     ).not.toThrow();
   });
 
-  it('rejects an email with more MIME boundary lines than maxMimeParts', () => {
-    const body = (parts: number): string =>
-      `Content-Type: multipart/mixed; boundary=b\r\n\r\n${'--b\r\n\r\nx\r\n'.repeat(parts)}--b--\r\n`;
-    const limits = { maxEmailSize: 0, maxMimeParts: 10 };
-    // 9 parts and the closing line: 10 boundary lines.
-    expect(() => checkEmailLimits(body(9), limits)).not.toThrow();
-    expect(() => checkEmailLimits(body(10), limits)).toThrow(
-      new EmailTooLargeError(
-        'Email has more than 10 MIME boundary lines (max_mime_parts)',
-      ),
-    );
-    expect(() =>
-      checkEmailLimits(new TextEncoder().encode(body(10)), limits),
-    ).toThrow(EmailTooLargeError);
-    // A line starting with "--" at the very start counts too.
-    expect(() =>
-      checkEmailLimits('--a\n--b\n', { maxEmailSize: 0, maxMimeParts: 1 }),
-    ).toThrow(EmailTooLargeError);
+  it('no longer counts lines starting with -- before parsing', () => {
+    const body = `Content-Type: multipart/mixed; boundary=b\r\n\r\n${'--b\r\n\r\nx\r\n'.repeat(20)}--b--\r\n`;
+    expect(() => checkEmailLimits(body, { maxEmailSize: 0 })).not.toThrow();
   });
 
-  it('counts boundary lines that end in a lone CR, which the parser accepts', () => {
-    const limits = { maxEmailSize: 0, maxMimeParts: 10 };
-    const body = `a: b\n\n${'--b\r'.repeat(11)}`;
-    expect(() => checkEmailLimits(body, limits)).toThrow(EmailTooLargeError);
-    expect(() =>
-      checkEmailLimits(new TextEncoder().encode(body), limits),
-    ).toThrow(EmailTooLargeError);
+  it('rejects an email with more parts than maxMimeParts', async () => {
+    const body = (parts: number): string =>
+      `From: a@b\r\nSubject: x\r\nContent-Type: multipart/mixed; boundary=b\r\n\r\n${'--b\r\n\r\nx\r\n'.repeat(parts)}--b--\r\n`;
+    // The message and 9 parts.
+    await expect(
+      parseReportEmail(body(9), { config: offline({ maxMimeParts: 10 }) }),
+    ).rejects.toThrow('is not a valid report');
+    const error = await parseReportEmail(body(10), {
+      config: offline({ maxMimeParts: 10 }),
+    }).catch((caught: unknown) => caught);
+    expect(error).toBeInstanceOf(InvalidDMARCReport);
+    expect((error as Error).message).toBe(
+      'Message rejected: Message exceeds max_parts (10)',
+    );
+    expect((error as Error).cause).toBeInstanceOf(MessageLimitExceeded);
+    await expect(
+      parseReportEmail(new TextEncoder().encode(body(10)), {
+        config: offline({ maxMimeParts: 10 }),
+      }),
+    ).rejects.toThrow('Message rejected: Message exceeds max_parts (10)');
+  });
+
+  it('counts parts delimited by lone CRs', async () => {
+    const eml = `Subject: x\nContent-Type: multipart/mixed; boundary=b\n\n${'--b\r\rx\r'.repeat(11)}--b--\r`;
+    await expect(
+      parseReportEmail(eml, { config: offline({ maxMimeParts: 10 }) }),
+    ).rejects.toThrow('Message rejected: Message exceeds max_parts (10)');
   });
 
   it('counts the parts that need no boundary line', async () => {
     const eml = `From: a@b\r\nSubject: x\r\nContent-Type: message/delivery-status\r\n\r\n${'\n'.repeat(11)}`;
-    const error = await parseReportEmail(eml, {
-      config: offline({ maxMimeParts: 10 }),
-    }).catch((caught: unknown) => caught);
-    expect(error).toBeInstanceOf(EmailTooLargeError);
-    expect((error as Error).message).toBe(
-      'Email has more than 10 MIME parts (max_mime_parts)',
-    );
+    await expect(
+      parseReportEmail(eml, { config: offline({ maxMimeParts: 10 }) }),
+    ).rejects.toThrow('Message rejected: Message exceeds max_parts (10)');
   });
 
   it('limits header lines', async () => {
     const eml = `From: a@b\r\nSubject: x\r\n${'a: b\r\n'.repeat(10)}\r\nbody`;
     await expect(
-      parseReportEmail(eml, { config: offline({ maxHeaderLines: 10 }) }),
-    ).rejects.toThrow(EmailTooLargeError);
+      parseReportEmail(eml, { config: offline({ maxHeaderLines: 11 }) }),
+    ).rejects.toThrow(
+      new InvalidDMARCReport(
+        'Message rejected: Message exceeds max_header_lines (11)',
+      ),
+    );
     await expect(
       parseReportEmail(eml, { config: offline({ maxHeaderLines: 12 }) }),
     ).rejects.toThrow('is not a valid report');
+  });
+
+  it('runs without the structure limits when they are 0', async () => {
+    const eml = `From: a@b\r\nSubject: x\r\nContent-Type: message/delivery-status\r\n\r\n${'\n'.repeat(20_000)}`;
+    const noLimits = offline({
+      maxMimeParts: 0,
+      maxPartDepth: 0,
+      maxBoundaryTests: 0,
+      maxHeaderFieldLength: 0,
+      maxHeaderLines: 0,
+      maxAddressHeaderChars: 0,
+    });
+    await expect(parseReportEmail(eml, { config: noLimits })).rejects.toThrow(
+      'is not a valid report',
+    );
   });
 
   it('applies the limits to the sample of a failure report', async () => {
@@ -896,9 +963,14 @@ describe('email limits (not in parsedmarc)', () => {
       'Content-Type: multipart/report; boundary=B\n\n' +
       `--B\nContent-Type: message/feedback-report\n\n${report}\n` +
       `--B\nContent-Type: text/rfc822-headers\n\n${sample}\n--B--\n`;
-    await expect(
-      parseReportEmail(eml, { config: offline({ maxMimeParts: 20 }) }),
-    ).rejects.toThrow('more than 20 MIME parts');
+    const error = await parseReportEmail(eml, {
+      config: offline({ maxMimeParts: 20 }),
+    }).catch((caught: unknown) => caught);
+    expect(error).toBeInstanceOf(InvalidFailureReport);
+    expect((error as Error).message).toBe(
+      'Message with subject "x" is not a valid failure DMARC report: ' +
+        'Sample message rejected: Message exceeds max_parts (20)',
+    );
   });
 
   it('counts the parts of a base64 failure sample and of delivery-status blocks', async () => {
@@ -919,7 +991,7 @@ describe('email limits (not in parsedmarc)', () => {
       // oxlint-disable-next-line no-await-in-loop -- one after the other
       await expect(
         parseReportEmail(eml, { config: offline() }),
-      ).rejects.toThrow('more than 10000 MIME parts (max_mime_parts)');
+      ).rejects.toThrow('Message exceeds max_parts (10000)');
     }
     expect(cpuMsSince(start)).toBeLessThan(5000);
   });
@@ -965,7 +1037,10 @@ describe('email limits (not in parsedmarc)', () => {
     const error = await parseReportEmail(eml, { config: offline() }).catch(
       (caught: unknown) => caught,
     );
-    expect(error).toBeInstanceOf(EmailTooLargeError);
+    expect(error).toBeInstanceOf(InvalidDMARCReport);
+    expect((error as Error).message).toBe(
+      'Message rejected: Message exceeds max_parts (10000)',
+    );
     expect(cpuMsSince(start)).toBeLessThan(5000);
   });
 });
@@ -991,5 +1066,353 @@ describe('log lines with untrusted values (not in parsedmarc)', () => {
     } finally {
       capture.restore();
     }
+  });
+});
+
+// Ports of parsedmarc 11.2.2/11.3.0's tests of parse_report_email().
+describe('parse_report_email (parsedmarc 11.3.0)', () => {
+  const AGGREGATE_XML = readFileSync(
+    path.join(
+      SAMPLES_DIR,
+      'aggregate',
+      '!example.com!1538204542!1538463818.xml',
+    ),
+    'utf8',
+  );
+  const base64Lines = (data: Uint8Array): string =>
+    (
+      Buffer.from(data)
+        .toString('base64')
+        .match(/.{1,76}/gu) ?? []
+    ).join('\n');
+  /** Like MIMEMultipart with one base64 MIMEApplication attachment. */
+  const withAttachment = (
+    subject: string,
+    contentType: string,
+    data: Uint8Array,
+  ): string =>
+    `From: dmarc@example.com\nTo: postmaster@example.com\nSubject: ${subject}\n` +
+    'Date: Thu, 1 Jan 2024 00:00:00 +0000\nMIME-Version: 1.0\n' +
+    'Content-Type: multipart/mixed; boundary="===b"\n\n' +
+    `--===b\nContent-Type: ${contentType}\nMIME-Version: 1.0\n` +
+    'Content-Transfer-Encoding: base64\n' +
+    'Content-Disposition: attachment; filename="r.gz"\n\n' +
+    `${base64Lines(data)}\n--===b--\n`;
+
+  it('testOverlongDateHeaderIsInvalidDMARCReport', async () => {
+    const eml = `From: a@b.c\nDate: ${'1'.repeat(200)}\nSubject: x\n\nbody`;
+    const error = await parseReportEmail(eml, OFFLINE).catch(
+      (caught: unknown) => caught,
+    );
+    expect(error).toBeInstanceOf(InvalidDMARCReport);
+    expect((error as Error).message).toContain('Date header');
+  });
+
+  it('names a Date header that is not a date', async () => {
+    const eml = 'From: a@b.c\nDate: not-a-real-date\nSubject: x\n\nbody';
+    const error = await parseReportEmail(eml, OFFLINE).catch(
+      (caught: unknown) => caught,
+    );
+    expect(error).toBeInstanceOf(InvalidDMARCReport);
+    expect((error as Error).message).toBe(
+      'Invalid Date header: Unknown string format: not-a-real-date',
+    );
+  });
+
+  it('testInvalidAttachmentRaisesInvalidDMARCReport', async () => {
+    // parsedmarc's test uses a date range of 4,000 years, which the
+    // aggregate parser rejects since 11.3.0; any invalid report does here.
+    const invalidXml = AGGREGATE_XML.replace(
+      /<policy_published>[\s\S]*<\/policy_published>/u,
+      '',
+    );
+    expect(invalidXml).not.toBe(AGGREGATE_XML);
+    const error = await parseReportEmail(
+      withAttachment('bad', 'application/gzip', gzipSync(invalidXml)),
+      OFFLINE,
+    ).catch((caught: unknown) => caught);
+    expect(error).toBeInstanceOf(InvalidDMARCReport);
+    expect((error as Error).message).toMatch(
+      /^Message with subject "bad" is not a valid DMARC report: /u,
+    );
+  });
+
+  it('raises InvalidSMTPTLSReport for an invalid SMTP TLS attachment', async () => {
+    const json = new TextEncoder().encode('{"organization-name": "x"}');
+    for (const [subject, contentType, data] of [
+      ['bad tls', 'application/tlsrpt+gzip', gzipSync(json)],
+      ['bad tls generic', 'application/octet-stream', json],
+    ] as const) {
+      // oxlint-disable-next-line no-await-in-loop -- one after the other
+      const error = await parseReportEmail(
+        withAttachment(subject, contentType, data),
+        OFFLINE,
+      ).catch((caught: unknown) => caught);
+      expect(error).toBeInstanceOf(InvalidSMTPTLSReport);
+      expect((error as Error).message).toMatch(
+        new RegExp(
+          `^Message with subject "${subject}" is not a valid SMTP TLS report: `,
+          'u',
+        ),
+      );
+    }
+  });
+
+  describe('TestMessageStructureLimits', () => {
+    const HEAD =
+      'From: sender@example.net\r\nTo: dmarc@example.com\r\nSubject: x\r\n' +
+      'Date: Thu, 1 Jan 2026 00:00:00 +0000\r\nMIME-Version: 1.0\r\n';
+    const rejectedQuickly = async (data: string): Promise<void> => {
+      const start = cpuStart();
+      const error = await parseReportEmail(
+        new TextEncoder().encode(data),
+        OFFLINE,
+      ).catch((caught: unknown) => caught);
+      expect(error).toBeInstanceOf(InvalidDMARCReport);
+      expect((error as Error).message).toContain('Message rejected');
+      expect(cpuMsSince(start)).toBeLessThan(4000);
+    };
+
+    it('test_blank_lines_after_delivery_status_part', async () => {
+      await rejectedQuickly(
+        `${HEAD}Content-Type: message/delivery-status\r\n\r\n${'\n'.repeat(512 * 1024)}`,
+      );
+    });
+
+    it('test_address_group_with_many_members', async () => {
+      const group = `g:${Array.from({ length: 250_000 }, () => 'a@x').join(',')};`;
+      await rejectedQuickly(
+        `From: a@b\r\nTo: ${group}\r\nSubject: s\r\n\r\nbody\r\n`,
+      );
+    });
+
+    it('test_nested_multiparts', async () => {
+      const depth = 900;
+      let nested = '';
+      for (let index = 0; index < depth; index += 1) {
+        nested += `Content-Type: multipart/mixed; boundary=b${index}\n\n--b${index}\n`;
+      }
+      const inner = `Content-Type: multipart/mixed; boundary=L\n\n${'--L\n\nx\n'.repeat(30_000)}--L--\n`;
+      let close = '';
+      for (let index = depth - 1; index >= 0; index -= 1) {
+        close += `--b${index}--\n`;
+      }
+      await rejectedQuickly(HEAD + nested + inner + close);
+    });
+
+    it('test_header_flood', async () => {
+      await rejectedQuickly(
+        `${HEAD}${'X-A: b\r\n'.repeat((4 * 1024 * 1024) / 8)}\r\nbody\r\n`,
+      );
+    });
+
+    it('test_normal_message_is_not_rejected', async () => {
+      const error = await parseReportEmail(
+        new TextEncoder().encode(`${HEAD}\r\nhello\r\n`),
+        OFFLINE,
+      ).catch((caught: unknown) => caught);
+      expect(error).toBeInstanceOf(InvalidDMARCReport);
+      expect((error as Error).message).not.toContain('Message rejected');
+    });
+  });
+
+  describe('TestReportEmailSerializesEachPartOnce', () => {
+    const HEAD =
+      'From: a@example.com\nTo: b@example.com\n' +
+      'Subject: Report Domain: example.com\n' +
+      'Date: Mon, 9 Nov 2026 00:00:00 +0000\nMIME-Version: 1.0\n';
+    const MIB = 1024 * 1024;
+    const assertQuick = async (message: string): Promise<void> => {
+      const start = cpuStart();
+      await expect(parseReportEmail(message, OFFLINE)).rejects.toThrow(
+        InvalidDMARCReport,
+      );
+      expect(cpuMsSince(start)).toBeLessThan(6000);
+    };
+
+    it('test_nested_multiparts_around_a_large_leaf', async () => {
+      let message = `${HEAD}Content-Type: multipart/mixed; boundary="b0"\n\n`;
+      for (let index = 1; index < 98; index += 1) {
+        message += `--b${index - 1}\nContent-Type: multipart/mixed; boundary="b${index}"\n\n`;
+      }
+      message += `--b97\nContent-Type: text/plain\n\n${'x'.repeat(20 * MIB)}`;
+      await assertQuick(`${message}\n--b97--\n`);
+    });
+
+    it('test_chain_of_rfc822_messages_around_a_large_leaf', async () => {
+      await assertQuick(
+        `${HEAD}Content-Type: message/rfc822\n\n${'Subject: s\nContent-Type: message/rfc822\n\n'.repeat(97)}Subject: s\nContent-Type: text/plain\n\n${'x'.repeat(10 * MIB)}\n`,
+      );
+    });
+
+    it('test_chain_of_feedback_report_parts_around_a_large_leaf', async () => {
+      await assertQuick(
+        `${HEAD}Content-Type: message/feedback-report\n\n${'Subject: s\nContent-Type: message/feedback-report\n\n'.repeat(97)}Subject: s\nContent-Type: text/plain\n\n${'x'.repeat(10 * MIB)}\n`,
+      );
+    });
+
+    it('test_a_message_inside_the_sample_does_not_replace_it', async () => {
+      const message =
+        `${HEAD}Content-Type: multipart/report; report-type=feedback-report; boundary="r"\n\n` +
+        '--r\nContent-Type: message/feedback-report\n\n' +
+        'Feedback-Type: auth-failure\nUser-Agent: test/1.0\nVersion: 1\n' +
+        'Original-Mail-From: user@example.com\n' +
+        'Arrival-Date: Mon, 01 Jan 2024 00:00:00 +0000\n' +
+        'Source-IP: 192.0.2.1\nReported-Domain: example.com\n' +
+        'Authentication-Results: mx; dmarc=fail\n\n' +
+        '--r\nContent-Type: message/rfc822\n\n' +
+        'From: spoofer@example.com\nTo: victim@example.org\nSubject: outer\n' +
+        'MIME-Version: 1.0\nContent-Type: multipart/mixed; boundary="s"\n\n' +
+        '--s\nContent-Type: text/plain\n\nhello\n' +
+        '--s\nContent-Type: message/rfc822\n\n' +
+        'From: other@example.net\nSubject: inner\n\nforwarded\n' +
+        '--s--\n--r--\n';
+      const parsed = await parseReportEmail(message, OFFLINE);
+      expect(parsed.reportType).toBe('failure');
+      expect((parsed.report as FailureReport).parsedSample.subject).toBe(
+        'outer',
+      );
+    });
+  });
+
+  describe('TestFailureReportPartPrecedence', () => {
+    const HEAD =
+      'From: a@example.net\nTo: b@example.com\nSubject: fail\n' +
+      'Date: Mon, 9 Nov 2026 00:00:00 +0000\nMIME-Version: 1.0\n' +
+      'Content-Type: multipart/report; report-type=feedback-report; boundary="r"\n\n';
+    const LEGACY =
+      '--r\nContent-Type: text/plain\n\n' +
+      'A message claiming to be from you has failed the published DMARC ' +
+      'policy for your domain.\n\n  Sender Domain: example.com\n' +
+      '  Sender IP Address: 192.0.2.9\n' +
+      '  Received Date: Mon, 9 Nov 2026 00:00:00 +0000\n' +
+      '  SPF Alignment: no\n  DKIM Alignment: no\n' +
+      '  DMARC Results: None, Accept\n\ndetected.\n\n' +
+      'From: x@example.com\nSubject: legacy\n\n';
+    const FEEDBACK =
+      '--r\nContent-Type: message/feedback-report\n\n' +
+      'Feedback-Type: auth-failure\nVersion: 1\nAuth-Failure: dmarc\n' +
+      'Source-IP: 192.0.2.1\nReported-Domain: example.com\n' +
+      'Arrival-Date: Mon, 9 Nov 2026 00:00:00 +0000\n\n';
+    const SAMPLE =
+      '--r\nContent-Type: message/rfc822\n\nFrom: x@example.com\n' +
+      'To: y@example.org\nSubject: arfsample\n' +
+      'Date: Mon, 9 Nov 2026 00:00:00 +0000\n\nbody\n\n';
+    const AGGREGATE_SAMPLE = readFileSync(
+      path.join(
+        SAMPLES_DIR,
+        'aggregate',
+        'example.net!example.com!1529366400!1529452799.xml',
+      ),
+    );
+
+    const parse = async (body: string): Promise<FailureReport> => {
+      const parsed = await parseReportEmail(`${HEAD}${body}--r--\n`, OFFLINE);
+      expect(parsed.reportType).toBe('failure');
+      return parsed.report as FailureReport;
+    };
+    const assertArf = (report: FailureReport): void => {
+      expect(report.source.ipAddress).toBe('192.0.2.1');
+      expect(report.parsedSample.subject).toBe('arfsample');
+    };
+    const gzippedAggregateAttachment = (): string =>
+      'Content-Type: application/gzip\nContent-Transfer-Encoding: base64\n' +
+      `Content-Disposition: attachment; filename=a.gz\n\n${base64Lines(gzipSync(AGGREGATE_SAMPLE))}\n`;
+    const sampleWith = (boundary: string, extra: string): string =>
+      '--r\nContent-Type: message/rfc822\n\nFrom: x@example.com\n' +
+      'To: y@example.org\nSubject: arfsample\n' +
+      'Date: Mon, 9 Nov 2026 00:00:00 +0000\nMIME-Version: 1.0\n' +
+      `Content-Type: multipart/mixed; boundary="${boundary}"\n\n` +
+      `--${boundary}\nContent-Type: text/plain\n\nhello\n\n` +
+      `${extra}--${boundary}--\n\n`;
+
+    it('test_arf_after_a_legacy_text_part_wins', async () => {
+      assertArf(await parse(LEGACY + FEEDBACK + SAMPLE));
+    });
+
+    it('test_arf_before_a_legacy_text_part_wins', async () => {
+      assertArf(await parse(FEEDBACK + SAMPLE + LEGACY));
+    });
+
+    it('test_attachments_inside_the_sample_are_not_reports', async () => {
+      const zipped = zipSync({
+        'invoice.html': new TextEncoder().encode(
+          '<html><body>pay</body></html>',
+        ),
+      });
+      const encode = (text: string): Uint8Array =>
+        new TextEncoder().encode(text);
+      const cases: [string, Uint8Array][] = [
+        ['image/svg+xml', encode('<svg xmlns="http://www.w3.org/2000/svg"/>')],
+        ['application/zip', zipped],
+        ['application/json', encode('{"a": 1}')],
+        ['application/gzip', gzipSync(AGGREGATE_SAMPLE)],
+        [
+          'application/tlsrpt+json',
+          readFileSync(path.join(SAMPLES_DIR, 'smtp_tls', 'smtp_tls.json')),
+        ],
+        ['application/pdf', encode('%PDF-1.4 x')],
+      ];
+      for (const [contentType, data] of cases) {
+        const sample =
+          '--r\nContent-Type: message/rfc822\n\nFrom: x@example.com\n' +
+          'To: y@example.org\nSubject: arfsample\n' +
+          'Date: Mon, 9 Nov 2026 00:00:00 +0000\nMIME-Version: 1.0\n' +
+          'Content-Type: multipart/mixed; boundary="s"\n\n' +
+          '--s\nContent-Type: text/plain\n\nhello\n\n' +
+          `--s\nContent-Type: ${contentType}\n` +
+          'Content-Transfer-Encoding: base64\n' +
+          'Content-Disposition: attachment; filename=a\n\n' +
+          `${base64Lines(data)}\n--s--\n\n`;
+        // oxlint-disable-next-line no-await-in-loop -- one after the other
+        const report = await parse(FEEDBACK + sample);
+        assertArf(report);
+        expect(report.sample).toContain(contentType);
+      }
+    });
+
+    it('test_legacy_text_then_a_feedback_part_without_its_sample_is_invalid', async () => {
+      for (const body of [LEGACY + FEEDBACK, LEGACY + SAMPLE + FEEDBACK]) {
+        // oxlint-disable-next-line no-await-in-loop -- one after the other
+        await expect(
+          parseReportEmail(`${HEAD}${body}--r--\n`, OFFLINE),
+        ).rejects.toThrow(InvalidDMARCReport);
+      }
+    });
+
+    it('test_parts_inside_a_later_sample_candidate_are_not_reports', async () => {
+      const attachment = `--s\n${gzippedAggregateAttachment()}`;
+      const headers =
+        '--r\nContent-Type: text/rfc822-headers\n\nFrom: x@example.com\n' +
+        'To: y@example.org\nSubject: arfsample\n\n';
+      for (const body of [
+        headers + sampleWith('s', attachment),
+        sampleWith('q', '') + sampleWith('s', attachment),
+      ]) {
+        // oxlint-disable-next-line no-await-in-loop -- one after the other
+        const report = await parse(FEEDBACK + body);
+        expect(report.source.ipAddress).toBe('192.0.2.1');
+      }
+    });
+
+    it('test_a_report_beside_the_sample_is_still_read', async () => {
+      const body = `${FEEDBACK}${sampleWith('q', '')}--r\n${gzippedAggregateAttachment()}`;
+      const parsed = await parseReportEmail(`${HEAD}${body}--r--\n`, OFFLINE);
+      expect(parsed.reportType).toBe('aggregate');
+    });
+
+    it('test_legacy_text_inside_the_sample_is_ignored', async () => {
+      const sample =
+        '--r\nContent-Type: message/rfc822\n\nFrom: x@example.com\n' +
+        'To: y@example.org\nSubject: arfsample\n' +
+        'Date: Mon, 9 Nov 2026 00:00:00 +0000\nMIME-Version: 1.0\n' +
+        'Content-Type: multipart/mixed; boundary="s"\n\n' +
+        '--s\nContent-Type: text/plain\n\n' +
+        'A message claiming to be from you has failed\n' +
+        '  Sender IP Address: 203.0.113.66\n' +
+        '  Received Date: Mon, 9 Nov 2026 00:00:00 +0000\ndetected.\n' +
+        'From: forged@example.com\nSubject: injected\n\n--s--\n\n';
+      assertArf(await parse(FEEDBACK + sample));
+    });
   });
 });

@@ -1,0 +1,26 @@
+From: a@example.com
+To: b@example.com
+Subject: =?utf-8?q?caf=C3=A9?= =?utf-8?q?_au_lait?=
+X-Unknown-Charset: =?x-unknown?q?abc?= tail
+X-Bad-Base64: =?utf-8?b?#####?=
+X-Bad-Bytes: =?utf-8?q?=FF=FE?= rest
+X-Language: =?utf-8*en?q?caf=C3=A9?=
+X-Literal: Café =?utf-8?q?cr=C3=A8me?= brûlée
+X-Spaces: =?utf-8?q?a?=   =?utf-8?q?b?= ,  =?utf-8?q?c?=
+X-Repeat: =?utf-8?q?one?=
+X-Repeat: =?bogus?q?two?=
+X-Not-Encoded: =?utf-8?x?abc?= and =?only-two?=
+MIME-Version: 1.0
+Content-Type: multipart/mixed; boundary=b
+
+--b
+Content-Type: text/plain
+X-Part: =?nope?b?YWJj?=
+
+body
+--b
+Content-Type: text/plain; name==?nope?q?file.txt?=
+Content-Disposition: attachment; filename==?nope?q?file.txt?=
+
+attached
+--b--

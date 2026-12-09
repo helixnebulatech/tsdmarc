@@ -1,4 +1,4 @@
-// Port of mail-parser 4.8.0 `mailparser/addresses.py`: structural address
+// Port of mail-parser 4.9.0 `mailparser/addresses.py`: structural address
 // recovery for RFC 5322 / RFC 6532 header values, plus `get_addresses()`.
 //
 // Inputs here are always well-formed strings (the message was decoded from

@@ -1,10 +1,8 @@
 // The feed parser's nesting limit and boundary matching, against Python's
-// email.message_from_string() and mail-parser 4.8.0 (Python 3.14 venv).
+// email.message_from_string() and mail-parser 4.9.0 (Python 3.14 venv).
 
 import { describe, expect, it } from 'vitest';
 
-import { DEFAULT_EMAIL_LIMITS } from '../../config';
-import { EmailTooLargeError } from '../../errors';
 import { MAIL_PARSER_MAX_NESTING, MailParser } from '../mailparser/core';
 import {
   MailParserError,
@@ -183,64 +181,35 @@ describe('generator errors', () => {
 
 describe('encoded-word charsets', () => {
   it.each(['ut\0f-8', 'utf-8\0', '\0'])(
-    'raises ValueError for a NUL in the charset name (%j), like Python',
+    'keeps a header whose charset name has a NUL (%j) literal, like mail-parser 4.9',
     charset => {
       // Python: bytes.decode() rejects the codec name with
-      // ValueError('embedded null character') before mail-parser's
-      // LookupError fallback, so parse_from_string() fails.
-      const text = `From: a@b.c\nSubject: =?${charset}?q?abc?= tail\n\nbody\n`;
-      expect(() => MailParser.fromString(text)).toThrow(
-        'embedded null character',
+      // ValueError('embedded null character'); mail-parser 4.9.0 keeps the
+      // whole value and records the defect (4.8.0 failed the parse).
+      const subject = `=?${charset}?q?abc?= tail`;
+      const parser = MailParser.fromString(
+        `From: a@b.c\nSubject: ${subject}\n\nbody\n`,
       );
+      expect(parser.headers.Subject).toBe(subject);
+      expect(parser.mail.header_decoding_defects).toEqual([
+        {
+          reason: 'invalid-encoded-word',
+          raw: subject,
+          header: 'subject',
+          occurrence: 0,
+          part: 0,
+          recovered: true,
+        },
+      ]);
+      expect(parser.mail.defects).toEqual([
+        {
+          'header-decoding': [
+            `HeaderDecodeDefect: part 0, subject[0]: invalid-encoded-word: ValueError; raw='${subject.replace('\0', '\\x00')}'`,
+          ],
+        },
+      ]);
     },
   );
-});
-
-describe('structure limits (not in Python)', () => {
-  const parse = (text: string, limits = {}) =>
-    messageFromString(text, MESSAGE_FROM_STRING_MAX_NESTING, {
-      ...DEFAULT_EMAIL_LIMITS,
-      ...limits,
-    });
-  const DSN = 'Content-Type: message/delivery-status\n\n';
-
-  it('counts the blank lines of a message/delivery-status as parts', () => {
-    // Each one makes a Message: 20 MiB of them exhausted a 2 GiB heap.
-    expect(() => parse(`${DSN}${'\n'.repeat(1_000_000)}`)).toThrow(
-      new EmailTooLargeError(
-        'Email has more than 10000 MIME parts (max_mime_parts)',
-      ),
-    );
-  });
-
-  it('counts multipart parts delimited by lone CRs', () => {
-    const text = `Content-Type: multipart/mixed; boundary=x\n\n${'--x\ra: b\r\rc\r'.repeat(20_000)}--x--\r`;
-    expect(() => parse(text)).toThrow(EmailTooLargeError);
-  });
-
-  it('counts header lines, whatever they turn into', () => {
-    for (const line of ['a:\n', ':\n', ' \n', 'a: b\n c\n']) {
-      expect(() => parse(`${line.repeat(100_001)}\nbody\n`)).toThrow(
-        new EmailTooLargeError(
-          'Email has more than 100000 header lines (max_header_lines)',
-        ),
-      );
-    }
-  });
-
-  it('parses up to the limits, and without them when they are 0', () => {
-    const blanks = 5000;
-    expect(parse(`${DSN}${'\n'.repeat(blanks)}`).getPayload()).toHaveLength(
-      blanks,
-    );
-    const noLimits = { maxMimeParts: 0, maxHeaderLines: 0 };
-    expect(
-      parse(`${DSN}${'\n'.repeat(20_000)}`, noLimits).getPayload(),
-    ).toHaveLength(20_000);
-    expect(
-      parse(`${'a: b\n'.repeat(200_000)}\nbody\n`, noLimits).getPayload(),
-    ).toBe('body\n');
-  });
 });
 
 describe('large inputs', () => {
@@ -273,10 +242,7 @@ describe('large inputs', () => {
     const depth = 900;
     const blanks = 300_000;
     const text = `${'Content-Type: message/rfc822\n\n'.repeat(depth)}Content-Type: message/delivery-status\n\n${'\n'.repeat(blanks)}`;
-    const message = messageFromString(text, depth + 1, {
-      ...DEFAULT_EMAIL_LIMITS,
-      maxMimeParts: 0,
-    });
+    const message = messageFromString(text, depth + 1);
     const start = process.cpuUsage();
     let count = 0;
     for (const _part of message.walk()) {

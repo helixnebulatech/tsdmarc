@@ -20,6 +20,8 @@ import {
   emailTooLargeError,
   InvalidDMARCReport,
   InvalidFailureReport,
+  InvalidSMTPTLSReport,
+  MessageLimitExceeded,
   ParserError,
 } from './errors';
 import { extractReport, MAX_DECOMPRESSED_REPORT_SIZE } from './extract';
@@ -32,6 +34,7 @@ import {
   noAttribute,
   PyIndexError,
 } from './internal/py';
+import { isValueOrOverflowError } from './internal/value-error';
 import { logger } from './log';
 import { parseSmtpTlsReportJson } from './smtp-tls';
 import type {
@@ -44,18 +47,17 @@ import type {
 import { PyDateTime } from './utils/datetime';
 import { convertOutlookMsg, isOutlookMsg } from './utils/email';
 import { MailParser } from './utils/mailparser/core';
+import {
+  messageLimitsFromConfig,
+  parseWithinMessageLimits,
+} from './utils/message-limits';
 import { a2bQp, b64decode, BinasciiError } from './utils/py-binascii';
 import { LookupError, pyDecode, pyEncode } from './utils/py-codecs';
 import {
   MissingHeaderBodySeparatorDefect,
   RecursionError,
 } from './utils/py-email/errors';
-import { FlattenCache } from './utils/py-email/generator';
 import { Message } from './utils/py-email/message';
-import {
-  MESSAGE_FROM_STRING_MAX_NESTING,
-  messageFromString,
-} from './utils/py-email/parser';
 import { pyLStrip, pyRStrip, pyStrip } from './utils/py-str';
 import { pyStr } from './utils/python';
 import { sanitizeForLog } from './utils/sanitize';
@@ -183,24 +185,45 @@ function containerHeights(root: Message): Map<Message, number> {
   return heights;
 }
 
+// oxlint-disable-next-line no-control-regex -- the whole Latin-1 range
+const BEYOND_LATIN_1 = /[^\u0000-\u00ff]/u;
+
 /**
- * Python's `str(value)` of a `get_payload()` item. `flattened` is shared
- * by the whole walk (nothing modifies the parts meanwhile): the first part
- * of every multipart is flattened once instead of once per ancestor. Each
- * item is asked for once, and reading it leaves a flat copy behind it, so
- * its text is dropped from the cache here.
+ * The text the walk serializes from its parts (a failure report's
+ * feedback part and sample), against `maxExpandedEmailSize` (not in
+ * parsedmarc). Text with a character outside Latin-1 takes two bytes per
+ * character in the engine, so its characters count twice.
  */
+class RenderedText {
+  private readonly limit: number;
+  private total = 0;
+
+  constructor(limit: number) {
+    this.limit = limit;
+  }
+
+  add(text: string): void {
+    this.total += BEYOND_LATIN_1.test(text) ? 2 * text.length : text.length;
+    if (this.limit > 0 && this.total > this.limit) {
+      throw new EmailTooLargeError(
+        `Flattening the email's nested parts exceeds the ${this.limit} character limit (max_expanded_email_size)`,
+      );
+    }
+  }
+}
+
+/** Python's `str(value)` of a `get_payload()` item. */
 function payloadText(
   value: string | Message | null | undefined,
   heights: Map<Message, number>,
-  flattened: FlattenCache,
+  rendered: RenderedText,
 ): string {
   if (value instanceof Message) {
     if ((heights.get(value) ?? 0) > STR_PART_MAX_NESTING) {
       throw new RecursionError();
     }
-    const text = value.asString(flattened);
-    flattened.delete(value);
+    const text = value.asString();
+    rendered.add(text);
     return text;
   }
   return pyStr(value);
@@ -277,66 +300,22 @@ export function emailByteLength(input: string | Uint8Array): number {
     : input.byteLength;
 }
 
-const DASH = 0x2d;
-const LINE_FEED = 0x0a;
-const CARRIAGE_RETURN = 0x0d;
-const LINE_STARTS_WITH_DASHES = /(?:\r\n?|\n)--/gu;
-
-/**
- * Lines starting with `--` (every MIME boundary line does), counting up to
- * `stopAfter + 1`. The parser also ends a line at a lone CR.
- */
-function countBoundaryLines(
-  input: string | Uint8Array,
-  stopAfter: number,
-): number {
-  let count = 0;
-  if (typeof input === 'string') {
-    count = input.startsWith('--') ? 1 : 0;
-    LINE_STARTS_WITH_DASHES.lastIndex = 0;
-    while (count <= stopAfter && LINE_STARTS_WITH_DASHES.test(input)) {
-      count += 1;
-    }
-    return count;
-  }
-  let atLineStart = true;
-  for (let index = 0; index < input.length - 1; index += 1) {
-    const byte = input[index];
-    if (atLineStart && byte === DASH && input[index + 1] === DASH) {
-      count += 1;
-      if (count > stopAfter) {
-        return count;
-      }
-    }
-    atLineStart = byte === LINE_FEED || byte === CARRIAGE_RETURN;
-  }
-  return count;
-}
-
 /**
  * Throw {@link EmailTooLargeError} when an email is over the config's
- * `maxEmailSize` bytes or has more than `maxMimeParts` MIME boundary
- * lines. Both checks are linear and run before any parsing; the parser then
- * counts the parts that need no boundary line, see `messageFromString()`.
+ * `maxEmailSize` bytes (not in parsedmarc). The check is linear and runs
+ * before any parsing; the structure limits (`maxMimeParts` and the others)
+ * are checked by `checkMessageLimits()` while parsing, as parsedmarc does.
  */
 export function checkEmailLimits(
   input: string | Uint8Array,
-  config: Pick<ParserConfig, 'maxEmailSize' | 'maxMimeParts'>,
+  config: Pick<ParserConfig, 'maxEmailSize'>,
 ): void {
-  const { maxEmailSize, maxMimeParts } = config;
+  const { maxEmailSize } = config;
   if (maxEmailSize > 0) {
     const size = emailByteLength(input);
     if (size > maxEmailSize) {
       throw emailTooLargeError(size, maxEmailSize);
     }
-  }
-  if (
-    maxMimeParts > 0 &&
-    countBoundaryLines(input, maxMimeParts) > maxMimeParts
-  ) {
-    throw new EmailTooLargeError(
-      `Email has more than ${maxMimeParts} MIME boundary lines (max_mime_parts)`,
-    );
   }
 }
 
@@ -369,7 +348,14 @@ async function readInput(
   } else {
     text = decodeUtf8(input, 'replace');
   }
-  const headers = MailParser.fromString(text, config).headers as Record<
+  // Reject a message whose structure makes parsing slow before any parser
+  // builds its tree (GHSA-qcc2-4x3v-v4g7). The message parsed here is what
+  // `email.message_from_string()` returns, so the walk uses it.
+  const message = parseWithinMessageLimits(
+    text,
+    messageLimitsFromConfig(config),
+  );
+  const headers = MailParser.fromString(text).headers as Record<
     string,
     unknown
   >;
@@ -379,16 +365,20 @@ async function readInput(
     if (typeof value !== 'string') {
       throw noAttribute(value, 'replace');
     }
-    msgDate = humanTimestampToDatetime(value);
+    try {
+      msgDate = humanTimestampToDatetime(value);
+    } catch (error) {
+      if (!isValueOrOverflowError(error)) {
+        throw error;
+      }
+      throw new InvalidDMARCReport(
+        `Invalid Date header: ${sanitizeForLog(errorText(error))}`,
+        { cause: error },
+      );
+    }
   }
   const date = formatDatetime(msgDate);
-  return {
-    text,
-    headers,
-    msgDate,
-    date,
-    message: messageFromString(text, MESSAGE_FROM_STRING_MAX_NESTING, config),
-  };
+  return { text, headers, msgDate, date, message };
 }
 
 /**
@@ -460,13 +450,16 @@ function feedbackReportText(decodedPayload: string): string {
  * Parses a DMARC or SMTP TLS report from an email (RFC 822 bytes or text).
  *
  * Throws {@link ParserError} when the email can't be read,
- * {@link InvalidDMARCReport} when it holds no valid report, and
+ * {@link InvalidDMARCReport} when it holds no valid report, is over the
+ * structure limits (`Message rejected: ...`, see `checkMessageLimits()`),
+ * has an invalid Date header or an invalid aggregate report attachment,
+ * {@link InvalidSMTPTLSReport} when its SMTP TLS report is invalid, and
  * {@link InvalidFailureReport} when its failure report is invalid. Throws
  * {@link EmailTooLargeError} when the email is over the config's
- * `maxEmailSize`, `maxMimeParts`, `maxHeaderLines` or `maxExpandedEmailSize`
- * (not in parsedmarc). Whatever the input, only `ParserError` subclasses are
- * thrown, apart from what `keepAlive` throws: that is rethrown as is, since
- * it says nothing about the email (parsedmarc reports a `ParserError`).
+ * `maxEmailSize` or `maxExpandedEmailSize` (not in parsedmarc). Whatever the
+ * input, only `ParserError` subclasses are thrown, apart from what
+ * `keepAlive` throws: that is rethrown as is, since it says nothing about the
+ * email (parsedmarc reports a `ParserError`).
  */
 export async function parseReportEmail(
   input: string | Uint8Array,
@@ -490,7 +483,15 @@ async function parseEmail(
   try {
     decoded = await readInput(input, config);
   } catch (error) {
-    if (error instanceof EmailTooLargeError) {
+    if (error instanceof MessageLimitExceeded) {
+      throw new InvalidDMARCReport(`Message rejected: ${error.message}`, {
+        cause: error,
+      });
+    }
+    if (
+      error instanceof EmailTooLargeError ||
+      error instanceof InvalidDMARCReport
+    ) {
       throw error;
     }
     throw new ParserError(errorText(error) + excOrigin(error), {
@@ -526,6 +527,13 @@ async function parseEmail(
     }
     ({ feedbackReport, sample } = result);
   } catch (error) {
+    if (error instanceof InvalidSMTPTLSReport) {
+      // From either the tlsrpt content-type branches or a JSON attachment.
+      throw new InvalidSMTPTLSReport(
+        `Message with subject "${subjectText}" is not a valid SMTP TLS report: ${error.message}`,
+        { cause: error },
+      );
+    }
     if (error instanceof ParserError) {
       throw error;
     }
@@ -571,6 +579,13 @@ interface FailureParts {
 /**
  * parse_report_email's walk over the message parts: the first SMTP TLS or
  * aggregate report found, else the failure report and sample collected.
+ *
+ * A part is serialized only where its text is used: `str()` of a composite
+ * part renders its whole subtree, and the walk visits every level.
+ * A feedback report has one `message/feedback-report` part and one sample
+ * (RFC 6591 section 3): only the first of each is read, the feedback part
+ * resets a sample read before it, and no part inside a sample candidate is
+ * read (the sample is the reported message, spoofer's content included).
  */
 async function walkMessage(
   message: Message,
@@ -581,30 +596,52 @@ async function walkMessage(
   let feedbackReport: string | null = null;
   let sample: string | null = null;
   let isFeedbackReport = false;
+  // Every sample candidate and every part inside one.
+  const sampleParts = new Set<Message>();
   const heights = containerHeights(message);
-  const flattened = new FlattenCache(config.maxExpandedEmailSize);
+  const rendered = new RenderedText(config.maxExpandedEmailSize);
   const decompressed: DecompressedBudget = { size: 0 };
   for (const part of message.walk()) {
+    if (sampleParts.has(part)) {
+      continue;
+    }
     const contentType = part.getContentType().toLowerCase();
     const payloadObject = part.getPayload();
     const payloadList = Array.isArray(payloadObject)
       ? payloadObject
       : [payloadObject];
-    if (payloadList.length === 0) {
-      throw new PyIndexError('list index out of range');
-    }
-    let payload = payloadText(payloadList[0], heights, flattened);
     if (contentType.startsWith('multipart/') || contentType === 'text/html') {
       continue;
     }
+    if (isFeedbackReport && EMAIL_SAMPLE_CONTENT_TYPES.includes(contentType)) {
+      if (sample === null) {
+        sample = decodeMimePayload(
+          part,
+          payloadText(firstItem(payloadList), heights, rendered),
+        );
+      }
+      for (const samplePart of part.walk()) {
+        sampleParts.add(samplePart);
+      }
+      continue;
+    }
+    if (contentType === 'message/feedback-report' && isFeedbackReport) {
+      continue;
+    }
+    if (
+      contentType !== 'message/feedback-report' &&
+      firstItem(payloadList) instanceof Message
+    ) {
+      // Another message/* body; the walk visits its parts.
+      continue;
+    }
+    let payload = payloadText(firstItem(payloadList), heights, rendered);
     if (contentType === 'message/feedback-report') {
       isFeedbackReport = true;
+      // The RFC 6591 part wins over a legacy text report read earlier; its
+      // sample follows it.
+      sample = null;
       feedbackReport = feedbackReportText(decodeMimePayload(part, payload));
-    } else if (
-      isFeedbackReport &&
-      EMAIL_SAMPLE_CONTENT_TYPES.includes(contentType)
-    ) {
-      sample = decodeMimePayload(part, payload);
     } else if (contentType === 'application/tlsrpt+json') {
       if (!pyStrip(payload).startsWith('{')) {
         payload = decodeUtf8(b64decode(payload), 'replace');
@@ -619,7 +656,10 @@ async function walkMessage(
         report: parseSmtpTlsReportJson(extractReport(payload), config),
       };
     } else if (contentType === 'text/plain') {
-      if (payload.includes(FAILURE_NOTICE)) {
+      // A legacy text report has no message/feedback-report part. Once one
+      // is read, a text part (which may sit inside the sample, the spoofer's
+      // own text) must not replace the report's Source-IP or its sample.
+      if (!isFeedbackReport && payload.includes(FAILURE_NOTICE)) {
         ({ feedbackReport, sample } = parseTextFailureNotice(
           payload,
           subjectText,
@@ -639,6 +679,17 @@ async function walkMessage(
     }
   }
   return { feedbackReport, sample };
+}
+
+/** Python's `payload_obj[0]`, raising IndexError on an empty list. */
+function firstItem(
+  items: readonly (string | Message | null)[],
+): string | Message | null {
+  const [first] = items;
+  if (first === undefined) {
+    throw new PyIndexError('list index out of range');
+  }
+  return first;
 }
 
 /**
@@ -704,11 +755,15 @@ async function parseAttachment(
     }
     return null;
   } catch (error) {
-    if (error instanceof EmailTooLargeError) {
+    if (
+      error instanceof EmailTooLargeError ||
+      error instanceof InvalidSMTPTLSReport
+    ) {
+      // An SMTP TLS error is named with the message's subject by the caller.
       throw error;
     }
     if (error instanceof InvalidDMARCReport) {
-      throw new ParserError(
+      throw new InvalidDMARCReport(
         `Message with subject "${subjectText}" is not a valid DMARC report: ${error.message}`,
         { cause: error },
       );

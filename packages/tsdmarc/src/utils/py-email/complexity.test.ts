@@ -2,16 +2,24 @@
 // gh-136063), `getaddresses()` groups and `as_string()` on deeply nested
 // messages. Expected values come from Python 3.14.
 
-import { describe, expect, it, vi } from 'vitest';
+import { describe, expect, it } from 'vitest';
 
-import { EmailTooLargeError } from '../../errors';
 import { parseReportEmail } from '../../report-email';
 import { MailParser } from '../mailparser/core';
 import { MailParserRecursionError } from '../mailparser/exceptions';
-import { asString, FlattenCache } from './generator';
 import { type Message, parseParam } from './message';
 import { messageFromString } from './parser';
 import { getaddresses } from './utils';
+
+/** Every structure limit of `checkMessageLimits()` off. */
+const NO_STRUCTURE_LIMITS = {
+  maxMimeParts: 0,
+  maxPartDepth: 0,
+  maxBoundaryTests: 0,
+  maxHeaderFieldLength: 0,
+  maxHeaderLines: 0,
+  maxAddressHeaderChars: 0,
+} as const;
 
 /** CPU milliseconds since `start`: a loaded machine doesn't make bounds flaky. */
 function cpuMsSince(start: NodeJS.CpuUsage): number {
@@ -111,33 +119,19 @@ function nested(
   return text;
 }
 
-describe('asString with a shared cache', () => {
-  it('flattens every part as without it', () => {
-    for (const source of [
-      nested(5, 10),
-      // An empty boundary gets a random one the first time it is written.
-      nested(4, 10, level => (level === 2 ? '' : `b${level}`)),
-    ]) {
-      const message = messageFromString(source);
-      const cache = new FlattenCache();
-      const cached = new Map<Message, string>();
-      for (const part of message.walk()) {
-        cached.set(part, asString(part, cache));
-      }
-      for (const part of message.walk()) {
-        expect(cached.get(part)).toBe(asString(part));
-      }
-    }
-  });
-
+describe('asString on deep nesting', () => {
   it('keeps deep nesting near-linear in parseReportEmail', async () => {
     // A 5 MB part 60 levels deep took 19 s (120 levels: 78 s): every level
-    // flattened the whole subtree again.
+    // flattened the whole subtree again. Multiparts are no longer flattened
+    // (parsedmarc 11.2.2), and the message limits reject this depth.
     const text = nested(200, 2_000_000);
     const start = process.cpuUsage();
     await expect(parseReportEmail(text, { offline: true })).rejects.toThrow(
-      'is not a valid report',
+      'Message rejected: Message exceeds max_depth (100)',
     );
+    await expect(
+      parseReportEmail(text, { offline: true, ...NO_STRUCTURE_LIMITS }),
+    ).rejects.toThrow('is not a valid report');
     expect(cpuMsSince(start)).toBeLessThan(5000);
   });
 });
@@ -160,46 +154,55 @@ function attachmentChain(depth: number, size: number): string {
   return `${open}Content-Type: text/plain\n\n${'y'.repeat(size)}${close}`;
 }
 
-describe('text kept per nesting level (not in Python)', () => {
-  it('refuses a message/rfc822 chain that expands past the limit', async () => {
+describe('text kept per nesting level', () => {
+  it('rejects chains deeper than the message limits', async () => {
     // 246 levels of 20 MiB retained 4.9 GB: a flat copy per level.
     await expect(
       parseReportEmail(rfc822Chain(246, 3 * MIB), { offline: true }),
-    ).rejects.toThrow(EmailTooLargeError);
-  });
-
-  it('refuses nested attachments that expand past the limit', async () => {
+    ).rejects.toThrow('Message rejected: Message exceeds max_depth (100)');
     // 900 levels of 5 MiB took 4.5 GiB and killed the process.
     await expect(
       parseReportEmail(attachmentChain(900, MIB), { offline: true }),
-    ).rejects.toThrow(
-      'exceeds the 536870912 character limit (max_expanded_email_size)',
-    );
+    ).rejects.toThrow('Message rejected: Message exceeds max_depth (100)');
   });
 
-  it('counts text outside Latin-1 twice, as it takes twice the memory', async () => {
-    // A 3 MB failure sample of U+4E2D nested 490 levels deep held 2 GB:
-    // the limit counted characters, half the memory they took.
+  it("bounds mail-parser's copies of nested attachments (mail-parser 4.9)", () => {
+    // Each level of attachment repeats the whole subtree: past the
+    // serialization budget the copy is left out, with a defect per level.
+    const start = process.cpuUsage();
+    const parser = MailParser.fromString(attachmentChain(60, MIB));
+    expect(cpuMsSince(start)).toBeLessThan(5000);
+    // Measured with mail-parser 4.9.0: 59 containers left out (parts 0, 2,
+    // 4, ...), and only the innermost one (1,050,421 characters) kept.
+    expect(parser.resourceLimitDefects).toHaveLength(59);
+    expect(
+      parser.resourceLimitDefects.slice(0, 3).map(defect => defect.part),
+    ).toEqual([0, 2, 4]);
+    expect(parser.resourceLimitDefects[0]).toEqual({
+      reason: 'container-serialization-limit',
+      part: 0,
+      filename: expect.stringMatching(/^[a-z]{10}\.txt$/u),
+      recovered: false,
+    });
+    expect(parser.attachments.map(({ payload }) => payload.length)).toEqual([
+      1_050_421,
+    ]);
+    expect(parser.defectsCategories.has('ResourceLimitDefect')).toBe(true);
+  });
+
+  it('refuses a failure sample that expands past maxExpandedEmailSize (not in Python)', async () => {
     const feedback =
       'Feedback-Type: auth-failure\nVersion: 1\nUser-Agent: x\nAuth-Failure: dmarc\nSource-IP: 192.0.2.1\nReported-Domain: example.com\nArrival-Date: Mon, 1 Jan 2024 00:00:00 +0000\n';
     const failureEmail = (text: string): string =>
-      `From: a@b.c\nSubject: r\nContent-Type: multipart/report; report-type=feedback-report; boundary=o\n\n--o\nContent-Type: message/feedback-report\n\n${feedback}\n--o\nContent-Type: text/rfc822-headers\n\n${'Content-Type: message/rfc822\nContent-Disposition: attachment\n\n'.repeat(10)}From: a@b.c\nSubject: s\nContent-Type: text/plain; charset=utf-8\n\n${text.repeat(10_000)}\n--o--\n`;
-    const options = { offline: true, maxExpandedEmailSize: 150_000 };
+      `From: a@b.c\nSubject: r\nContent-Type: multipart/report; report-type=feedback-report; boundary=o\n\n--o\nContent-Type: message/feedback-report\n\n${feedback}\n--o\nContent-Type: message/rfc822\n\nFrom: a@b.c\nSubject: s\nContent-Type: text/plain; charset=utf-8\n\n${text.repeat(10_000)}\n--o--\n`;
+    // Text outside Latin-1 counts twice, as it takes twice the memory.
+    const options = { offline: true, maxExpandedEmailSize: 15_000 };
     await expect(
       parseReportEmail(failureEmail('x'), options),
     ).resolves.toMatchObject({ reportType: 'failure' });
     await expect(
       parseReportEmail(failureEmail('\u4E2D'), options),
     ).rejects.toThrow('(max_expanded_email_size)');
-  });
-
-  it('lets go of each level of a chain once it is read', async () => {
-    const remove = vi.spyOn(FlattenCache.prototype, 'delete');
-    await expect(
-      parseReportEmail(rfc822Chain(40, 1000), { offline: true }),
-    ).rejects.toThrow('is not a valid report');
-    expect(remove).toHaveBeenCalledTimes(40);
-    remove.mockRestore();
   });
 
   it('accepts a large part nested a few levels deep, or any with no limit', async () => {
@@ -216,7 +219,7 @@ describe('text kept per nesting level (not in Python)', () => {
     ).rejects.toThrow('is not a valid report');
   });
 
-  it('gives nested attachments the text of their parts, shared', () => {
+  it('gives nested attachments the text of their parts', () => {
     const { attachments } = MailParser.fromString(attachmentChain(3, 10));
     const leaf = `Content-Type: text/plain\n\n${'y'.repeat(10)}`;
     const text = 'Content-Type: text/plain\n\nx';

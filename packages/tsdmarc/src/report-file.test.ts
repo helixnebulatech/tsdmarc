@@ -651,9 +651,9 @@ describe('TestGetDmarcReportsFromMboxParallel', () => {
     ).toBe(true);
   });
 
-  it('skips a message with a bare ParserError, unlike parsedmarc', async () => {
-    // A message whose Date header can't be parsed is a bare ParserError,
-    // which parsedmarc lets abort the whole mbox, losing the other reports.
+  it('skips a message with an invalid Date header, like parsedmarc 11.3.0', async () => {
+    // parsedmarc 11.2 raised a bare ParserError for it, which aborted the
+    // whole mbox; it is an InvalidDMARCReport now.
     const twilight = readFileSync(
       samplePath('aggregate/twilight.eml'),
       'utf-8',
@@ -670,10 +670,8 @@ describe('TestGetDmarcReportsFromMboxParallel', () => {
         nProcs,
       });
       expect(results.aggregateReports).toHaveLength(1);
-      expect(capture.output).toContainEqual(
-        expect.stringMatching(
-          /^WARNING:tsdmarc:Skipping message 1: ParserError: .*not-a-real-date/u,
-        ),
+      expect(capture.output).toContain(
+        'WARNING:tsdmarc:Invalid Date header: Unknown string format: not-a-real-date',
       );
     }
   });
@@ -730,7 +728,7 @@ describe('TestGetDmarcReportsFromMboxParallel', () => {
       '--B\nContent-Type: message/rfc822\n\nFrom: a@b\nX-A: a\u001Cb\n\nbody\n--B--\n';
     for (const [name, poison, cause] of [
       ['header', header, 'folded header contains newline'],
-      ['nested', nested, 'maximum recursion depth'],
+      ['nested', nested, 'Message exceeds max_depth (100)'],
     ] as const) {
       const mboxPath = writeMbox(
         `poison-${name}.mbox`,
@@ -744,6 +742,15 @@ describe('TestGetDmarcReportsFromMboxParallel', () => {
           nProcs,
         });
         expect(results.aggregateReports).toHaveLength(1);
+        if (name === 'nested') {
+          // Rejected by the message limits before any parser recurses: an
+          // InvalidDMARCReport, logged like parsedmarc logs it.
+          expect(capture.output).toContain(
+            `WARNING:tsdmarc:Message rejected: ${cause}`,
+          );
+          continue;
+        }
+        // A bare ParserError: parsedmarc lets it abort the whole mbox.
         const warning = capture.output.find(line =>
           line.startsWith('WARNING:tsdmarc:Skipping message 1: ParserError: '),
         );

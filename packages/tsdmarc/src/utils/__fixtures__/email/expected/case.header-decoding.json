@@ -1,0 +1,154 @@
+{
+  "input": "cases/header-decoding.eml",
+  "result": {
+    "attachments": [
+      {
+        "binary": true,
+        "charset": null,
+        "content-disposition": "attachment; filename==?nope?q?file.txt?=",
+        "content-id": "",
+        "content_transfer_encoding": "base64",
+        "filename": "=?nope?q?file.txt?=",
+        "mail_content_type": "text/plain",
+        "payload": "YXR0YWNoZWQ=",
+        "safe_filename": "=?nope?q?file.txt?=",
+        "sha256": "55d9067ef2bfacd4dc38ef7294695794ff61bba45f11b2f4d9b70515c57b2187"
+      }
+    ],
+    "bcc": [],
+    "body": "body",
+    "cc": [],
+    "content-type": "multipart/mixed; boundary=b",
+    "date": null,
+    "defects": [
+      {
+        "header-decoding": [
+          "HeaderDecodeDefect: part 0, x-unknown-charset[0]: invalid-encoded-word: LookupError; raw='=?x-unknown?q?abc?= tail'"
+        ]
+      },
+      {
+        "header-decoding": [
+          "HeaderDecodeDefect: part 0, x-bad-bytes[0]: invalid-encoded-word: UnicodeDecodeError; raw='=?utf-8?q?=FF=FE?= rest'"
+        ]
+      },
+      {
+        "header-decoding": [
+          "HeaderDecodeDefect: part 0, x-repeat[1]: invalid-encoded-word: LookupError; raw='=?bogus?q?two?='"
+        ]
+      },
+      {
+        "header-decoding": [
+          "HeaderDecodeDefect: part 1, x-part[0]: invalid-encoded-word: LookupError; raw='=?nope?b?YWJj?='"
+        ]
+      },
+      {
+        "header-decoding": [
+          "HeaderDecodeDefect: part 2, content-type[0]: invalid-encoded-word: LookupError; raw='text/plain; name==?nope?q?file.txt?='"
+        ]
+      },
+      {
+        "header-decoding": [
+          "HeaderDecodeDefect: part 2, content-disposition[0]: invalid-encoded-word: LookupError; raw='attachment; filename==?nope?q?file.txt?='"
+        ]
+      },
+      {
+        "mime-headers": [
+          "MimeHeaderDefect: part 2, invalid-encoded-word: LookupError; raw='=?nope?q?file.txt?='"
+        ]
+      }
+    ],
+    "defects_categories": ["HeaderDecodeDefect", "MimeHeaderDefect"],
+    "filename_safe_subject": "café au lait",
+    "from": {
+      "address": "a@example.com",
+      "display_name": null,
+      "domain": "example.com",
+      "local": "a"
+    },
+    "has_defects": true,
+    "header_decoding_defects": [
+      {
+        "header": "x-unknown-charset",
+        "occurrence": 0,
+        "part": 0,
+        "raw": "=?x-unknown?q?abc?= tail",
+        "reason": "invalid-encoded-word",
+        "recovered": true
+      },
+      {
+        "header": "x-bad-bytes",
+        "occurrence": 0,
+        "part": 0,
+        "raw": "=?utf-8?q?=FF=FE?= rest",
+        "reason": "invalid-encoded-word",
+        "recovered": true
+      },
+      {
+        "header": "x-repeat",
+        "occurrence": 1,
+        "part": 0,
+        "raw": "=?bogus?q?two?=",
+        "reason": "invalid-encoded-word",
+        "recovered": true
+      },
+      {
+        "header": "x-part",
+        "occurrence": 0,
+        "part": 1,
+        "raw": "=?nope?b?YWJj?=",
+        "reason": "invalid-encoded-word",
+        "recovered": true
+      },
+      {
+        "header": "content-type",
+        "occurrence": 0,
+        "part": 2,
+        "raw": "text/plain; name==?nope?q?file.txt?=",
+        "reason": "invalid-encoded-word",
+        "recovered": true
+      },
+      {
+        "header": "content-disposition",
+        "occurrence": 0,
+        "part": 2,
+        "raw": "attachment; filename==?nope?q?file.txt?=",
+        "reason": "invalid-encoded-word",
+        "recovered": true
+      }
+    ],
+    "headers": {
+      "Content-Type": "multipart/mixed; boundary=b",
+      "From": [["", "a@example.com"]],
+      "MIME-Version": "1.0",
+      "Subject": "café au lait",
+      "To": [["", "b@example.com"]],
+      "X-Bad-Base64": "",
+      "X-Bad-Bytes": "=?utf-8?q?=FF=FE?= rest",
+      "X-Language": "café",
+      "X-Literal": "Café crème brûlée",
+      "X-Not-Encoded": "=?utf-8?x?abc?= and =?only-two?=",
+      "X-Repeat": ["one", "=?bogus?q?two?="],
+      "X-Spaces": "ab ,  c",
+      "X-Unknown-Charset": "=?x-unknown?q?abc?= tail"
+    },
+    "mime-version": "1.0",
+    "reply_to": [],
+    "subject": "café au lait",
+    "to": [
+      {
+        "address": "b@example.com",
+        "display_name": null,
+        "domain": "example.com",
+        "local": "b"
+      }
+    ],
+    "to_domains": ["example.com"],
+    "x-bad-bytes": "=?utf-8?q?=FF=FE?= rest",
+    "x-language": "café",
+    "x-literal": "Café crème brûlée",
+    "x-not-encoded": "=?utf-8?x?abc?= and =?only-two?=",
+    "x-repeat": ["one", "=?bogus?q?two?="],
+    "x-spaces": "ab ,  c",
+    "x-unknown-charset": "=?x-unknown?q?abc?= tail"
+  }
+}

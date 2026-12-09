@@ -227,6 +227,26 @@ async function parseGeneral(
   if (general.has('max_header_lines')) {
     opts.maxHeaderLines = nonNegativeInt(general, 'max_header_lines');
   }
+  // mailsuite's check_message_limits() limits, which parsedmarc applies
+  // with their defaults.
+  if (general.has('max_part_depth')) {
+    opts.maxPartDepth = nonNegativeInt(general, 'max_part_depth');
+  }
+  if (general.has('max_boundary_tests')) {
+    opts.maxBoundaryTests = nonNegativeInt(general, 'max_boundary_tests');
+  }
+  if (general.has('max_header_field_length')) {
+    opts.maxHeaderFieldLength = nonNegativeInt(
+      general,
+      'max_header_field_length',
+    );
+  }
+  if (general.has('max_address_header_chars')) {
+    opts.maxAddressHeaderChars = nonNegativeInt(
+      general,
+      'max_address_header_chars',
+    );
+  }
   if (general.has('max_expanded_email_size')) {
     opts.maxExpandedEmailSize = nonNegativeInt(
       general,

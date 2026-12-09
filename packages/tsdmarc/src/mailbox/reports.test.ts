@@ -1425,8 +1425,9 @@ describe('poison messages', () => {
 
   for (const nProcs of [1, 2]) {
     it(`moves messages the parser rejects to Invalid and goes on (nProcs ${nProcs})`, async () => {
-      // GHSA-qxwv-2vwj-v828: parseReportEmail() turns the RecursionError and
-      // HeaderWriteError of re-serializing a part into a ParserError.
+      // GHSA-qxwv-2vwj-v828: parseReportEmail() turns the HeaderWriteError
+      // of re-serializing a part into a ParserError; the message limits
+      // (parsedmarc 11.3.0) reject the deep nesting before parsing it.
       const conn = new FakeConnection('gmail', {
         a: deeplyNestedMessage(260),
         b: HEADER_WRITE_POISON,
@@ -1443,9 +1444,11 @@ describe('poison messages', () => {
         ['b', 'Archive/Invalid'],
         ['c', 'Archive/Aggregate'],
       ]);
-      expect(capture.output).toContain(
-        'WARNING:tsdmarc:Unable to parse message with subject "x": maximum recursion depth exceeded',
-      );
+      expect(
+        capture.output.some(line =>
+          line.includes('Message rejected: Message exceeds max_depth (100)'),
+        ),
+      ).toBe(true);
       expect(
         capture.output.some(line =>
           line.startsWith(
@@ -1485,13 +1488,14 @@ describe('poison messages', () => {
         expect(await count(conn, 'INBOX')).toBe(0);
         expect(await count(conn, 'Archive/Invalid')).toBe(2);
         expect(await count(conn, 'Archive/Aggregate')).toBe(1);
-        expect(
-          capture.output.filter(line =>
-            line.startsWith(
-              'WARNING:tsdmarc:Unable to parse message with subject',
-            ),
-          ),
-        ).toHaveLength(2);
+        for (const expected of [
+          'WARNING:tsdmarc:Unable to parse message with subject',
+          'Message rejected: Message exceeds max_depth (100)',
+        ]) {
+          expect(
+            capture.output.filter(line => line.includes(expected)),
+          ).toHaveLength(1);
+        }
         expect(
           capture.output.some(line => line.includes('Mailbox error')),
         ).toBe(false);
@@ -1619,7 +1623,10 @@ describe('TestGetDmarcReportsFromMailboxContentErrors', () => {
 
   for (const nProcs of [1, 2]) {
     it(`test_unparseable_content_moves_message_to_invalid (nProcs ${nProcs})`, async () => {
-      for (const poison of [HEADER_WRITE_POISON, deeplyNestedMessage(400)]) {
+      for (const [poison, expected] of [
+        [HEADER_WRITE_POISON, 'Unable to parse message'],
+        [deeplyNestedMessage(400), 'Message rejected'],
+      ] as const) {
         SEEN_AGGREGATE_REPORT_IDS.clear();
         const conn = new FakeConnection('imap', {
           '1': poison,
@@ -1636,9 +1643,7 @@ describe('TestGetDmarcReportsFromMailboxContentErrors', () => {
           [1, 'Archive/Invalid'],
           [2, 'Archive/Aggregate'],
         ]);
-        expect(
-          capture.output.some(line => line.includes('Unable to parse message')),
-        ).toBe(true);
+        expect(capture.output.some(line => line.includes(expected))).toBe(true);
       }
     });
 

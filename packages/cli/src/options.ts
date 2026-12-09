@@ -9,6 +9,10 @@ import {
   DEFAULT_MAX_FAILED_LOOKUPS_PER_REPORT,
   DEFAULT_MAX_LOOKUP_TIME_PER_REPORT,
   DEFAULT_MAX_HEADER_LINES,
+  DEFAULT_MAX_ADDRESS_HEADER_CHARS,
+  DEFAULT_MAX_BOUNDARY_TESTS,
+  DEFAULT_MAX_HEADER_FIELD_LENGTH,
+  DEFAULT_MAX_PART_DEPTH,
   DEFAULT_MAX_LOOKUPS_PER_REPORT,
   DEFAULT_MAX_MIME_PARTS,
   DEFAULT_MAX_NORMALIZED_RECORDS,
@@ -248,8 +252,16 @@ export interface CliOptions {
   maxEmailSize: number;
   /** `[general] max_mime_parts` (0: no limit; not in parsedmarc). */
   maxMimeParts: number;
-  /** `[general] max_header_lines` (0: no limit; not in parsedmarc). */
+  /** `[general] max_header_lines` (0: no limit; mailsuite's `max_header_lines`). */
   maxHeaderLines: number;
+  /** `[general] max_part_depth` (0: no limit; mailsuite's `max_depth`). */
+  maxPartDepth: number;
+  /** `[general] max_boundary_tests` (0: no limit; mailsuite's `max_boundary_tests`). */
+  maxBoundaryTests: number;
+  /** `[general] max_header_field_length` (0: no limit; mailsuite's `max_header_field_length`). */
+  maxHeaderFieldLength: number;
+  /** `[general] max_address_header_chars` (0: no limit; mailsuite's `max_address_header_chars`). */
+  maxAddressHeaderChars: number;
   /** `[general] max_expanded_email_size` (0: no limit; not in parsedmarc). */
   maxExpandedEmailSize: number;
   /** `[general] max_normalized_records` (0: no limit; not in parsedmarc). */
@@ -507,6 +519,10 @@ export function createOptions(args: Partial<CliArgs> = {}): CliOptions {
     maxEmailSize: DEFAULT_MAX_EMAIL_SIZE,
     maxMimeParts: DEFAULT_MAX_MIME_PARTS,
     maxHeaderLines: DEFAULT_MAX_HEADER_LINES,
+    maxPartDepth: DEFAULT_MAX_PART_DEPTH,
+    maxBoundaryTests: DEFAULT_MAX_BOUNDARY_TESTS,
+    maxHeaderFieldLength: DEFAULT_MAX_HEADER_FIELD_LENGTH,
+    maxAddressHeaderChars: DEFAULT_MAX_ADDRESS_HEADER_CHARS,
     maxExpandedEmailSize: DEFAULT_MAX_EXPANDED_EMAIL_SIZE,
     maxNormalizedRecords: DEFAULT_MAX_NORMALIZED_RECORDS,
     maxXmlDepth: DEFAULT_MAX_XML_DEPTH,
