@@ -2,6 +2,8 @@
 // TestInitOutputClientsRollback, TestNormalizeIndexPrefix and
 // TestMigrationIndexNames.
 
+import { inspect } from 'node:util';
+
 import * as elastic from '@tsdmarc/elasticsearch';
 import { KafkaClient } from '@tsdmarc/kafka';
 import * as opensearch from '@tsdmarc/opensearch';
@@ -569,38 +571,112 @@ describe('debug logs never show credentials in URLs', () => {
   });
 });
 
+// TestSearchClientBuildErrorsDoNotLeakCredentials (GHSA-74xv-rmpx-2pjm): a
+// password with an unencoded "/", "?" or "#" in a hosts URL makes the URL
+// unparseable, and the error quoted the URL or the start of the password.
 describe('credentials in output client errors', () => {
-  const password = 'pa/ss';
+  const WITHHELD =
+    ': could not build a client from the hosts setting (details withheld ' +
+    'because they may include credentials; URL-encode special characters ' +
+    'in the password, or use the separate user and password settings)';
 
-  // setHosts() is not the failure under test here: the real one runs,
-  // with its real URL check, so nothing below mocks a client.
-  const unparsableHosts: [string, Partial<CliOptions>][] = [
-    [
-      'Elasticsearch',
-      { elasticsearchHosts: [`https://user:${password}@host:9200`] },
-    ],
-    ['OpenSearch', { opensearchHosts: [`https://user:${password}@host:9200`] }],
-  ];
+  /** Run initOutputClients(), which must fail; the error and the log. */
+  async function initError(
+    opts: CliOptions,
+  ): Promise<{ error: Error; output: string }> {
+    const logs = captureLogs(logger, DEBUG);
+    logger.setLevel(DEBUG);
+    let error: unknown = null;
+    try {
+      await initOutputClients(opts);
+    } catch (caught) {
+      error = caught;
+    } finally {
+      logs.restore();
+    }
+    expect(error).toBeInstanceOf(OutputClientError);
+    return { error: error as Error, output: logs.output.join('\n') };
+  }
 
-  it.each(unparsableHosts)(
-    'keeps a password out of the error and logs for an unparsable %s URL',
-    async (name, overrides) => {
-      const opts = outputClientOpts({ saveAggregate: true, ...overrides });
-      const logs = captureLogs(logger, DEBUG);
-      logger.setLevel(DEBUG);
-      let error: unknown = null;
-      try {
-        await initOutputClients(opts);
-      } catch (caught) {
-        error = caught;
-      } finally {
-        logs.restore();
+  async function expectWithheld(
+    label: string,
+    opts: CliOptions,
+    secret: string,
+  ): Promise<void> {
+    const { error, output } = await initError(opts);
+    expect(error.message).toBe(label + WITHHELD);
+    expect(error.cause).toBeUndefined();
+    for (const text of [inspect(error, { depth: null }), output]) {
+      expect(text).not.toContain(secret);
+    }
+  }
+
+  it.each([
+    ['https://dmarc:Pa/ss-S3cret@es.example:9200', 'Pa/ss-S3cret'],
+    ['https://dmarc:Pa?ss-S3cret@es.example:9200', 'ss-S3cret'],
+    ['https://dmarc:Pa#ss-S3cret@es.example:9200', 'ss-S3cret'],
+  ])(
+    'test_elasticsearch_unparsable_hosts_password_is_withheld %s',
+    async (url, secret) => {
+      const opts = outputClientOpts({
+        saveAggregate: true,
+        elasticsearchHosts: [url],
+        elasticsearchTimeout: 1.0,
+      });
+      await expectWithheld('Elasticsearch', opts, secret);
+    },
+  );
+
+  it.each([
+    ['https://dmarc:S3cretPrefix/rest@os.example:9200', 'S3cretPrefix'],
+    ['https://dmarc:S3cretPrefix?rest@os.example:9200', 'S3cretPrefix'],
+    ['https://dmarc:S3cretPrefix#rest@os.example:9200', 'S3cretPrefix'],
+  ])(
+    'test_opensearch_unparsable_hosts_password_is_withheld %s',
+    async (url, secret) => {
+      const opts = outputClientOpts({
+        saveAggregate: true,
+        opensearchHosts: [url],
+        opensearchTimeout: 1.0,
+      });
+      await expectWithheld('OpenSearch', opts, secret);
+    },
+  );
+
+  // An error after setHosts() succeeded (here from the index migration, and
+  // a ValueError, which must not be mistaken for an unparsable hosts value)
+  // keeps its text with credentials masked.
+  it.each([
+    ['Elasticsearch', 'Error'],
+    ['Elasticsearch', 'ValueError'],
+    ['OpenSearch', 'Error'],
+    ['OpenSearch', 'ValueError'],
+  ])(
+    'test_other_errors_mask_url_credentials_and_are_not_chained %s %s',
+    async (label, errorName) => {
+      const failure = new Error('boom https://u:p@h/x');
+      failure.name = errorName;
+      const hosts = ['https://u:p4ss@127.0.0.1:9299'];
+      let opts: CliOptions;
+      if (label === 'Elasticsearch') {
+        vi.mocked(elastic.migrateIndexes).mockRejectedValue(failure);
+        opts = outputClientOpts({
+          saveAggregate: true,
+          elasticsearchHosts: hosts,
+          elasticsearchTimeout: 1.0,
+        });
+      } else {
+        vi.mocked(opensearch.migrateIndexes).mockRejectedValue(failure);
+        opts = outputClientOpts({
+          saveAggregate: true,
+          opensearchHosts: hosts,
+          opensearchTimeout: 1.0,
+        });
       }
-      expect(error).toBeInstanceOf(OutputClientError);
-      expect((error as Error).message).toContain(`${name}: `);
-      expect((error as Error).message).not.toContain(password);
-      expect((error as Error).message).not.toContain('user:');
-      expect(logs.output.join('\n')).not.toContain(password);
+      const { error } = await initError(opts);
+      expect(error.message).toBe(`${label}: boom https://u:***@h/x`);
+      expect(error.cause).toBeUndefined();
+      expect(inspect(error, { depth: null })).not.toContain('u:p@');
     },
   );
 
