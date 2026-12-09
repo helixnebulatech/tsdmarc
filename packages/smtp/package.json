@@ -37,16 +37,16 @@
     "type-check": "tsrs --noEmit -p tsconfig.json"
   },
   "dependencies": {
-    "nodemailer": "^10.2.1"
+    "nodemailer": "^10.6.5"
   },
   "devDependencies": {
     "@arethetypeswrong/cli": "0.18.5",
     "@tsdmarc/tsconfig": "workspace:*",
     "@tsdmarc/tsdown-config": "workspace:*",
-    "@types/node": "26.6.5",
+    "@types/node": "26.6.11",
     "tsdmarc": "workspace:*",
-    "tsdown": "0.23.2",
-    "vitest": "5.0.5"
+    "tsdown": "0.23.9",
+    "vitest": "5.1.2"
   },
   "peerDependencies": {
     "tsdmarc": "workspace:^"

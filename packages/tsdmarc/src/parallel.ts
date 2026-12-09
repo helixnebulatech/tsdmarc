@@ -1004,10 +1004,7 @@ async function waitFor(
   for (;;) {
     const timer = sleep(heartbeatInterval);
     const outcome = await Promise.race([
-      task.promise.then(
-        () => 'done' as const,
-        () => 'done' as const,
-      ),
+      task.promise.then(() => 'done' as const).catch(() => 'done' as const),
       timer.promise,
     ]);
     timer.cancel();

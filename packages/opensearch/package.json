@@ -37,18 +37,18 @@
     "type-check": "tsrs --noEmit -p tsconfig.json"
   },
   "dependencies": {
-    "@aws-sdk/credential-providers": "^3.1157.0",
-    "@opensearch-project/opensearch": "^3.9.0"
+    "@aws-sdk/credential-providers": "^3.1187.0",
+    "@opensearch-project/opensearch": "^3.10.0"
   },
   "devDependencies": {
     "@arethetypeswrong/cli": "0.18.5",
     "@tsdmarc/search-common": "workspace:*",
     "@tsdmarc/tsconfig": "workspace:*",
     "@tsdmarc/tsdown-config": "workspace:*",
-    "@types/node": "26.6.5",
+    "@types/node": "26.6.11",
     "tsdmarc": "workspace:*",
-    "tsdown": "0.23.2",
-    "vitest": "5.0.5"
+    "tsdown": "0.23.9",
+    "vitest": "5.1.2"
   },
   "peerDependencies": {
     "tsdmarc": "workspace:^"

@@ -97,10 +97,9 @@ function files(relative: string): string[] {
 }
 
 async function errorOf(promise: Promise<unknown>): Promise<Error> {
-  const error = await promise.then(
-    () => null,
-    (caught: unknown) => caught,
-  );
+  const error = await promise
+    .then(() => null)
+    .catch((caught: unknown) => caught);
   expect(error).toBeInstanceOf(Error);
   return error as Error;
 }

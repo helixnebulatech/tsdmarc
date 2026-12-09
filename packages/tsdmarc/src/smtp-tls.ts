@@ -167,9 +167,9 @@ function smtpTlsString(value: unknown, field: string): string {
 
 /** `value` if it is a list of strings (`_smtp_tls_string_list`). */
 function smtpTlsStringList(value: unknown, field: string): string[] {
-  if (
-    !(Array.isArray(value) && value.every(item => typeof item === 'string'))
-  ) {
+  if (!(
+    Array.isArray(value) && value.every(item => typeof item === 'string')
+  )) {
     throw new InvalidSMTPTLSReport(`${field} must be a list of strings`);
   }
   for (const item of value as string[]) {

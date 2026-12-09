@@ -39,9 +39,9 @@
   },
   "dependencies": {
     "dns-packet": "^5.6.1",
-    "fflate": "^0.8.3",
-    "maxmind": "^5.0.7",
-    "tldts": "^7.4.19"
+    "fflate": "^0.8.4",
+    "maxmind": "^5.1.1",
+    "tldts": "^7.6.6"
   },
   "devDependencies": {
     "@arethetypeswrong/cli": "0.18.5",
@@ -49,9 +49,9 @@
     "@tsdmarc/tsconfig": "workspace:*",
     "@tsdmarc/tsdown-config": "workspace:*",
     "@types/dns-packet": "^5.6.5",
-    "@types/node": "26.6.5",
-    "tsdown": "0.23.2",
-    "vitest": "5.0.5"
+    "@types/node": "26.6.11",
+    "tsdown": "0.23.9",
+    "vitest": "5.1.2"
   },
   "peerDependencies": {
     "@tsdmarc/ipinfo-lite": "*"
