@@ -453,9 +453,17 @@ export async function processReports(
 
   if (!opts.silent) {
     // A small report can expand past the longest string the runtime allows.
+    let text: string | null = null;
     await attempt(context, 'JSON output', () => {
-      stdout.write(`${jsonText(reports, opts)}\n\n`);
+      text = `${jsonText(reports, opts)}\n\n`;
     });
+    if (text !== null) {
+      const output: string = text;
+      // A write that fails at once (a closed stdout) must not escape.
+      await attempt(context, 'Standard output exception', () => {
+        stdout.write(output);
+      });
+    }
   }
   if (opts.output) {
     await saveToFiles(context, reports);
