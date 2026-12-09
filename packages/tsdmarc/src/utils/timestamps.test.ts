@@ -1,10 +1,12 @@
 import { describe, expect, it } from 'vitest';
 
+import { PyValueError } from '../internal/py';
 import { withTz } from '../test/tz';
 import { PyDateTime } from './datetime';
 import {
   DateParseError,
   humanTimestampToDatetime,
+  MAX_TIMESTAMP_LENGTH,
   humanTimestampToUnixTimestamp,
   parseDate,
   stripComments,
@@ -399,5 +401,66 @@ describe('parseDate: length limit (not in dateutil)', () => {
     expect(() =>
       parseDate(`12:34.${'1'.repeat(fits + 1)}`, { default: start }),
     ).toThrow(DateParseError);
+  });
+});
+
+// Port of tests/test_utils.py::TestTimestampLengthGuard (parsedmarc 11.3.0).
+describe('TestTimestampLengthGuard', () => {
+  it('testLongDigitRunRaisesValueErrorQuickly', () => {
+    const start = process.cpuUsage();
+    let error: unknown;
+    try {
+      humanTimestampToDatetime('1'.repeat(262_144));
+    } catch (caught) {
+      error = caught;
+    }
+    expect(cpuMsSince(start)).toBeLessThan(200);
+    expect(error).toBeInstanceOf(PyValueError);
+    expect((error as Error).message).toBe(
+      'Timestamp is longer than 128 characters',
+    );
+    expect((error as Error).message).not.toContain('1111');
+  });
+
+  it('testLimitIsInclusive', () => {
+    const limit = MAX_TIMESTAMP_LENGTH;
+    const atLimit = `2024-01-15${' '.repeat(limit - 18)}12:00:00`;
+    expect(atLimit).toHaveLength(limit);
+    expect(humanTimestampToDatetime(atLimit).year).toBe(2024);
+    const overLimit = `2024-01-15${' '.repeat(limit - 17)}12:00:00`;
+    expect(() => humanTimestampToDatetime(overLimit)).toThrow(PyValueError);
+  });
+
+  it('testRfc5322DateWithCommentsStillParses', () => {
+    expect(
+      humanTimestampToDatetime(
+        'Mon, 15 Jan 2024 12:00:00 +0000 (Coordinated Universal Time)',
+      ).hour,
+    ).toBe(12);
+  });
+
+  it('testLongCommentIsNotCounted', () => {
+    const dt = humanTimestampToDatetime(
+      `Mon, 15 Jan 2024 12:00:00 +0000 (${'x'.repeat(300)})`,
+    );
+    expect([dt.year, dt.hour]).toEqual([2024, 12]);
+    expect(() => humanTimestampToDatetime('1'.repeat(300))).toThrow(
+      'characters',
+    );
+  });
+
+  it('counts code points after removing -0000 and surrounding whitespace', () => {
+    // 128 astral characters are 256 UTF-16 code units: not over the limit,
+    // so the parser runs (and fails on its own terms).
+    expect(() => humanTimestampToDatetime('\u{1F600}'.repeat(128))).toThrow(
+      DateParseError,
+    );
+    expect(() => humanTimestampToDatetime('\u{1F600}'.repeat(129))).toThrow(
+      'Timestamp is longer than 128 characters',
+    );
+    const padded = `  2024-01-15 12:00:00${'-0000'.repeat(40)}  `;
+    expect(humanTimestampToDatetime(padded).year).toBe(2024);
+    // Python's str.strip() removes U+001C-U+001F, which JS trim() keeps.
+    expect(humanTimestampToDatetime('\u001c2024-01-15\u001f').day).toBe(15);
   });
 });

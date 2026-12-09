@@ -15,7 +15,7 @@
 // result.
 
 import { pyFloatRepr } from '../utils/python';
-import { PY_INT_MAX_STR_DIGITS } from '../utils/timestamps';
+import { PY_INT_MAX_STR_DIGITS } from './int-max-str-digits';
 import { intDigitsError } from './py';
 import { PyJsonNumber } from './py-json';
 import { setOwn } from './set-own';
@@ -54,6 +54,19 @@ export class JSONDepthError extends Error {
 
   constructor(maxDepth: number) {
     super(`report data nested more than ${maxDepth} levels deep`);
+  }
+}
+
+/**
+ * A JSON number Python reads as a `float` (`5.0`, `1e3`, `NaN`,
+ * `Infinity`), returned by `pyJsonLoads()` with `markFloats`, so that it can
+ * be told from an `int`.
+ */
+export class PyJsonFloat {
+  readonly value: number;
+
+  constructor(value: number) {
+    this.value = value;
   }
 }
 
@@ -154,8 +167,11 @@ function scanString(text: string, end: number): [string, number] {
   }
 }
 
-/** How numbers are returned: JS numbers, `PyJsonNumber`s, or exact ints. */
-type NumberMode = 'number' | 'exact' | 'bigint';
+/**
+ * How numbers are returned: JS numbers, `PyJsonNumber`s, exact ints, or
+ * exact ints and `PyJsonFloat`s.
+ */
+type NumberMode = 'number' | 'exact' | 'bigint' | 'typed';
 
 type Container =
   | { kind: 'array'; value: unknown[] }
@@ -188,7 +204,13 @@ function scanScalar(
   ];
   for (const [literal, value] of literals) {
     if (text.startsWith(literal, index)) {
-      return { end: index + literal.length, value };
+      return {
+        end: index + literal.length,
+        value:
+          numbers === 'typed' && typeof value === 'number'
+            ? new PyJsonFloat(value)
+            : value,
+      };
     }
   }
   NUMBER.lastIndex = index;
@@ -213,7 +235,14 @@ function scanScalar(
       ),
     };
   }
-  if (numbers === 'bigint' && !isFloat && !Number.isSafeInteger(value)) {
+  if (numbers === 'typed' && isFloat) {
+    return { end: index + match[0].length, value: new PyJsonFloat(value) };
+  }
+  if (
+    (numbers === 'bigint' || numbers === 'typed') &&
+    !isFloat &&
+    !Number.isSafeInteger(value)
+  ) {
     return { end: index + match[0].length, value: BigInt(match[0]) };
   }
   return {
@@ -363,6 +392,12 @@ export interface PyJsonLoadsOptions {
    */
   bigIntegers?: boolean;
   /**
+   * Return floats as {@link PyJsonFloat}s and integers beyond ±2^53 as
+   * `bigint`s, so every value has the type Python gives it. Ignored with
+   * `exactNumbers`.
+   */
+  markFloats?: boolean;
+  /**
    * Most containers open at once; deeper text raises {@link JSONDepthError}
    * as soon as the scan gets there. Default: no limit.
    */
@@ -396,6 +431,8 @@ export function pyJsonLoads(
     let numbers: NumberMode = 'number';
     if (options.exactNumbers) {
       numbers = 'exact';
+    } else if (options.markFloats) {
+      numbers = 'typed';
     } else if (options.bigIntegers) {
       numbers = 'bigint';
     }

@@ -1,11 +1,17 @@
 """Generate the differential corpus for tsdmarc's XML layer (src/xml).
 
-parsedmarc's parse_aggregate_report_xml() (11.2.1) runs, on every report:
+parsedmarc's parse_aggregate_report_xml() (11.3.0) runs, on every report
+(after its size, `=` count and tag length checks):
 
-    xmltodict.parse(xml, expat=_NoDoctypeExpat)              # pyexpat
-    # A DOCTYPE aborts the parse as soon as expat reaches it (rejected).
+    xmltodict.parse(xml, expat=_NoDoctypeExpat, xml_attribs=False)  # pyexpat
+    # A DOCTYPE aborts the parse as soon as expat reaches it (rejected), and
+    # so do the depth and node limits (_LimitedExpatParser).
     # When the parse fails otherwise (or the root is not <feedback>):
-    tree = etree.parse(BytesIO(xml.encode("utf-8")),
+    data = xml.encode("utf-8")
+    etree.parse(BytesIO(data), etree.XMLParser(
+        recover=True, resolve_entities=False, target=_LxmlNodeCounter()))
+    # (over MAX_XML_NODES -> rejected), then:
+    tree = etree.parse(BytesIO(data),
                        etree.XMLParser(recover=True, resolve_entities=False))
     root = tree.getroot()        # None -> xml = ""
     # A DOCTYPE in the recovered tree is rejected too; otherwise:
@@ -16,7 +22,11 @@ For each input this script records, with the real libraries:
 
 - "parse": {"dict": <xmltodict result>} or {"error": "<Type>: <message>"},
   from a plain xmltodict.parse() (expat's own behavior, DOCTYPE included);
+- "parse_no_attribs": the same with xml_attribs=False, when it differs from
+  "parse";
 - "doctype": true when parsedmarc's DOCTYPE-rejecting parse aborts on it;
+- "recovered_nodes": the node count of parsedmarc's counting pass
+  (_LxmlNodeCounter), absent when lxml raises before counting;
 - "recovered": the text the lxml recovery produces ("" without a root,
   "<a/>" when lxml raises), or "recovered_doctype": true when the recovered
   tree has a DOCTYPE (parsedmarc rejects the report);
@@ -58,9 +68,9 @@ def compact(value) -> str:
     return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
 
 
-def parse(text: str) -> dict:
+def parse(text: str, xml_attribs: bool = True) -> dict:
     try:
-        result = xmltodict.parse(text)
+        result = xmltodict.parse(text, xml_attribs=xml_attribs)
     except Exception as error:  # noqa: BLE001 - every error class is data here
         return {"error": f"{type(error).__name__}: {error}"}
     encoded = compact(result)
@@ -88,6 +98,22 @@ def recover(text: str) -> str | None:
         return str(etree.tostring(root, encoding="unicode"))
     except Exception:  # noqa: BLE001 - parsedmarc's own fallback
         return "<a/>"
+
+
+def recovered_nodes(text: str) -> int | None:
+    """The count of parsedmarc's counting pass, without its limit."""
+    from parsedmarc import _LxmlNodeCounter
+
+    try:
+        data = text.encode("utf-8")
+        counter = _LxmlNodeCounter()
+        counter._add = lambda count: setattr(counter, "nodes", counter.nodes + count)
+        return etree.parse(
+            BytesIO(data),
+            etree.XMLParser(recover=True, resolve_entities=False, target=counter),
+        )
+    except Exception:  # noqa: BLE001 - parsedmarc then falls back to "<a/>"
+        return None
 
 
 def doctype_rejected(text: str) -> bool:
@@ -299,6 +325,14 @@ def deep(depth: int) -> str:
 
 
 HANDMADE += [deep(255), deep(256), deep(257)]
+# libxml2's tree builder stops at a depth of 256, but the parser alone (the
+# counting pass) allows one more level and goes on past it.
+HANDMADE += [
+    "<e>" * 256 + '<f a="1" b="2" xmlns:p="u">x</f><g/>' + "</e>" * 256,
+    "<e>" * 256 + "<f/><f/><f/>" + "</e>" * 256 + "<x/>",
+    "<e>" * 256 + "<f>t</f><f><g/><h/></f>" + "</e>" * 256,
+    "<e>" * 300 + "<f/>" * 10,
+]
 
 
 SOUP = [
@@ -425,6 +459,12 @@ def main() -> int:
             del case["input"]
             case["input_file"] = name
         case["parse"] = parse(text)
+        no_attribs = parse(text, xml_attribs=False)
+        if no_attribs != case["parse"]:
+            case["parse_no_attribs"] = no_attribs
+        nodes = recovered_nodes(text)
+        if nodes is not None:
+            case["recovered_nodes"] = nodes
         if doctype_rejected(text):
             case["doctype"] = True
         if recovered is None:

@@ -24,7 +24,7 @@ import {
   MessageLimitExceeded,
   ParserError,
 } from './errors';
-import { extractReport, MAX_DECOMPRESSED_REPORT_SIZE } from './extract';
+import { extractReport } from './extract';
 import { EMAIL_SAMPLE_CONTENT_TYPES, parseFailureReport } from './failure';
 import { MAGIC_GZIP, MAGIC_ZIP, startsWith } from './internal/magic';
 import {
@@ -694,9 +694,16 @@ function firstItem(
 }
 
 /**
+ * Most bytes the attachments of one email may decompress to together (not
+ * in parsedmarc). It stayed 100 MiB when parsedmarc 11.3.0 lowered
+ * `MAX_DECOMPRESSED_REPORT_SIZE`, the cap of each one, to 32 MiB.
+ */
+const MAX_EMAIL_ATTACHMENTS_DECOMPRESSED_SIZE = 100 * 1024 * 1024;
+
+/**
  * The bytes decompressed from one email's attachments so far. Each one is
- * capped at {@link MAX_DECOMPRESSED_REPORT_SIZE}, and so are all of them
- * together (not in parsedmarc): a part that decompresses to something that
+ * capped at `MAX_DECOMPRESSED_REPORT_SIZE`, and all of them together
+ * at {@link MAX_EMAIL_ATTACHMENTS_DECOMPRESSED_SIZE} (not in parsedmarc): a part that decompresses to something that
  * is not a report lets the walk go on to the next one, so with only a cap
  * per part, a 50 MiB email of 700 small gzip parts took minutes of CPU.
  */
@@ -749,9 +756,9 @@ async function parseAttachment(
     }
     // Not a report: the walk goes on, if the email has decompressed
     // little enough so far.
-    if (decompressed.size > MAX_DECOMPRESSED_REPORT_SIZE) {
+    if (decompressed.size > MAX_EMAIL_ATTACHMENTS_DECOMPRESSED_SIZE) {
       throw new EmailTooLargeError(
-        `Email attachments decompress to more than ${MAX_DECOMPRESSED_REPORT_SIZE} bytes`,
+        `Email attachments decompress to more than ${MAX_EMAIL_ATTACHMENTS_DECOMPRESSED_SIZE} bytes`,
       );
     }
     return null;

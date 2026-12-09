@@ -281,27 +281,43 @@ describe('tsdmarc on samples/', { timeout: E2E_TIMEOUT_MS }, () => {
   });
 });
 
-describe('integers beyond 2^53', { timeout: E2E_TIMEOUT_MS }, () => {
-  it('prints and writes them exactly, like parsedmarc', () => {
-    const input = path.join(outputRoot, 'huge-input');
-    const output = path.join(outputRoot, 'huge-output');
+describe('counts at the 32-bit limit', { timeout: E2E_TIMEOUT_MS }, () => {
+  it('prints and writes the largest count and rejects a larger one, like parsedmarc', () => {
+    const input = path.join(outputRoot, 'counts-input');
+    const output = path.join(outputRoot, 'counts-output');
     mkdirSync(input);
+    const aggregate = readFileSync(
+      path.join(
+        repoDir,
+        'samples/aggregate/!example.com!1538204542!1538463818.xml',
+      ),
+      'utf8',
+    );
+    const smtpTls = readFileSync(
+      path.join(repoDir, 'samples/smtp_tls/smtp_tls.json'),
+      'utf8',
+    );
     writeFileSync(
       path.join(input, 'aggregate.xml'),
-      readFileSync(
-        path.join(
-          repoDir,
-          'samples/aggregate/!example.com!1538204542!1538463818.xml',
-        ),
-        'utf8',
-      ).replace('<count>1</count>', '<count>99999999999999999999</count>'),
+      aggregate.replace('<count>1</count>', '<count>2147483647</count>'),
     );
     writeFileSync(
       path.join(input, 'smtp_tls.json'),
-      readFileSync(
-        path.join(repoDir, 'samples/smtp_tls/smtp_tls.json'),
-        'utf8',
-      ).replace(
+      smtpTls.replace(
+        '"total-failure-session-count":3',
+        '"total-failure-session-count":2147483647',
+      ),
+    );
+    writeFileSync(
+      path.join(input, 'aggregate-over.xml'),
+      aggregate.replace(
+        '<count>1</count>',
+        '<count>99999999999999999999</count>',
+      ),
+    );
+    writeFileSync(
+      path.join(input, 'smtp_tls-over.json'),
+      smtpTls.replace(
         '"total-failure-session-count":3',
         '"total-failure-session-count":99999999999999999999',
       ),
@@ -312,15 +328,23 @@ describe('integers beyond 2^53', { timeout: E2E_TIMEOUT_MS }, () => {
       output,
       path.join(input, 'aggregate.xml'),
       path.join(input, 'smtp_tls.json'),
+      path.join(input, 'aggregate-over.xml'),
+      path.join(input, 'smtp_tls-over.json'),
     ]);
     expect(status, stderr).toBe(0);
-    expect(stdout).toContain('"count": 99999999999999999999,');
-    expect(stdout).toContain('"failed_session_count": 99999999999999999999');
+    expect(stdout).toContain('"count": 2147483647,');
+    expect(stdout).toContain('"failed_session_count": 2147483647');
     expect(readFileSync(path.join(output, 'aggregate.json'), 'utf8')).toContain(
-      '"count": 99999999999999999999,',
+      '"count": 2147483647,',
     );
     expect(readFileSync(path.join(output, 'smtp_tls.csv'), 'utf8')).toContain(
-      ',99999999999999999999',
+      ',2147483647',
+    );
+    expect(stderr).toContain(
+      'count 99999999999999999999 is outside 0..2147483647',
+    );
+    expect(stderr).toContain(
+      'total-failure-session-count must be between 0 and 2147483647',
     );
   });
 });

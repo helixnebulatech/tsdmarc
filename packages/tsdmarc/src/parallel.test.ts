@@ -193,9 +193,9 @@ describe('raw report keys across the thread boundary', () => {
     rmSync(directory, { recursive: true, force: true });
   });
 
-  it('keeps reporter keys unrenamed and huge counts exact', async () => {
+  it('projects reporter keys and keeps the largest count the same way', async () => {
     const xml = readFileSync(SAMPLE_PATHS[0] as string, 'utf8')
-      .replace('<count>1</count>', '<count>99999999999999999999</count>')
+      .replace('<count>1</count>', '<count>2147483647</count>')
       .replace(
         '<header_from>example.com</header_from>',
         '<header_from>example.com</header_from><envelopeFrom>camel.example</envelopeFrom><envelope_from>snake.example</envelope_from><toString>x</toString>',
@@ -224,15 +224,17 @@ describe('raw report keys across the thread boundary', () => {
         report: { records: Record<string, Record<string, unknown>>[] };
       }
     ).report.records[0];
-    expect(record?.identifiers).toMatchObject({
-      envelopeFrom: 'camel.example',
+    // parsedmarc 11.3.0 keeps only the schema's identifiers and reason
+    // fields.
+    expect(record?.identifiers).toEqual({
+      header_from: 'example.com',
       envelope_from: 'snake.example',
-      toString: 'x',
+      envelope_to: null,
     });
     expect(record?.policy_evaluated?.policy_override_reasons).toEqual([
-      { type: 'other', comment: 'c', toString: 'y' },
+      { type: 'other', comment: 'c' },
     ]);
-    expect(record?.count).toBe(99_999_999_999_999_999_999n);
+    expect(record?.count).toBe(2_147_483_647);
   });
 
   it('encodes and decodes raw marks in place', () => {

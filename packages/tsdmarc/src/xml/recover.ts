@@ -1,6 +1,11 @@
-// Emulation of what parsedmarc (11.1.0) does when xmltodict rejects a report:
+// Emulation of what parsedmarc (11.3.0) does when xmltodict rejects a report:
 //
-//   tree = etree.parse(BytesIO(xml.encode("utf-8")),
+//   data = xml.encode("utf-8")
+//   etree.parse(BytesIO(data), etree.XMLParser(
+//       recover=True, resolve_entities=False, target=_LxmlNodeCounter()))
+//   # (more than MAX_XML_NODES elements, attributes and namespace
+//   # declarations -> InvalidAggregateReport, before any tree is built)
+//   tree = etree.parse(BytesIO(data),
 //                      etree.XMLParser(recover=True, resolve_entities=False))
 //   root = tree.getroot()                 # None -> xml = ""
 //   has_doctype = bool(tree.docinfo.doctype) or (
@@ -31,8 +36,11 @@
 // pieces merge into one node, which is capped at MAX_TEXT_LENGTH). Reports can
 // be large, so memory stays close to the size of the input and the output.
 // The DOCTYPE, and the comments and PIs outside the root element, are parsed
-// but not written: `tostring(root)` leaves them out.
+// but not written: `tostring(root)` leaves them out. parsedmarc's counting
+// pass sees the same elements as the tree, so the nodes are counted in the
+// same single pass, before each start tag is written.
 
+import { nodeLimitError } from './limits';
 import { TextBuffer } from './text-buffer';
 import { assertEncodableUtf8 } from './unicode';
 
@@ -394,6 +402,22 @@ class Output {
   }
 }
 
+/**
+ * An {@link Output} that drops everything: what is parsed after the tree
+ * stopped is only counted.
+ */
+class NullOutput extends Output {
+  override byte(_code: number): void {}
+  override codePoint(_code: number): void {}
+  override write(_value: string): void {}
+  override text(
+    _value: string,
+    _start: number,
+    _end: number,
+    _inAttribute: boolean,
+  ): void {}
+}
+
 function serializePI(pi: RProcessingInstruction): string {
   return pi.value === '' ? `<?${pi.target}?>` : `<?${pi.target} ${pi.value}?>`;
 }
@@ -423,7 +447,12 @@ class RecoveringParser {
   private hasExternalSubset = false;
   private hasParameterEntityReferences = false;
   private readonly entities = new Map<string, EntityDeclaration>();
-  private readonly out = new Output();
+  private out = new Output();
+  // The recovered root element (or "<a/>"), fixed when libxml2's tree
+  // builder stopped at a resource limit (depth, text length) while the
+  // parser itself went on: parsedmarc's counting pass, which builds no
+  // tree, sees the rest of the document, so it is parsed for the count.
+  private treeXml: string | null = null;
   // Whether libxml2 created an internal subset (any DOCTYPE it could read
   // up to its external ID), i.e. `tree.docinfo.doctype` is set.
   private hasDoctype = false;
@@ -439,9 +468,14 @@ class RecoveringParser {
   // Length of the innermost open element's last child when it is a text
   // node (later text merges into it), -1 when its last child is not text.
   private textRun = -1;
+  // Elements, attributes and namespace declarations so far (what
+  // parsedmarc's `_LxmlNodeCounter` counts), and the most allowed.
+  private nodes = 0;
+  private readonly maxNodes: number;
 
-  constructor(text: string) {
+  constructor(text: string, maxNodes: number) {
     this.text = text;
+    this.maxNodes = maxNodes;
   }
 
   private error(): void {
@@ -514,6 +548,9 @@ class RecoveringParser {
     if (this.hasDoctype) {
       return { hasDoctype: true, xml: '' };
     }
+    if (this.treeXml !== null) {
+      return { hasDoctype: false, xml: this.treeXml };
+    }
     if (this.unserializable) {
       return { hasDoctype: false, xml: '<a/>' };
     }
@@ -522,6 +559,34 @@ class RecoveringParser {
       this.closeElement();
     }
     return { hasDoctype: false, xml: this.out.toString() };
+  }
+
+  /**
+   * libxml2's tree builder stops at a resource limit ("Excessive depth in
+   * document", "Text node too long") and halts the parser, but without a
+   * tree (parsedmarc's counting pass) the parser goes on. The tree is
+   * finished here as the halt would leave it, and the rest of the document
+   * is only parsed to count its nodes.
+   */
+  private stopTree(): void {
+    if (this.unserializable) {
+      this.treeXml = '<a/>';
+    } else {
+      const { out } = this;
+      let pending = this.startTagPending;
+      for (let index = this.openElements.length - 1; index >= 0; index -= 1) {
+        if (pending) {
+          out.write('/>');
+          pending = false;
+        } else {
+          out.write('</');
+          out.write(this.openElements[index] as string);
+          out.byte(0x3e);
+        }
+      }
+      this.treeXml = out.toString();
+    }
+    this.out = new NullOutput();
   }
 
   private parseDocument(): void {
@@ -1495,13 +1560,14 @@ class RecoveringParser {
     }
     this.beginChild();
     const run = Math.max(this.textRun, 0);
-    if (run + (end - start) > MAX_TEXT_LENGTH) {
+    if (this.treeXml === null && run + (end - start) > MAX_TEXT_LENGTH) {
       // "Resource limit exceeded: Text node too long": the node keeps what
-      // fits and parsing stops.
+      // fits and the tree stops (the count goes on).
       this.out.text(value, start, start + (MAX_TEXT_LENGTH - run), false);
       this.textRun = MAX_TEXT_LENGTH;
       this.error();
-      throw new Halt();
+      this.stopTree();
+      return;
     }
     this.out.text(value, start, end, false);
     this.textRun = run + (end - start);
@@ -1649,6 +1715,16 @@ class RecoveringParser {
 
   // "<name" with its namespace declarations, then its attributes.
   private writeStartTag(tag: StartTag): void {
+    // lxml hands the counter one dict of attributes, so a repeated name
+    // counts once; each namespace declaration counts as one.
+    const attributes =
+      tag.attributes.length < 2
+        ? tag.attributes.length
+        : new Set(tag.attributes.map(([name]) => name)).size;
+    this.nodes += 1 + attributes + tag.namespaces.length;
+    if (this.nodes > this.maxNodes) {
+      throw nodeLimitError(this.maxNodes);
+    }
     const { out } = this;
     this.beginChild();
     out.byte(0x3c);
@@ -1770,9 +1846,13 @@ class RecoveringParser {
         } else if (this.at('<![CDATA[')) {
           this.parseCdata();
         } else {
-          if (stack.length >= MAX_DEPTH) {
-            // "Excessive depth in document: 256"
+          if (this.treeXml === null && stack.length >= MAX_DEPTH) {
+            // "Excessive depth in document: 256" from the tree builder.
             this.error();
+            this.stopTree();
+          }
+          if (stack.length > MAX_DEPTH) {
+            // The parser's own check, one level deeper.
             throw new Halt();
           }
           this.startElement();
@@ -1901,15 +1981,28 @@ export interface RecoveredXml {
   xml: string;
 }
 
+/** Options of {@link recoverXml}. */
+export interface RecoverXmlOptions {
+  /**
+   * Most elements, attributes and namespace declarations in the document
+   * (parsedmarc's `MAX_XML_NODES`); `0` or absent: no limit.
+   */
+  maxNodes?: number;
+}
+
 /**
  * Emulate parsedmarc's lxml recovery of malformed XML: libxml2's recovering
  * parser (`recover=True, resolve_entities=False`) followed by
  * `etree.tostring(root, encoding="unicode")`. `xml` is the recovered root
  * element, `""` when libxml2 found no root element, and `"<a/>"` where lxml
  * raises (empty input, a leading NUL, lone surrogates); `hasDoctype` is set
- * instead when the recovered tree has a DOCTYPE.
+ * instead when the recovered tree has a DOCTYPE. Throws `XmlLimitError` over
+ * `maxNodes`, whatever else the document holds.
  */
-export function recoverXml(text: string): RecoveredXml {
+export function recoverXml(
+  text: string,
+  options: RecoverXmlOptions = {},
+): RecoveredXml {
   try {
     assertEncodableUtf8(text);
   } catch {
@@ -1925,5 +2018,8 @@ export function recoverXml(text: string): RecoveredXml {
   const source = text.startsWith('<\u0000?\u0000')
     ? new TextDecoder('utf-16le').decode(new TextEncoder().encode(text))
     : text;
-  return new RecoveringParser(source).run();
+  return new RecoveringParser(
+    source,
+    options.maxNodes || Number.POSITIVE_INFINITY,
+  ).run();
 }

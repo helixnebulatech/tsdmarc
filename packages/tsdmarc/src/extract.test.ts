@@ -16,6 +16,7 @@ import {
   extractReport,
   extractReportFromFilePath,
   extractReportFromStream,
+  MAX_DECOMPRESSED_REPORT_SIZE,
   MAX_DECOMPRESSED_SLOW_CODEC_SIZE,
 } from './extract';
 import { crc32Update } from './internal/crc';
@@ -155,10 +156,31 @@ describe('decompression limits (GHSA-43qf-f35w-2x4r)', () => {
     );
   });
 
-  it('defaults to 100 MiB', () => {
-    const big = gzipSync(new Uint8Array(100 * 1024 * 1024 + 1));
+  it('defaults to 32 MiB (parsedmarc 11.3.0)', () => {
+    const cap = 32 * 1024 * 1024;
+    expect(MAX_DECOMPRESSED_REPORT_SIZE).toBe(cap);
+    const big = gzipSync(new Uint8Array(cap + 1));
     expect(() => extractReport(big)).toThrow(
-      `Decompressed report exceeds the ${100 * 1024 * 1024} byte limit`,
+      new ParserError(
+        `Invalid archive file: Decompressed report exceeds the ${cap} byte limit`,
+      ),
+    );
+    expect(extractReport(gzipSync(new Uint8Array(cap)))).toHaveLength(cap);
+  });
+
+  it('holds an uncompressed report to the same cap', () => {
+    const cap = MAX_DECOMPRESSED_REPORT_SIZE;
+    const plain = new Uint8Array(cap + 1).fill(0x20);
+    plain[0] = 0x3c;
+    expect(() => extractReport(plain)).toThrow(
+      new ParserError(
+        `Invalid archive file: Report exceeds the ${cap} byte limit`,
+      ),
+    );
+    expect(extractReport(plain.subarray(0, cap))).toHaveLength(cap);
+    const json = new TextEncoder().encode('{"a": 1}');
+    expect(() => extractReport(json, { maxDecompressedSize: 7 })).toThrow(
+      'Report exceeds the 7 byte limit',
     );
   });
 });
@@ -405,7 +427,7 @@ describe('bzip2, LZMA and Zstandard zip members (not in parsedmarc)', () => {
     });
   }
 
-  it('keeps the 100 MiB cap for deflate members', () => {
+  it('keeps the general cap for deflate members', () => {
     const zip = zipSync({ 'a.xml': new TextEncoder().encode(expected) });
     expect(extractReport(zip, { maxSlowCodecSize: 10 })).toBe(expected);
   });
@@ -435,9 +457,9 @@ describe('input size limit (not in parsedmarc)', () => {
   it('stops reading a stream once it passes the limit', async () => {
     const chunks = { seen: 0 };
     await expect(extractReportFromStream(endless(chunks))).rejects.toThrow(
-      'Invalid archive file: Report input exceeds the 104857600 byte limit',
+      'Invalid archive file: Report exceeds the 33554432 byte limit',
     );
-    expect(chunks.seen).toBe(101);
+    expect(chunks.seen).toBe(33);
   });
 
   it('honors maxInputSize, with 0 for no limit', async () => {
@@ -464,7 +486,7 @@ describe('input size limit (not in parsedmarc)', () => {
     try {
       await expect(
         extractReportFromFilePath(file, { maxInputSize: 5 }),
-      ).rejects.toThrow('Report input exceeds the 5 byte limit');
+      ).rejects.toThrow('Report exceeds the 5 byte limit');
       await expect(extractReportFromFilePath(file)).resolves.toBe(
         '<feedback/>',
       );

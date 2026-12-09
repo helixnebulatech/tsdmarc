@@ -21,6 +21,7 @@ import {
   DEFAULT_MAX_WORKER_HEAP_MB,
   DEFAULT_MAX_XML_DEPTH,
   DEFAULT_MAX_XML_NODES,
+  DEFAULT_MAX_XML_TAG_LENGTH,
 } from 'tsdmarc';
 
 /** Values from the command line. */
@@ -267,13 +268,20 @@ export interface CliOptions {
   maxAddressHeaderChars: number;
   /** `[general] max_expanded_email_size` (0: no limit; not in parsedmarc). */
   maxExpandedEmailSize: number;
-  /** `[general] max_normalized_records` (0: no limit; not in parsedmarc). */
+  /** `[general] max_normalized_records` (0: no limit; parsedmarc's constant). */
   maxNormalizedRecords: number;
-  /** `[general] max_xml_depth` (0: no limit; not in parsedmarc). */
+  /** `[general] max_xml_depth` (0: no limit; parsedmarc's constant). */
   maxXmlDepth: number;
-  /** `[general] max_xml_nodes` (0: no limit; not in parsedmarc). */
+  /** `[general] max_xml_nodes` (0: no limit; parsedmarc's constant). */
   maxXmlNodes: number;
-  /** `[general] max_smtp_tls_report_size` (0: no limit; not in parsedmarc). */
+  /** `[general] max_xml_tag_length` (0: no limit; parsedmarc's constant). */
+  maxXmlTagLength: number;
+  /**
+   * `[general] max_smtp_tls_report_size` (0: only the 32 MiB report cap;
+   * not in parsedmarc).
+   *
+   * @deprecated parsedmarc 11.3.0 caps every report at 32 MiB.
+   */
   maxSmtpTlsReportSize: number;
   /** `[general] max_lookups_per_report` (0: no limit; not in parsedmarc). */
   maxLookupsPerReport: number;
@@ -545,6 +553,7 @@ export function createOptions(args: Partial<CliArgs> = {}): CliOptions {
     maxNormalizedRecords: DEFAULT_MAX_NORMALIZED_RECORDS,
     maxXmlDepth: DEFAULT_MAX_XML_DEPTH,
     maxXmlNodes: DEFAULT_MAX_XML_NODES,
+    maxXmlTagLength: DEFAULT_MAX_XML_TAG_LENGTH,
     maxSmtpTlsReportSize: DEFAULT_MAX_SMTP_TLS_REPORT_SIZE,
     maxLookupsPerReport: DEFAULT_MAX_LOOKUPS_PER_REPORT,
     maxFailedLookupsPerReport: DEFAULT_MAX_FAILED_LOOKUPS_PER_REPORT,

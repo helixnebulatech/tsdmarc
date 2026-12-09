@@ -19,7 +19,11 @@ import {
   DEFAULT_DNS_MAX_RETRIES,
   DEFAULT_DNS_TIMEOUT,
   MAX_FAILED_REVERSE_DNS_SECONDS_PER_REPORT,
+  MAX_NORMALIZED_RECORDS,
   MAX_REVERSE_DNS_SECONDS_PER_REPORT,
+  MAX_XML_DEPTH,
+  MAX_XML_NODES,
+  MAX_XML_TAG_LENGTH,
 } from './constants';
 import type { IPAddressInfo, ReverseDNSMap } from './types';
 
@@ -261,30 +265,43 @@ export interface ParserOptions {
    */
   maxLookupTimePerReport: number;
   /**
-   * Most records an aggregate report may have once its timespan is
-   * normalized into daily buckets; `0` disables the check. Sender-chosen
-   * dates and counts turn one `<record>` into one record per day, for up to
-   * 2.9 million days. A record with few messages only takes as many days as
-   * it has messages. Larger reports raise `InvalidAggregateReport`. Not in
-   * parsedmarc. Default: 250,000.
+   * Most records per-day normalization may produce from one aggregate
+   * report: its `<record>` elements times the days its range touches
+   * (parsedmarc's `MAX_NORMALIZED_RECORDS`). tsdmarc also weighs each record
+   * by its size, so a record that repeats as much output as several weighs
+   * as several (not in parsedmarc). A report over it keeps its records
+   * whole, over its own range (`timespan_requires_normalization` false), with
+   * a warning; `0` disables the check. Default: 250,000.
    */
   maxNormalizedRecords: number;
   /**
-   * Deepest element nesting accepted in an aggregate report's XML; `0`
-   * disables the check. Deeper reports raise `InvalidAggregateReport`. Not
-   * in parsedmarc. Default: 100,000.
+   * Deepest element nesting accepted in an aggregate report's XML
+   * (parsedmarc's `MAX_XML_DEPTH`); `0` disables the check. Deeper reports
+   * raise `InvalidAggregateReport`. Default: 100.
    */
   maxXmlDepth: number;
   /**
-   * Most elements and attributes accepted in an aggregate report's XML; `0`
-   * disables the check. Larger reports raise `InvalidAggregateReport`. Not
-   * in parsedmarc. Default: 5,000,000.
+   * Most elements and attributes accepted in an aggregate report's XML
+   * (parsedmarc's `MAX_XML_NODES`), also checked before parsing as the
+   * number of `=` characters and while recovering malformed XML; `0`
+   * disables the check. Larger reports raise `InvalidAggregateReport`.
+   * Default: 1,000,000.
    */
   maxXmlNodes: number;
   /**
+   * Longest text between a `<` and the next `>` in an aggregate report's
+   * XML, in characters (parsedmarc's `MAX_XML_TAG_LENGTH`); `0` disables the
+   * check. A longer one raises `InvalidAggregateReport` before parsing.
+   * Default: 65,536.
+   */
+  maxXmlTagLength: number;
+  /**
    * Largest SMTP TLS report accepted, in bytes of JSON (UTF-16 code units
-   * for text input); `0` disables the check. Larger reports raise
-   * `InvalidSMTPTLSReport`. Not in parsedmarc. Default: 10 MiB.
+   * for text input), on top of the 32 MiB cap every report has
+   * (`MAX_DECOMPRESSED_REPORT_SIZE`); `0` (the default) adds no limit.
+   *
+   * @deprecated parsedmarc 11.3.0 caps SMTP TLS reports at 32 MiB itself,
+   * which tsdmarc now applies; this stricter limit only applies when set.
    */
   maxSmtpTlsReportSize: number;
   /**
@@ -323,13 +340,20 @@ export const DEFAULT_MAX_ADDRESS_HEADER_CHARS = 262_144;
 /** Default {@link ParserOptions.maxExpandedEmailSize}: 512 MiB. */
 export const DEFAULT_MAX_EXPANDED_EMAIL_SIZE: number = 512 * 1024 * 1024;
 /** Default {@link ParserOptions.maxNormalizedRecords}. */
-export const DEFAULT_MAX_NORMALIZED_RECORDS = 250_000;
+export const DEFAULT_MAX_NORMALIZED_RECORDS: number = MAX_NORMALIZED_RECORDS;
 /** Default {@link ParserOptions.maxXmlDepth}. */
-export const DEFAULT_MAX_XML_DEPTH = 100_000;
+export const DEFAULT_MAX_XML_DEPTH: number = MAX_XML_DEPTH;
 /** Default {@link ParserOptions.maxXmlNodes}. */
-export const DEFAULT_MAX_XML_NODES = 5_000_000;
-/** Default {@link ParserOptions.maxSmtpTlsReportSize}: 10 MiB. */
-export const DEFAULT_MAX_SMTP_TLS_REPORT_SIZE: number = 10 * 1024 * 1024;
+export const DEFAULT_MAX_XML_NODES: number = MAX_XML_NODES;
+/** Default {@link ParserOptions.maxXmlTagLength}. */
+export const DEFAULT_MAX_XML_TAG_LENGTH: number = MAX_XML_TAG_LENGTH;
+/**
+ * Default {@link ParserOptions.maxSmtpTlsReportSize}: no limit beyond the
+ * 32 MiB report cap.
+ *
+ * @deprecated See {@link ParserOptions.maxSmtpTlsReportSize}.
+ */
+export const DEFAULT_MAX_SMTP_TLS_REPORT_SIZE: number = 0;
 /** Default {@link ParserOptions.jobTimeout}: one hour. */
 export const DEFAULT_JOB_TIMEOUT = 3600;
 /** Default {@link ParserOptions.maxWorkerHeapMb}. */
@@ -410,6 +434,7 @@ export const DEFAULT_PARSER_OPTIONS: Readonly<ParserOptions> = Object.freeze({
   maxNormalizedRecords: DEFAULT_MAX_NORMALIZED_RECORDS,
   maxXmlDepth: DEFAULT_MAX_XML_DEPTH,
   maxXmlNodes: DEFAULT_MAX_XML_NODES,
+  maxXmlTagLength: DEFAULT_MAX_XML_TAG_LENGTH,
   maxSmtpTlsReportSize: DEFAULT_MAX_SMTP_TLS_REPORT_SIZE,
   jobTimeout: DEFAULT_JOB_TIMEOUT,
   maxWorkerHeapMb: DEFAULT_MAX_WORKER_HEAP_MB,
