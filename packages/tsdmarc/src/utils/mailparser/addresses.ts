@@ -2,9 +2,10 @@
 // recovery for RFC 5322 / RFC 6532 header values, plus `get_addresses()`
 // and the encoded-word checks shared with the unstructured headers.
 //
-// Inputs here are always well-formed strings (the message was decoded from
-// UTF-8 with replacement), so the surrogate checks of the original never
-// fire; they are kept where they are cheap.
+// parsedmarc decodes an email from UTF-8 with replacement, so its header
+// values hold no lone surrogate, but a string handed to `MailParser` can:
+// as in mail-parser, such an item is an `invalid-utf8` defect and its
+// display name and raw text show the surrogate as `\uXXXX`.
 
 import { PyValueError } from '../../internal/py';
 import {
@@ -19,6 +20,7 @@ import { HeaderParseError } from '../py-email/errors';
 import { decodeHeader } from '../py-email/header';
 import { type AddressPair, getaddresses } from '../py-email/utils';
 import { PY_WS_CLASS, pyLen, pyStrip } from '../py-str';
+import { backslashReplace } from './guard';
 
 const FOLD = /\r?\n[ \t]+/gu;
 const ENCODED_WORD = new RegExp(
@@ -412,7 +414,7 @@ function displayName(value: string): string {
       result += char;
     }
   }
-  return stripFws(result);
+  return backslashReplace(stripFws(result));
 }
 
 /** `_decoded_word()`: decode one RFC 2047 word at `start`. */
@@ -654,7 +656,7 @@ export function parseAddressHeader(
     if (reason) {
       diagnostics.push({
         reason,
-        raw: item.raw,
+        raw: backslashReplace(item.raw),
         recovered: selected.length > 0,
         candidates: candidates.map(([displayName_, address]) => ({
           display_name: displayName_,
