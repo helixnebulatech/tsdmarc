@@ -13,3 +13,5 @@ pnpm fixtures
 mail-parser is pinned to the version tsdmarc ports (`src/utils/mailparser/`): a newer one changes parsed samples.
 
 Parsing runs offline with the bundled files only, and with `TZ=UTC`, so the output is deterministic.
+
+The other `generate_*.py` scripts write the differential corpora next to the modules they test; each one's docstring says how to run it. The mail-parser corpus (`packages/tsdmarc/src/utils/__fixtures__/mailparser/corpus.json`) takes two steps: `capture_mailparser_inputs.py` collects the messages mail-parser's own test suite parses (it needs a checkout of the ported tag and pytest, see its docstring), then `generate_mailparser.py` fills in mail-parser's output with `.venv`.

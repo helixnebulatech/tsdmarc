@@ -1,0 +1,20 @@
+From: a@example.com
+Subject: continuations
+MIME-Version: 1.0
+Content-Type: multipart/mixed; boundary="b"
+
+--b
+Content-Type: application/octet-stream; name*="first"; name*1="-second.bin"
+Content-Disposition: attachment; filename*0="a"; filename*0="b"; filename*1=".bin"
+
+DATA
+--b
+Content-Type: text/plain; charset*=utf-8''utf%2D8
+Content-Disposition: attachment; filename*=utf-8é''x.txt
+
+TEXT
+--b
+Content-Type: text/plain; charset="utf-8é"
+
+body in ill-formed charset
+--b--

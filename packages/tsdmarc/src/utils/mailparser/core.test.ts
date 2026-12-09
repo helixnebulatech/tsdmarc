@@ -1,5 +1,5 @@
 // Header decoding, MIME metadata recovery and the serialization budget,
-// ported from mail-parser 4.9.0's tests/test_security_recovery.py (the
+// ported from mail-parser's tests/test_security_recovery.py (4.14.0; the
 // `string` factory: tsdmarc parses decoded text, never surrogateescaped
 // bytes).
 
@@ -11,7 +11,7 @@ import { SerializationBudget, SerializationLimitError } from './serialization';
 
 const parse = (text: string): MailParser => MailParser.fromString(text);
 
-describe('header decoding (mail-parser 4.9.0)', () => {
+describe('header decoding (mail-parser 4.14.0)', () => {
   it.each([
     ['日本語 =?utf-8?q?test?=', '日本語 test'],
     ['=?utf-8?q?test?= café', 'test café'],
@@ -126,7 +126,7 @@ describe('header decoding (mail-parser 4.9.0)', () => {
 
   it.each([
     ['=?iso-8859-1?q?caf=E9?=\r\n \t=?utf-8?q?_ok?=', 'café ok'],
-    ['one\r\n \r\n two', 'one\r\n \r\n two'],
+    ['one\r\n \r\n two', 'one  two'],
   ])(
     'test_valid_and_obsolete_header_folding_remains_readable (%j)',
     (value, expected) => {
@@ -149,7 +149,7 @@ describe('header decoding (mail-parser 4.9.0)', () => {
   });
 });
 
-describe('MIME metadata (mail-parser 4.9.0)', () => {
+describe('MIME metadata (mail-parser 4.14.0)', () => {
   it.each([
     'Content-Type: text/plain; charset="utf\0-8"',
     "Content-Type: text/plain; charset*=utf\0-8''utf-8",
@@ -211,7 +211,7 @@ function nestedAttachments(depth: number, leaf = 'x'): string {
   return raw;
 }
 
-describe('serialization budget (mail-parser 4.9.0)', () => {
+describe('serialization budget (mail-parser 4.14.0)', () => {
   it.each([40, 80, 160])(
     'test_container_budget_recovers_leaf_and_neighbors (%i)',
     depth => {

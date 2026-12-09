@@ -181,11 +181,11 @@ describe('generator errors', () => {
 
 describe('encoded-word charsets', () => {
   it.each(['ut\0f-8', 'utf-8\0', '\0'])(
-    'keeps a header whose charset name has a NUL (%j) literal, like mail-parser 4.9',
+    'keeps a header whose charset name has a NUL (%j) literal, like mail-parser 4.14',
     charset => {
-      // Python: bytes.decode() rejects the codec name with
-      // ValueError('embedded null character'); mail-parser 4.9.0 keeps the
-      // whole value and records the defect (4.8.0 failed the parse).
+      // mail-parser 4.14.0 refuses the name before any codec lookup (RFC
+      // 2978 section 2.3), keeps the whole value and records the defect
+      // (4.9.0 named Python's ValueError, 4.8.0 failed the parse).
       const subject = `=?${charset}?q?abc?= tail`;
       const parser = MailParser.fromString(
         `From: a@b.c\nSubject: ${subject}\n\nbody\n`,
@@ -204,7 +204,7 @@ describe('encoded-word charsets', () => {
       expect(parser.mail.defects).toEqual([
         {
           'header-decoding': [
-            `HeaderDecodeDefect: part 0, subject[0]: invalid-encoded-word: ValueError; raw='${subject.replace('\0', '\\x00')}'`,
+            `HeaderDecodeDefect: part 0, subject[0]: invalid-encoded-word: invalid-charset-name; raw='${subject.replace('\0', '\\x00')}'`,
           ],
         },
       ]);

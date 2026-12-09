@@ -344,8 +344,15 @@ class FeedParser {
   private readonly limits: ParseLimits | null;
   private parts = 0;
   private headerLines = 0;
+  private readonly factory: () => Message;
 
-  constructor(text: string, maxNesting: number, limits: ParseLimits | null) {
+  constructor(
+    text: string,
+    maxNesting: number,
+    limits: ParseLimits | null,
+    factory: () => Message = () => new Message(),
+  ) {
+    this.factory = factory;
     this.input = new LineBuffer(text, limits?.maxBoundaryTests ?? 0);
     this.maxNesting = maxNesting;
     this.limits = limits;
@@ -386,7 +393,7 @@ class FeedParser {
         throw limitExceeded('max_depth', limits.maxDepth);
       }
     }
-    const message = new Message();
+    const message = this.factory();
     if (this.cur !== null && this.digests.has(this.cur)) {
       message.setDefaultType('message/rfc822');
     }
@@ -616,12 +623,13 @@ class FeedParser {
  * out of recursion depth; the default is what a top-level call allows.
  * With `limits`, it is mailsuite's bounded parser instead: it throws
  * {@link MessageLimitExceeded} as soon as a count goes past its limit (see
- * `checkMessageLimits()`).
+ * `checkMessageLimits()`). `factory` builds every part (`_class`).
  */
 export function messageFromString(
   text: string,
   maxNesting: number = MESSAGE_FROM_STRING_MAX_NESTING,
   limits: ParseLimits | null = null,
+  factory?: () => Message,
 ): Message {
-  return new FeedParser(text, maxNesting, limits).parse();
+  return new FeedParser(text, maxNesting, limits, factory).parse();
 }

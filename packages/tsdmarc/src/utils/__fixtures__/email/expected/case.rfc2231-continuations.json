@@ -1,0 +1,73 @@
+{
+  "input": "cases/rfc2231-continuations.eml",
+  "result": {
+    "attachments": [
+      {
+        "binary": true,
+        "charset": null,
+        "content-disposition": "attachment; filename*0=\"a\"; filename*0=\"b\"; filename*1=\".bin\"",
+        "content-id": "",
+        "content_transfer_encoding": "base64",
+        "filename": "ab.bin",
+        "mail_content_type": "application/octet-stream",
+        "payload": "REFUQQ==",
+        "safe_filename": "ab.bin",
+        "sha256": "c97c29c7a71b392b437ee03fd17f09bb10b75e879466fc0eb757b2c4a78ac938"
+      },
+      {
+        "binary": true,
+        "charset": "utf-8",
+        "content-disposition": "attachment; filename*=utf-8é''x.txt",
+        "content-id": "",
+        "content_transfer_encoding": "base64",
+        "filename": "x.txt",
+        "mail_content_type": "text/plain",
+        "payload": "VEVYVA==",
+        "safe_filename": "x.txt",
+        "sha256": "e4ba216b53e675d3ce45a8584de79ecc013718ef83ebd53f29d47d97af594386"
+      }
+    ],
+    "bcc": [],
+    "body": "body in ill-formed charset",
+    "cc": [],
+    "content-type": "multipart/mixed; boundary=\"b\"",
+    "date": null,
+    "defects": [
+      {
+        "mime-headers": [
+          "MimeHeaderDefect: part 1, content-type[0]: invalid-parameter-continuation; raw='application/octet-stream; name*=\"first\"; name*1=\"-second.bin\"'",
+          "MimeHeaderDefect: part 1, content-disposition[0]: invalid-parameter-continuation; raw='attachment; filename*0=\"a\"; filename*0=\"b\"; filename*1=\".bin\"'"
+        ]
+      },
+      {
+        "mime-headers": [
+          "MimeHeaderDefect: part 2, invalid-filename-charset: raw parameter=('utf-8é', '', 'x.txt')"
+        ]
+      },
+      {
+        "mime-headers": [
+          "MimeHeaderDefect: part 3, invalid-charset-parameter: raw='utf-8é'"
+        ]
+      }
+    ],
+    "defects_categories": ["MimeHeaderDefect"],
+    "filename_safe_subject": "continuations",
+    "from": {
+      "address": "a@example.com",
+      "display_name": null,
+      "domain": "example.com",
+      "local": "a"
+    },
+    "has_defects": true,
+    "headers": {
+      "Content-Type": "multipart/mixed; boundary=\"b\"",
+      "From": [["", "a@example.com"]],
+      "MIME-Version": "1.0",
+      "Subject": "continuations"
+    },
+    "mime-version": "1.0",
+    "reply_to": [],
+    "subject": "continuations",
+    "to": []
+  }
+}

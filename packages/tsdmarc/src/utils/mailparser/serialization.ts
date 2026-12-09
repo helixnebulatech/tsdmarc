@@ -1,4 +1,4 @@
-// Port of mail-parser 4.9.0 `mailparser/serialization.py`: a per-parse
+// Port of mail-parser 4.14.0 `mailparser/serialization.py`: a per-parse
 // budget on the text generated for multipart attachments, which copy their
 // whole subtree once per nesting level.
 
