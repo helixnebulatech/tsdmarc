@@ -118,20 +118,27 @@ labels = host=mail.example.com
 | `dns_timeout` | float | `2.0` | DNS timeout, in seconds |
 | `dns_retries` | int | `0` | Retries after a DNS timeout or transient error |
 | `max_email_size` | int | `52428800` (50 MiB) | **tsdmarc only.** Largest email parsed, in bytes; `0` disables the limit. Larger messages are moved to the `Invalid` folder without being downloaded when the server reports their size |
-| `max_mime_parts` | int | `10000` | **tsdmarc only.** Most MIME boundary lines in an email, and most parts the parser may create from it; `0` disables the limit |
-| `max_header_lines` | int | `100000` | **tsdmarc only.** Most header lines in an email, over all its parts; `0` disables the limit |
-| `max_expanded_email_size` | int | `536870912` (512 MiB) | **tsdmarc only.** Most text, in characters, that re-serializing the parts of one email may produce (size × nesting depth; characters of text beyond Latin-1 count twice); `0` disables the limit |
-| `max_normalized_records` | int | `250000` | **tsdmarc only.** Most records of an aggregate report once split into daily buckets; larger reports are invalid. `0` disables the limit |
-| `max_xml_depth` | int | `100000` | **tsdmarc only.** Deepest element nesting in an aggregate report's XML; `0` disables the limit |
-| `max_xml_nodes` | int | `5000000` | **tsdmarc only.** Most elements and attributes in an aggregate report's XML; `0` disables the limit |
-| `max_smtp_tls_report_size` | int | `10485760` (10 MiB) | **tsdmarc only.** Largest SMTP TLS report, in bytes of JSON; `0` disables the limit |
-| `max_lookups_per_report` | int | `100000` | **tsdmarc only.** Most source IPs of one aggregate report looked up over the network; later IPs only get the IP database. `0` disables the limit |
-| `max_failed_lookups_per_report` | int | `256` | **tsdmarc only.** Most reverse DNS lookups of one aggregate report that may fail or time out before the rest are skipped; `0` disables the limit |
-| `max_lookup_time_per_report` | int | `600` | **tsdmarc only.** Seconds of network lookups (reverse DNS, IPinfo API) one aggregate report may use before the rest are skipped; `0` disables the limit |
-| `job_timeout` | int | `3600` | **tsdmarc only.** Seconds one email or file may take to parse. A mailbox message over it is retried, then moved to `Unsaved`, never deleted; a file given on the command line counts as failed. With `n_procs = 1` only mailbox messages are checked, between records. `0` disables the limit |
+| `max_mime_parts` | int | `10000` | **tsdmarc only** (mailsuite's fixed `max_parts`). Most parts in an email: the message itself, its MIME parts, `message/*` bodies and each block of a delivery-status body; `0` disables the limit |
+| `max_part_depth` | int | `100` | **tsdmarc only** (mailsuite's fixed `max_depth`). Deepest nesting of parts in an email, the message itself being 1; `0` disables the limit |
+| `max_boundary_tests` | int | `20000000` | **tsdmarc only** (mailsuite's fixed `max_boundary_tests`). Most tests of a line against an open multipart boundary while parsing an email (the parse time grows with lines times nesting); `0` disables the limit |
+| `max_header_lines` | int | `100000` | **tsdmarc only** (mailsuite's fixed `max_header_lines`). Most header lines in an email, over all its parts, counted per header block (folded lines and lines kept only as defects included); `0` disables the limit |
+| `max_header_field_length` | int | `65536` | **tsdmarc only** (mailsuite's fixed `max_header_field_length`). Longest header field, in characters of its name, colon and raw value, folded lines included; `0` disables the limit |
+| `max_address_header_chars` | int | `262144` | **tsdmarc only** (mailsuite's fixed `max_address_header_chars`). Most characters in the values of the `From`, `Reply-To`, `To`, `Cc`, `Bcc`, `Delivered-To` and `Sender` headers, over all parts; `0` disables the limit |
+| `max_expanded_email_size` | int | `536870912` (512 MiB) | **tsdmarc only.** Most text, in characters, that tsdmarc may re-serialize from the parts of one email (a failure report's feedback part and sample; characters of text beyond Latin-1 count twice); `0` disables the limit |
+| `max_normalized_records` | int | `250000` | **tsdmarc only** (parsedmarc's fixed limit). Most records per-day normalization may make from one aggregate report (its records times the days its range touches; tsdmarc also counts a large record as several). A report over it is not normalized: its records cover the whole range, with a warning. `0` disables the limit |
+| `max_xml_depth` | int | `100` | **tsdmarc only** (parsedmarc's fixed limit). Deepest element nesting in an aggregate report's XML; `0` disables the limit |
+| `max_xml_nodes` | int | `1000000` | **tsdmarc only** (parsedmarc's fixed limit). Most elements and attributes in an aggregate report's XML, also checked as the number of `=` before parsing and while recovering malformed XML; `0` disables the limit |
+| `max_xml_tag_length` | int | `65536` | **tsdmarc only** (parsedmarc's fixed limit). Longest text between a `<` and the next `>` in an aggregate report's XML; `0` disables the limit |
+| `max_smtp_tls_report_size` | int | `0` | **tsdmarc only, deprecated.** Largest SMTP TLS report, in bytes of JSON, on top of the 32 MiB limit every report has; `0` (the default) adds no limit |
+| `max_lookups_per_report` | int | `100000` | **tsdmarc only.** Most source IPs of one aggregate report looked up online; later IPs are enriched from the local IP database and reverse DNS map only. `0` disables the limit |
+| `max_failed_lookup_time_per_report` | int | `120` | **tsdmarc only** (parsedmarc's fixed limit). Seconds one aggregate report may spend in reverse DNS lookups that find no PTR record or take at least 1 s; later IPs are enriched from the local IP database and reverse DNS map only. `0` disables the limit |
+| `max_lookup_time_per_report` | int | `600` | **tsdmarc only** (parsedmarc's fixed limit). Seconds one aggregate report may spend in all its reverse DNS lookups; later IPs are handled the same way. `0` disables the limit |
+| `max_failed_lookups_per_report` | int | — | Deprecated and ignored, with a warning; use `max_failed_lookup_time_per_report` |
+| `parse_timeout` | float | `0` | Seconds parsing one report file, mbox message or mailbox message may take before it is stopped and treated as invalid: a file is logged as `Failed to parse <file> - Parsing took longer than parse_timeout (<n> seconds) and was stopped` and moved to `Invalid` under `archive_directory`, an mbox message is skipped with a warning, and a mailbox message is moved to the `Invalid` folder (deleted with `delete_invalid`). With a timeout, parsing always runs in worker threads (even with `n_procs = 1`), and only the overdue worker is stopped. `0` disables it; `300` is a reasonable value. Anything but a number of seconds, 0 or greater, stops startup with `parse_timeout must be a number of seconds, 0 or greater, got '<value>'` |
+| `job_timeout` | int | `3600` | **tsdmarc only.** Seconds one email or file may take to parse. Unlike `parse_timeout`, a mailbox message over it is not invalid: it is retried, then moved to `Unsaved`, never deleted; a file given on the command line counts as failed. Without workers (`n_procs = 1` and no `parse_timeout`) only mailbox messages are checked, between records. The earlier of the two timeouts applies. `0` disables the limit |
 | `max_worker_heap_mb` | int | `2048` | **tsdmarc only.** Heap limit of each parsing worker, in MiB (Bun ignores it); `0` keeps the runtime's limit. A mailbox message whose worker runs out of memory or crashes is handled as with `job_timeout` |
 
-The size and work limits above (`max_email_size` to `max_worker_heap_mb`) reject negative values as invalid configuration. A report over one of them is invalid, like any other unparseable report; see [Security](../security/#parsing-untrusted-input).
+The size and work limits above (`max_email_size` to `max_worker_heap_mb`) reject negative values as invalid configuration. A report or email over one of them is invalid, like any other unparseable report (an email over a structure limit is logged as `Message rejected: Message exceeds <limit> (<value>)`); see [Security](../security/#parsing-untrusted-input). parsedmarc has the same limits as fixed values; tsdmarc makes them configurable.
 
 :::caution
 It is strongly recommended **not** to set `nameservers`. By default tsdmarc uses [Cloudflare's public resolvers](https://1.1.1.1/), which are much faster and more reliable than most alternatives. Use it only if your network blocks DNS requests to outside resolvers, or blocks plain DNS entirely.
@@ -177,7 +184,8 @@ Settings shared by every mailbox type.
 | `test` | bool | `False` | Don't move or delete any message |
 | `batch_size` | int | `10` | Messages read and processed before saving; `0` for no limit |
 | `check_timeout` | int | `30` | Seconds to wait for an IMAP IDLE response, or between checks |
-| `max_unsaved_retries` | int | `2` | Retries of a batch whose reports couldn't be saved before its messages move to `<archive_folder>/Unsaved`. `0` moves them on the first failure; negative values are rejected. Counted in memory, per process |
+| `max_unsaved_retries` | int | `2` | Retries of a batch whose reports couldn't be saved before its messages move to `<archive_folder>/Unsaved`. `0` moves them on the first failure; negative values are rejected. Counted in memory, per process. A message that crashes tsdmarc while it is parsed is a different case, counted on disk by `attempts_file` |
+| `attempts_file` | path | — | JSON file counting the messages whose parsing never finished because the process died. After two such attempts a message is moved to `Invalid` (or deleted with `delete_invalid`) without being parsed again. The directory must be writable; the file is created on first use, with mode `0600`. See [Mailboxes](../mailboxes/#messages-that-crash-tsdmarc-are-not-retried-forever) |
 | `since` | str | — | Only messages newer than this: a number and a unit, `m` (minutes), `h` (hours), `d` (days) or `w` (weeks), such as `5m`, `3h`, `2d`, `1w`. Invalid values fall back to `1d` |
 
 The four `delete_*` options each override `delete` for one kind of message; the others keep inheriting it. `delete = True` with `delete_failure = False` archives failure report messages and deletes the others.
@@ -250,7 +258,7 @@ Requires `@tsdmarc/elasticsearch` (client v9; works with Elasticsearch 8 and 9).
 
 | Option | Type | Default | Description |
 | --- | --- | --- | --- |
-| `hosts` | list | **required** | Hosts and ports or URLs, such as `127.0.0.1:9200` or `https://localhost:9200`. Don't put credentials in the URL; use `user` and `password` (or `api_key`) |
+| `hosts` | list | **required** | Hosts and ports or URLs, such as `127.0.0.1:9200` or `https://localhost:9200`. Don't put credentials in the URL; use `user` and `password` (or `api_key`). A setting no client can be built from stops startup with `Elasticsearch: could not build a client from the hosts setting (details withheld because they may include credentials; URL-encode special characters in the password, or use the separate user and password settings)` |
 | `user` | str | — | Basic auth username |
 | `password` | str | — | Basic auth password |
 | `api_key` | str | — | API key (Base64). Alias: `apiKey` |
@@ -265,7 +273,7 @@ Requires `@tsdmarc/elasticsearch` (client v9; works with Elasticsearch 8 and 9).
 | `number_of_replicas` | int | `0` | Replicas of new indexes, or of each backing index of a data stream |
 | `use_data_streams` | bool | `False` | Save each report type to a data stream named like the index without the date (`dmarc_aggregate`, …) instead of dated indexes. tsdmarc creates the stream and its index template; retention is left to an ILM policy you attach. Requires Elasticsearch 8.7 or later. See [Data streams](../outputs/#data-streams-and-records-retention) |
 | `serverless` | bool | `False` | Target an Elastic Cloud Serverless project: `number_of_shards` and `number_of_replicas` are not sent (at index creation or in a data stream's template) |
-| `max_indexes_per_report` | int | `31` | **tsdmarc only.** Most indexes one aggregate report may spread over (its sender picks the dates); later records go to its first index. `0` disables the limit. Doesn't apply to data streams |
+| `max_indexes_per_report` | int | `31` | **tsdmarc only** (parsedmarc's fixed limit). Most dated indexes one aggregate report may spread over (its sender picks the dates); later records go to its first index, with a warning. `0` disables the limit. Doesn't apply to data streams |
 
 ## `[opensearch]`
 
@@ -273,7 +281,7 @@ Requires `@tsdmarc/opensearch`.
 
 | Option | Type | Default | Description |
 | --- | --- | --- | --- |
-| `hosts` | list | **required** | Hosts and ports or URLs, as for Elasticsearch. Don't put credentials in the URL; use `user` and `password` |
+| `hosts` | list | **required** | Hosts and ports or URLs, as for Elasticsearch (the error names `OpenSearch`). Don't put credentials in the URL; use `user` and `password` |
 | `user` | str | — | Basic auth username |
 | `password` | str | — | Basic auth password |
 | `api_key` | str | — | Accepted like parsedmarc, but never sent (opensearch-py ignores a client-level API key). Alias: `apiKey` |
@@ -355,19 +363,19 @@ Requires `@tsdmarc/postgres`. Tables are created on first use.
 
 | Option | Type | Default | Description |
 | --- | --- | --- | --- |
-| `connection_string` | str | — | A libpq URI (`postgresql://user@host/dbname`) or `key=value` string. When set, the options below except `query_timeout` are ignored. Prefer the separate `host`, `user`, `password` and `database` options, and don't put the password in the string: a malformed connection string can make the driver quote it in an error (tsdmarc masks it in the log) |
+| `connection_string` | str | — | A libpq URI (`postgresql://user@host/dbname`) or `key=value` string. When set, `host`, `port`, `user`, `password` and `database` are ignored; the `ssl*` options still apply and override the string's values. Prefer the separate `host`, `user`, `password` and `database` options, and don't put the password in the string: a malformed connection string can make the driver quote it in an error (tsdmarc masks it in the log), and with a connection string every connection error is withheld |
 | `host` | str | required unless `connection_string` | Server hostname or IP address |
 | `port` | int | `5432` | Server port |
 | `user` | str | — | Database user |
 | `password` | str | — | Database password |
 | `database` | str | — | Database name |
-| `sslmode` | str | `prefer` | **tsdmarc only.** libpq `sslmode`: `disable`, `allow`, `prefer`, `require`, `verify-ca` or `verify-full`. Only `verify-full` checks the server's identity; `prefer` falls back to plain text (see [PostgreSQL TLS](../outputs/#tls)) |
-| `sslrootcert` | path | `~/.postgresql/root.crt` if present | **tsdmarc only.** CA file to verify the server with, or `system` for the system's trusted roots (requires `verify-full`) |
+| `sslmode` | str | `require` | libpq `sslmode`: `disable`, `allow`, `prefer`, `require`, `verify-ca` or `verify-full` (any other value stops startup with `postgresql sslmode must be one of disable, allow, prefer, require, verify-ca, verify-full`). Only `verify-full` checks the server's identity; a server without TLS needs `disable` or `prefer` (see [PostgreSQL TLS](../outputs/#tls)) |
+| `sslrootcert` | path | `~/.postgresql/root.crt` if present | CA file to verify the server with, or `system` for the system's trusted roots (then `sslmode` defaults to `verify-full`) |
 | `sslcert` | path | `~/.postgresql/postgresql.crt` if present | **tsdmarc only.** Client certificate |
 | `sslkey` | path | `~/.postgresql/postgresql.key` | **tsdmarc only.** Client private key (mode `0600` or stricter) |
 | `query_timeout` | int | `300` | **tsdmarc only.** Seconds to wait for each statement; `0` waits forever, as parsedmarc does. A statement over it fails the save and the next save reconnects. Also applies with `connection_string` |
 
-With `connection_string`, put the `ssl*` options in the string instead; in the section they are ignored with an error. Missing values fall back to the libpq `PG*` environment variables (`PGPASSWORD`, `PGSSLMODE`, …).
+The `ssl*` options apply with `connection_string` too, and win over the string's own values. Missing values fall back to the libpq `PG*` environment variables (`PGPASSWORD`, `PGSSLMODE`, …).
 
 ## `[syslog]`
 

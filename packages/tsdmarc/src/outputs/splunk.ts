@@ -69,9 +69,10 @@ function schemeAndNetloc(url: string): string {
 }
 
 /**
- * The event time of an SMTP TLS report, or `null` when its `start-datetime`
- * is no date: the parser keeps that value as the sender wrote it (any JSON
- * type), and one such report must not cost the batch its Splunk events.
+ * The event time of an SMTP TLS report, or `null` when its `begin_date` is
+ * no date: the parser refuses such a `start-datetime` (as parsedmarc 11.3.0
+ * does), but a hand-built report can hold one, and one such report must not
+ * cost the batch its Splunk events.
  */
 function smtpTlsEventTime(report: SMTPTLSReport): number | null {
   try {

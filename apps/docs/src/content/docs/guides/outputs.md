@@ -94,11 +94,15 @@ await saveAggregateReportToElasticsearch(report, { client: tenantClient });
 await tenantClient.close();
 ```
 
-The save functions create new indexes with `date_detection: false` and explicit mappings for the date fields (`date_range`, `date_begin`, `date_end`, `arrival_date`, `sample.date`), so a text field that happens to look like a date (a report ID such as `2026-11-01`) can't be mapped as `date` by the first document. parsedmarc creates bare indexes. Existing indexes are not changed, and `createIndexes()` without `mappings` still creates bare ones.
+A single aggregate report creates at most 31 dated indexes, as in parsedmarc 11.3: when its records would use more, the later records are saved to the report's first dated index with their own dates, and a warning is logged (`<n> records of report <id> were saved to <index> instead of their own dated index: a report may create at most 31 indexes`). tsdmarc makes the limit configurable (`max_indexes_per_report`, `maxIndexesPerReport` in the save options; `0` removes it). Reports with many different dates still create one index per date, and data streams are affected by neither. A report whose begin or end date (aggregate), begin date (SMTP TLS) or `Arrival-Date` (failure) is more than two days in the future is rejected as invalid, because those dates name the dated indexes; past dates are not bounded.
 
-The sender of an aggregate report picks its `date_range`, and each day gets its own index, so a small report could create hundreds of indexes and use up the shard limit. tsdmarc spreads one report over at most 31 indexes (`max_indexes_per_report`, `maxIndexesPerReport` in the save options; `0` removes the limit): later records go to the report's first index, with their dates unchanged.
+### Field mappings
 
-Failure indexes map a fixed list of `sample.headers` fields (those the shipped dashboards use, plus a few such as `cc` and `received-spf`), with `dynamic: false` for the rest. Every header is still saved and shown, but only the listed ones can be searched; dots in header names become `_`. Mapping every header name a sender sends, as parsedmarc does, can reach the index's 1,000-field limit and get later samples of that index rejected. Indexes created by earlier versions keep their mapping.
+As in parsedmarc 11.2.2 and later, the save functions create indexes and data stream templates with date detection off and the date fields declared (`date_range`, `date_begin`, `date_end`, `arrival_date`, `@timestamp` and `sample.date`), so a report can't make a text field such as `report_id` a date and block every later report for that index. `message_count` and `original_timespan_seconds` are `long` fields of the aggregate documents.
+
+In failure reports, only these sample headers are indexed: `authentication-results`, `auto-submitted`, `cc`, `content-transfer-encoding`, `content-type`, `date`, `from`, `in-reply-to`, `message-id`, `mime-version`, `received`, `references`, `reply-to`, `return-path`, `subject`, `thread-index`, `thread-topic`, `to`, `x-auto-response-suppress`, `x-exclaimer-md-config`, `x-linkedin-fe`, `x-mailer`, `x-ms-exchange-generated-message-source`, `x-ms-exchange-inbox-rules-loop`, `x-ms-exchange-parent-message-id`, `x-ms-exchange-transport-fromentityheader`, `x-ms-has-attach`, `x-ms-tnef-correlator` and `x-onpremexternalip`. Every header is still kept in `_source` under its lower-cased name, with any `.` replaced by `_`, except a `From`, `To` or `Reply-To` header that holds no address, which is left out of the document.
+
+To make another header searchable, declare it under `sample.headers.properties` as `text` with a `keyword` sub-field: in the `dmarc_failure@custom` component template for a data stream, or in an index template whose `index_patterns` match the dated indexes (`dmarc_failure-*`). Either applies only to indexes created after it. Indexes created by earlier releases keep their mappings. The data stream template is put again by every process before its first save to the stream, so after upgrading, an existing stream's next backing index after a rollover gets these mappings too. `createIndexes()` without `mappings` still creates bare indexes.
 
 Every saved document carries an `@timestamp` field, with or without data streams: each record's begin date (`date_begin`) for aggregate reports (the report's begin date unless a report spanning more than a day was split into daily records), the arrival date for failure reports, and the report's begin date for SMTP TLS reports. These are the same dates that pick the dated index. Documents are written with `op_type=create`, which data streams require.
 
@@ -112,7 +116,7 @@ Before a process first saves to a stream, tsdmarc puts an index template named a
 
 - matches exactly the stream's name, with no wildcard, so it never applies to the dated indexes;
 - has priority 501 and sets `number_of_shards` and `number_of_replicas` from the configuration, for each new backing index;
-- maps `@timestamp` as a date, plus the same date fields and `sample.headers` mapping as the dated indexes tsdmarc creates (parsedmarc's template maps only `@timestamp`);
+- maps `@timestamp` as a date, and the other fields with the same [field mappings](#field-mappings) as the dated indexes;
 - includes a component template named `<stream>@custom`, such as `dmarc_aggregate@custom`, if one exists.
 
 Data streams need Elasticsearch 8.7 or later, because the template uses `ignore_missing_component_templates` to make the `@custom` component template optional. The template is put again in every process, so changes made to it directly don't last: put your own settings, such as the ILM policy, in the `@custom` component template.
@@ -229,11 +233,12 @@ The library API mirrors Elasticsearch's, including `createClient()` and the `cli
 
 ### Data streams on OpenSearch
 
-`use_data_streams = True` in `[opensearch]` (`useDataStreams: true`) works as for [Elasticsearch](#data-streams-and-records-retention): same stream names, template (priority 501, exact-name pattern, `@timestamp` and date mappings), duplicate check, `@timestamp` field and migration steps (the `_reindex` commands are the same). The differences:
+`use_data_streams = True` in `[opensearch]` (`useDataStreams: true`) works as for [Elasticsearch](#data-streams-and-records-retention): same stream names, template (priority 501, exact-name pattern, `@timestamp` and the [field mappings](#field-mappings)), duplicate check, `@timestamp` field and migration steps (the `_reindex` commands are the same). The differences:
 
 - There is no `@custom` component template: an [ISM](https://docs.opensearch.org/latest/im-plugin/ism/index/) policy attaches itself to the backing indices (`.ds-dmarc_aggregate-000001`, …) through its `ism_template`.
 - OpenSearch rejects data stream names that start with `.`, so an `index_prefix` starting with `.` can't be used with this option.
 - Amazon OpenSearch Serverless (`aws_service = aoss`) has no data streams or ISM, so leave `use_data_streams` off there.
+- Without a component template, a header you want searchable in a data stream is added to its backing indices with the update mapping API (`PUT dmarc_failure/_mapping`), again after each rollover; for dated indexes, use an index template matching `dmarc_failure-*` as on Elasticsearch.
 
 tsdmarc doesn't create or change any ISM policy. This example rolls each stream over every 30 days, or sooner when a primary shard reaches 50 GB, and deletes a backing index 180 days after it was created. List the stream names themselves in `ism_template`, including any prefix or suffix: a `.ds-dmarc_aggregate-*` pattern doesn't match the backing indices.
 
@@ -314,18 +319,24 @@ Events carry `source: "tsdmarc"` (parsedmarc sends `parsedmarc`) and the host na
 
 ```ini
 [postgresql]
-host = localhost
+host = db.example.com
 user = tsdmarc
 password = ...
 database = dmarc
+sslmode = verify-full
+sslrootcert = /etc/ssl/certs/db-ca.pem
 ```
 
-A `connection_string` (a libpq URI or `key=value` string) also works. Leave the password out of it (`postgresql://tsdmarc@localhost/dmarc`, with `PGPASSWORD` or `~/.pgpass` supplying it): a malformed connection string can make the driver quote it in an error.
+A `connection_string` (a libpq URI or `key=value` string) also works. Leave the password out of it (`postgresql:///dmarc?host=/var/run/postgresql`, with `PGPASSWORD` or `~/.pgpass` supplying it). An `@` or `/` in a URI's user name or password must be percent-encoded (`%40`, `%2F`); a URI libpq would split in the wrong place is refused with a fixed error before anything is logged. With a connection string, connection and table creation errors are withheld (only the server's SQLSTATE code is kept) and the startup warning names no host, because they could repeat part of the password; the separate `host`, `port`, `user`, `password` and `database` settings give full diagnostics.
 
 Tables are created automatically on first use (`CREATE TABLE IF NOT EXISTS`), with the same schema as parsedmarc, so the Grafana PostgreSQL dashboard works. Connection strings, `sslmode` and the `PG*` variables follow libpq's rules; without a host, tsdmarc connects to the local Unix socket.
 
 ```ts
-import { AlreadySaved, PostgreSQLClient } from '@tsdmarc/postgres';
+import {
+  AlreadySaved,
+  PostgreSQLClient,
+  PostgreSQLRejectedReport,
+} from '@tsdmarc/postgres';
 
 const pg = await PostgreSQLClient.create({
   connectionString: process.env.DATABASE_URL,
@@ -333,7 +344,12 @@ const pg = await PostgreSQLClient.create({
 try {
   for (const report of results.aggregateReports) {
     await pg.saveAggregateReportToPostgresql(report).catch(error => {
-      if (!(error instanceof AlreadySaved)) throw error;
+      if (
+        !(error instanceof AlreadySaved) &&
+        !(error instanceof PostgreSQLRejectedReport)
+      ) {
+        throw error;
+      }
     });
   }
 } finally {
@@ -341,22 +357,19 @@ try {
 }
 ```
 
+A report with a value PostgreSQL rejects (a data error, SQLSTATE class 22, so the connection and the tables are fine) raises `PostgreSQLRejectedReport`, naming the report. The CLI logs it as an error and skips that report; the rest of the batch is saved and archived as usual, and the other outputs still receive it. With `fail_on_output_error` it is an output error instead, as in parsedmarc.
+
 ### TLS
 
-The default `sslmode` is libpq's (and parsedmarc's) `prefer`: TLS without checking the server's certificate, and a plain-text reconnection, logged as a warning, if TLS fails. Anyone on the network path can force that fallback or present their own certificate and read the password and the reports. `require` refuses the fallback but still accepts any certificate; only `verify-full` checks that the server is the one you configured:
+The default `sslmode` is `require`, as in parsedmarc 11.2.2 and later: the connection is always encrypted, but the server's certificate is checked only when a root certificate is available (`sslrootcert`, `PGSSLROOTCERT` or `~/.postgresql/root.crt`), so anyone who can impersonate the server can still receive the password. Use `verify-full` with `sslrootcert` (a CA file, or `system` for the system's trusted roots) for any remote server. When `sslmode` is not set, an `sslmode=` in `connection_string` and `PGSSLMODE` are respected, in that order, before the default. `sslmode`, `sslrootcert`, `sslcert` and `sslkey` also apply with `connection_string`, and override its values.
 
-```ini
-[postgresql]
-host = db.example.com
-user = tsdmarc
-password = ...
-database = dmarc
-sslmode = verify-full
-# CA file, or `system` for the system's trusted roots
-sslrootcert = system
-```
+A warning is logged at startup when the host is not a Unix socket, `localhost` or a loopback address and the mode is below `verify-ca` (except `require` with an existing root certificate, which libpq verifies like `verify-ca`).
 
-The default stays `prefer` so that parsedmarc configurations keep working against servers without TLS, such as the official PostgreSQL container image. Over a Unix socket TLS is never used, as in libpq. `sslmode` keeps libpq's meaning, not node-postgres's (which treats `prefer`, `require` and `verify-ca` as `verify-full`).
+:::caution[Compatibility]
+Earlier tsdmarc releases used libpq's default `prefer`, which silently falls back to plain text. A server without TLS, such as the official PostgreSQL container image, is now refused (`server does not support SSL, but SSL was required`): enable TLS on the server, or set `sslmode = disable` (or `prefer`) for a server on the loopback address or a trusted network. Over a Unix socket TLS is never used, as in libpq.
+:::
+
+With `prefer`, a plain-text reconnection after TLS fails is logged as a warning recommending `sslmode = verify-full`. `sslmode` keeps libpq's meaning, not node-postgres's (which treats `prefer`, `require` and `verify-ca` as `verify-full`).
 
 libpq options that demand a protection pg can't provide (`channel_binding=require`, `require_auth`, `requirepeer`, `sslcertmode=require`, `gssencmode=require`, and `sslcrldir` with TLS), in the connection string or as `PG*` variables, refuse the connection instead of being ignored. `sslcrl` and `ssl_min_protocol_version`/`ssl_max_protocol_version` are honored.
 
@@ -400,7 +413,7 @@ region_name = eu-west-1
 # endpoint_url = https://minio.example.com   (S3-compatible services)
 ```
 
-Each report is stored as a JSON object under `<path>/<type>/year=YYYY/month=MM/day=DD/<report id>_<hash>.json`, with the same keys and metadata as parsedmarc 11.2. The date is the report's begin date. The report ID is percent-encoded into a single key segment (`/`, `%`, control characters, non-ASCII characters and the characters AWS lists as "characters to avoid") and shortened so the key fits in 1,024 bytes. `<hash>` is the first 16 hex characters of a SHA-256 hash of the report type and the fields that identify the report (aggregate: organization name, report ID, policy domain, begin and end dates; SMTP TLS: organization name, report ID, begin and end dates and each policy domain), never of enrichment such as reverse DNS, so a retried report overwrites its own object. Metadata values are percent-encoded (`%`, control and non-ASCII characters) and cut to 256 characters. Credentials and region come from the options or the AWS SDK's default chain (environment, shared config, instance role).
+Each report is stored as a JSON object under `<path>/<type>/year=YYYY/month=MM/day=DD/<report id>_<hash>.json`, with the same keys and metadata as parsedmarc. The date is the report's begin date. The report ID is percent-encoded into a single key segment (`/`, `%`, control characters, non-ASCII characters and the characters AWS lists as "characters to avoid") and shortened so the key fits in 1,024 bytes. `<hash>` is the first 16 hex characters of a SHA-256 hash of the report type and the fields that identify the report (aggregate: organization name, report ID, policy domain, begin and end dates; SMTP TLS: organization name, report ID, begin and end dates and each policy domain), never of enrichment such as reverse DNS, so a retried report overwrites its own object. Metadata values are percent-encoded (`%`, control and non-ASCII characters) and cut to 256 characters. Credentials and region come from the options or the AWS SDK's default chain (environment, shared config, instance role).
 
 Failure reports are saved as `<path>/failure/year=…/month=…/day=…/<reported domain>_<hash>.json`, dated by their UTC arrival date, with `reported_domain` and `arrival_date` metadata; their hash covers the arrival date, reported domain, original mail from, recipient and envelope ID, source IP address and the sample.
 
@@ -448,7 +461,7 @@ const la = new LogAnalyticsClient({
 await la.publishResults(results, true, true, true); // aggregate, failure, SMTP TLS
 ```
 
-A report over 1,000,000 bytes of JSON (the service's request limit) is left out with a warning, so it doesn't hold back the rest of the batch. A stream that fails doesn't stop the other two; `publishResults()` throws afterwards (parsedmarc stops at the first failure).
+As in parsedmarc 11.3, a report whose JSON is larger than 1,000,000 bytes, the limit of one Logs Ingestion API call, is left out with a warning naming it (`Not publishing a report of <n> bytes to the <stream> stream: …`), so it doesn't hold back the rest of the batch. The client library packs several reports into one call of up to 1 MiB, so a call of several reports that are each under the limit can still be rejected; that failure is an output error and the batch is retried. A stream that fails doesn't stop the other two: `publishResults()` tries all three, then throws one `LogAnalyticsException` naming each failed stream (`aggregate reports: Upload failed: …; SMTP TLS reports: Upload failed: …`).
 
 ## Syslog
 
@@ -576,7 +589,7 @@ to = admin@example.com, security@example.com
 subject = DMARC report
 ```
 
-With `ssl = False` (the default), the connection starts in plain text and must be upgraded with STARTTLS before authenticating: as in parsedmarc 11.2.1, if the server doesn't advertise STARTTLS the username and password are not sent and `Failed to email results` is logged. `starttls = True` always requires the upgrade; `starttls = False` never upgrades, so the credentials and the email go in plain text (a warning is logged at startup with `ssl = False`). Use it only for a relay on the same host. Without `host` and with `[msgraph]` configured, the email is sent through Microsoft Graph instead (see [Mailboxes](../mailboxes/#sending-the-summary-email-through-graph)).
+With `ssl = False` (the default), the connection starts in plain text and must be upgraded with STARTTLS before authenticating: as parsedmarc does since 11.2.1, if the server doesn't advertise STARTTLS the username and password are not sent and `Failed to email results` is logged. `starttls = True` always requires the upgrade; `starttls = False` never upgrades, so the credentials and the email go in plain text (a warning is logged at startup with `ssl = False`). Use it only for a relay on the same host. Without `host` and with `[msgraph]` configured, the email is sent through Microsoft Graph instead (see [Mailboxes](../mailboxes/#sending-the-summary-email-through-graph)).
 
 ```ts
 import { emailResults } from '@tsdmarc/smtp';

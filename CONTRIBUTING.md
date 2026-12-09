@@ -68,23 +68,25 @@ Snapshot releases (`workflow_dispatch` with `snapshot`) also go through the `Rel
 
 ## Porting a new parsedmarc version
 
-parsedmarc and mailsuite are followed commit by commit. The commits currently ported are recorded in [NOTICE](NOTICE).
+parsedmarc and mailsuite are followed commit by commit, and mail-parser by the version parsedmarc's output depends on. The versions and commits currently ported are recorded in [NOTICE](NOTICE).
 
-1. **Get the sources.** Clone both projects into `upstream/` (ignored by git) at the new release:
+1. **Get the sources.** Clone the projects into `upstream/` (ignored by git) at the new release:
 
    ```bash
    git clone https://github.com/domainaware/parsedmarc.git upstream/parsedmarc
    git clone https://github.com/seanthegeek/mailsuite.git upstream/mailsuite
+   git clone https://github.com/SpamScope/mail-parser.git upstream/mail-parser
    git -C upstream/parsedmarc checkout <new tag or commit>
    git -C upstream/mailsuite checkout <new tag or commit>
+   git -C upstream/mail-parser checkout <version>
    ```
 
-2. **Read the diff** between the commit in `NOTICE` and the new one (`git -C upstream/parsedmarc diff <old>..<new>`), including the tests and the changelog. Only the parts of mailsuite that parsedmarc uses are ported (`mailsuite.mailbox` and `mailsuite.smtp.send_email`).
+2. **Read the diff** between the commit in `NOTICE` and the new one (`git -C upstream/parsedmarc diff <old>..<new>`), including the tests and the changelog. Only the parts of mailsuite that parsedmarc uses are ported (`mailsuite.mailbox`, `mailsuite.smtp.send_email`, `mailsuite.utils.check_message_limits` and `create_email`). When parsedmarc's environment moves to a new mail-parser or xmltodict, diff those too (`src/utils/mailparser/`, `src/xml/xmltodict.ts`).
 3. **Regenerate the fixtures** with the new parsedmarc, as described in [tools/fixtures/README.md](tools/fixtures/README.md):
 
    ```bash
    uv venv .venv -p python3.14
-   uv pip install -p .venv/bin/python "./upstream/parsedmarc[all,postgresql]" ./upstream/mailsuite
+   uv pip install -p .venv/bin/python "./upstream/parsedmarc[all,postgresql]" ./upstream/mailsuite "mail-parser==<version>"
    pnpm fixtures
    ```
 

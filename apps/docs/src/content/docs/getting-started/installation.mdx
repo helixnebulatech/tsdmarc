@@ -131,8 +131,8 @@ sudo -u tsdmarc npm install --prefix /opt/tsdmarc @tsdmarc/cli
 
 tsdmarc looks up the country and ASN of each source IP address in an MMDB database. Like parsedmarc, it uses [IPinfo Lite](https://ipinfo.io/lite) (licensed under [CC BY-SA 4.0](https://creativecommons.org/licenses/by-sa/4.0/)):
 
-- The **`tsdmarc` command** downloads the current IPinfo Lite database at startup (and on each configuration reload) unless `offline` or `always_use_local_files` is set, and caches it per user in `$XDG_CACHE_HOME/tsdmarc`, `~/.cache/tsdmarc` or `%LOCALAPPDATA%\tsdmarc`.
-- **`@tsdmarc/ipinfo-lite`** contains a copy of the database (about 25 MB). When it is installed, it is used whenever no downloaded copy is available, so lookups work offline. `@tsdmarc/cli` depends on it.
+- The **`tsdmarc` command** downloads the current IPinfo Lite database at startup (and on each configuration reload) unless `offline` or `always_use_local_files` is set, and caches it per user in `$XDG_CACHE_HOME/tsdmarc`, `~/.cache/tsdmarc` or `%LOCALAPPDATA%\tsdmarc\cache`. As in parsedmarc, that directory is used only when it is owned by the user and not writable by others; otherwise the download goes to a temporary directory for the run, with a warning, and is repeated on every run.
+- **`@tsdmarc/ipinfo-lite`** contains a copy of the database (about 23 MB). When it is installed, it is used whenever no downloaded copy is available, so lookups work offline. `@tsdmarc/cli` depends on it.
 - In the **library**, call `loadIpDb()` once to download and cache the current database like the CLI does; otherwise lookups use `ipDbPath`, then `@tsdmarc/ipinfo-lite` if installed, then a MaxMind GeoLite2 database in a standard system location.
 
 ```sh

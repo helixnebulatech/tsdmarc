@@ -8,13 +8,14 @@
 // `headers` holds raw email header names ("Received", "X-Mailer") that are
 // data, not field names.
 //
-// Report parsers also pass reporter data through untouched where parsedmarc
-// does (an override reason dict, an `<identifiers>` child parsedmarc doesn't
-// know, an SMTP TLS `contact-info` object). Such values are branded with
-// `markRaw()` and objects mixing known fields with raw keys are built with
-// `mixedObject()`, so the conversion never renames keys that are data
-// (`<toString>` stays `toString`, `<envelopeFrom>` doesn't become
-// `envelope_from`). The brands are non-enumerable symbols: a structured
+// Data that is not a field name can be branded with `markRaw()`, and objects
+// mixing known fields with raw keys built with `mixedObject()`, so the
+// conversion never renames keys that are data (`<toString>` stays
+// `toString`, `<envelopeFrom>` doesn't become `envelope_from`). Since
+// parsedmarc 11.3.0 no report parser passes reporter structure through (an
+// aggregate report holds only its schema's fields, an SMTP TLS
+// `contact-info` only strings), so nothing is branded today; the brands
+// stay for data that needs them. They are non-enumerable symbols: a structured
 // clone (worker_threads) drops them, so `parallel.ts` carries them across
 // with `getRawMarks()`/`restoreRawMarks()`.
 

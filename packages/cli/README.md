@@ -130,8 +130,8 @@ The INI file is compatible with parsedmarc's: an existing parsedmarc configurati
 
 Keys accepted in each section (aliases in parentheses):
 
-- `[general]`: `save_aggregate`, `save_failure` (`save_forensic`), `save_smtp_tls`, `output`, `aggregate_json_filename`, `failure_json_filename` (`forensic_json_filename`), `smtp_tls_json_filename`, `aggregate_csv_filename`, `failure_csv_filename` (`forensic_csv_filename`), `smtp_tls_csv_filename`, `csv_formula_escape`, `prettify_json`, `strip_attachment_payloads`, `archive_directory`, `index_prefix_domain_map`, `normalize_timespan_threshold_hours`, `offline`, `nameservers`, `dns_test_address`, `dns_timeout`, `dns_retries`, `ip_db_path`, `ipinfo_url` (`ip_db_url`, deprecated), `ipinfo_api_token`, `always_use_local_files`, `local_reverse_dns_map_path`, `reverse_dns_map_url`, `local_psl_overrides_path`, `psl_overrides_url`, `max_email_size`, `max_mime_parts`, `max_header_lines`, `max_expanded_email_size`, `max_normalized_records`, `max_xml_depth`, `max_xml_nodes`, `max_smtp_tls_report_size`, `max_lookups_per_report`, `max_failed_lookup_time_per_report`, `max_lookup_time_per_report`, `max_failed_lookups_per_report` (deprecated, ignored), `job_timeout`, `max_worker_heap_mb`, `n_procs`, `silent`, `warnings`, `verbose`, `debug`, `log_file`, `fail_on_output_error`
-- `[mailbox]`: `reports_folder`, `archive_folder`, `watch`, `delete`, `delete_aggregate`, `delete_failure`, `delete_smtp_tls`, `delete_invalid`, `test`, `batch_size`, `check_timeout`, `max_unsaved_retries`, `since`
+- `[general]`: `save_aggregate`, `save_failure` (`save_forensic`), `save_smtp_tls`, `output`, `aggregate_json_filename`, `failure_json_filename` (`forensic_json_filename`), `smtp_tls_json_filename`, `aggregate_csv_filename`, `failure_csv_filename` (`forensic_csv_filename`), `smtp_tls_csv_filename`, `csv_formula_escape`, `prettify_json`, `strip_attachment_payloads`, `archive_directory`, `index_prefix_domain_map`, `normalize_timespan_threshold_hours`, `offline`, `nameservers`, `dns_test_address`, `dns_timeout`, `dns_retries`, `ip_db_path`, `ipinfo_url` (`ip_db_url`, deprecated), `ipinfo_api_token`, `always_use_local_files`, `local_reverse_dns_map_path`, `reverse_dns_map_url`, `local_psl_overrides_path`, `psl_overrides_url`, `max_email_size`, `max_mime_parts`, `max_part_depth`, `max_boundary_tests`, `max_header_lines`, `max_header_field_length`, `max_address_header_chars`, `max_expanded_email_size`, `max_normalized_records`, `max_xml_depth`, `max_xml_nodes`, `max_xml_tag_length`, `max_smtp_tls_report_size` (deprecated), `max_lookups_per_report`, `max_failed_lookup_time_per_report`, `max_lookup_time_per_report`, `max_failed_lookups_per_report` (deprecated, ignored), `parse_timeout`, `job_timeout`, `max_worker_heap_mb`, `n_procs`, `silent`, `warnings`, `verbose`, `debug`, `log_file`, `fail_on_output_error`
+- `[mailbox]`: `reports_folder`, `archive_folder`, `watch`, `delete`, `delete_aggregate`, `delete_failure`, `delete_smtp_tls`, `delete_invalid`, `test`, `batch_size`, `check_timeout`, `max_unsaved_retries`, `since`, `attempts_file`
 - `[imap]`: `host`, `port`, `ssl`, `starttls`, `skip_certificate_verification`, `timeout`, `max_retries`, `user`, `password`; deprecated (use `[mailbox]`): `reports_folder`, `archive_folder`, `watch`, `delete`, `test`, `batch_size`
 - `[msgraph]`: `auth_method` (`UsernamePassword`, `DeviceCode`, `ClientSecret`, `Certificate`, `ClientAssertion`), `user`, `password`, `client_id`, `client_secret`, `certificate_path`, `certificate_password`, `client_assertion`, `tenant_id`, `mailbox`, `graph_url` (`url`), `token_file`, `allow_unencrypted_storage`
 - `[gmail_api]`: `credentials_file`, `token_file`, `auth_mode`, `service_account_user` (`delegated_user`), `include_spam_trash`, `paginate_messages`, `scopes`, `oauth2_port`
@@ -141,7 +141,7 @@ Keys accepted in each section (aliases in parentheses):
 - `[splunk_hec]`: `url`, `token`, `index`, `skip_certificate_verification`
 - `[kafka]`: `hosts`, `user`, `password`, `ssl`, `skip_certificate_verification`, `aggregate_topic`, `failure_topic` (`forensic_topic`), `smtp_tls_topic`
 - `[s3]`: `bucket`, `path`, `region_name`, `endpoint_url`, `access_key_id`, `secret_access_key`, `prevent_overwrite`
-- `[postgresql]`: `connection_string`, or `host`, `port`, `user`, `password`, `database`, `sslmode`, `sslrootcert`, `sslcert`, `sslkey`; `query_timeout`
+- `[postgresql]`: `connection_string`, or `host`, `port`, `user`, `password`, `database`; with either: `sslmode` (default `require`), `sslrootcert`, `sslcert`, `sslkey`, `query_timeout`
 - `[log_analytics]`: `client_id`, `client_secret`, `tenant_id`, `dce`, `dcr_immutable_id`, `dcr_aggregate_stream`, `dcr_failure_stream` (`dcr_forensic_stream`), `dcr_smtp_tls_stream`
 - `[syslog]`: `server`, `port`, `protocol`, `cafile_path`, `certfile_path`, `keyfile_path`, `timeout`, `retry_attempts`, `retry_delay`
 - `[gelf]`: `host`, `port`, `mode`, `cafile`, `skip_certificate_verification`
@@ -153,15 +153,12 @@ Keys accepted in each section (aliases in parentheses):
 
 | Key | Default | Description |
 | --- | --- | --- |
-| `[general] csv_formula_escape` | `True` | Prefix CSV text cells starting with `=`, `+`, `-`, `@`, tab or CR with `'` (as parsedmarc 11.1.0 and later always do). `False` writes cells unchanged. |
+| `[general] csv_formula_escape` | `True` | Prefix CSV text cells starting with `=`, `+`, `-`, `@`, tab or CR with `'` (as parsedmarc always does since 11.1.0). `False` writes cells unchanged. |
 | `[general] max_email_size` | `52428800` (50 MiB) | Largest email parsed, in bytes; larger messages are moved to the invalid folder. `0` disables the limit. |
-| `[general] max_mime_parts` | `10000` | Largest number of MIME parts (lines starting with `--`) in an email. `0` disables the limit. |
-| `[general] max_header_lines` | `100000` | Most header lines in an email, over all its parts. `0` disables the limit. |
-| `[general] max_expanded_email_size` | `536870912` (512 MiB) | Most text, in characters, re-serializing the parts of one email may produce (size × nesting depth; characters of text beyond Latin-1 count twice). `0` disables the limit. |
-| `[general] max_normalized_records` | `250000` | Most records of an aggregate report once split into daily buckets; larger reports are invalid. `0` disables the limit. |
-| `[general] max_xml_depth` | `100000` | Deepest element nesting in an aggregate report's XML. `0` disables the limit. |
-| `[general] max_xml_nodes` | `5000000` | Most elements and attributes in an aggregate report's XML. `0` disables the limit. |
-| `[general] max_smtp_tls_report_size` | `10485760` (10 MiB) | Largest SMTP TLS report, in bytes of JSON. `0` disables the limit. |
+| `[general] max_mime_parts`, `max_part_depth`, `max_boundary_tests`, `max_header_lines`, `max_header_field_length`, `max_address_header_chars` | `10000`, `100`, `20000000`, `100000`, `65536`, `262144` | mailsuite's message structure limits, which parsedmarc applies with fixed values: parts in an email, nesting depth of parts, line tests against open multipart boundaries, header lines over all parts, characters in one header field, characters in the `From`/`Reply-To`/`To`/`Cc`/`Bcc`/`Delivered-To`/`Sender` values. An email over one is invalid (`Message rejected: Message exceeds <limit> (<value>)`). `0` disables a limit. |
+| `[general] max_expanded_email_size` | `536870912` (512 MiB) | Most text, in characters, re-serializing a failure report's feedback part and sample may produce (characters of text beyond Latin-1 count twice). `0` disables the limit. |
+| `[general] max_normalized_records`, `max_xml_depth`, `max_xml_nodes`, `max_xml_tag_length` | `250000`, `100`, `1000000`, `65536` | parsedmarc's fixed aggregate report limits: records after splitting into daily buckets (a larger report is kept whole, not normalized, with a warning; tsdmarc also weighs records by size), element nesting, elements and attributes, and characters in one tag of the XML (a report over the last three is invalid). `0` disables a limit. |
+| `[general] max_smtp_tls_report_size` | `0` | Deprecated: an extra limit on SMTP TLS report JSON, in bytes, on top of the 32 MiB cap of every report. `0` adds none. |
 | `[general] max_lookups_per_report` | `100000` | Most source IPs of one aggregate report looked up online; later IPs are enriched from the local IP database and reverse DNS map only. `0` disables the limit. |
 | `[general] max_failed_lookup_time_per_report` | `120` | Seconds one aggregate report may spend in reverse DNS lookups that find no PTR or take at least 1 s (parsedmarc's fixed limit); later IPs are handled the same way. `0` disables the limit. |
 | `[general] max_lookup_time_per_report` | `600` | Seconds one aggregate report may spend in all its reverse DNS lookups (parsedmarc's fixed limit); later IPs are handled the same way. `0` disables the limit. |
@@ -170,7 +167,7 @@ Keys accepted in each section (aliases in parentheses):
 | `[general] max_worker_heap_mb` | `2048` | Heap limit of each parsing worker, in MiB (ignored by Bun). `0` keeps the runtime's limit. |
 | `[elasticsearch] max_indexes_per_report`, `[opensearch] max_indexes_per_report` | `31` | Most indexes one aggregate report may spread over; later records go to its first index. `0` disables the limit. |
 | `[s3] prevent_overwrite` | `False` | Never replace an existing S3 object; a different report with the same key is saved as `<id>_<hash>-<sha256>.json`. Needs `s3:GetObject` and conditional writes. |
-| `[postgresql] sslmode`, `sslrootcert`, `sslcert`, `sslkey` |  | libpq TLS settings, with `host`. With `connection_string` they are ignored (an error is logged): put them in the string. |
+| `[postgresql] sslcert`, `sslkey` |  | Client certificate and key (libpq's). Like parsedmarc's `sslmode` and `sslrootcert`, they also apply with `connection_string` and override its values. |
 | `[postgresql] query_timeout` | `300` | Seconds to wait for each statement. `0` waits forever (parsedmarc's behavior). |
 | `[gelf] cafile` |  | With `mode = tls`, a CA bundle added to the system CAs to verify the Graylog certificate. |
 | `[gelf] skip_certificate_verification` | `False` | With `mode = tls`, do not verify the Graylog certificate (parsedmarc's behavior). |
@@ -181,7 +178,7 @@ Other behavior that differs from parsedmarc:
 
 - Files given on the command line are moved to `archive_directory` only after their reports reached every output; if any output fails, none is moved and the next run processes them again.
 - An output error never ends the run: it is logged, the other reports and outputs are still saved, and the batch counts as not saved. Syslog and GELF messages lost over TCP/TLS are output errors too.
-- Mailbox messages that time out (`job_timeout`) or crash their parsing worker are retried and then moved to `Unsaved`, never deleted. When enrichment can't work at all (a revoked IPinfo token, no IP database), mailbox processing stops and nothing more is moved or deleted.
+- Mailbox messages that time out (`job_timeout`) are retried and then moved to `Unsaved`, never deleted; `parse_timeout` is parsedmarc's: a message or file over it is invalid. A worker thread that crashes fails only its message or file; with `[mailbox] attempts_file`, a message whose worker crashed twice is set aside as invalid, otherwise it is retried and then moved to `Unsaved`. When enrichment can't work at all (a revoked IPinfo token, no IP database), mailbox processing stops and nothing more is moved or deleted.
 - Run as root over a Maildir it can't switch to the owner of, the CLI exits with `Maildir Error`.
 - Without the `https://mail.google.com/` scope, Gmail deletion is turned off, also after a `SIGHUP` reload.
 
@@ -191,7 +188,7 @@ These and every other difference are listed in [Differences from parsedmarc](htt
 
 - Any key can be set with `TSDMARC_{SECTION}_{KEY}` (uppercase), for example `TSDMARC_IMAP_PASSWORD`, `TSDMARC_SPLUNK_HEC_TOKEN`, `TSDMARC_GENERAL_SAVE_AGGREGATE=true`. Environment variables override the configuration file.
 - parsedmarc's `PARSEDMARC_{SECTION}_{KEY}` names are also accepted. If both are set, `TSDMARC_*` wins.
-- `{NAME}_FILE` reads the value from a file, without trailing CR/LF (Docker and Kubernetes secrets): `TSDMARC_IMAP_PASSWORD_FILE=/run/secrets/imap_password`. It wins over the direct variable; a missing or unreadable file is a configuration error. Keys whose own name ends in `_file` (`GENERAL_LOG_FILE`, `MSGRAPH_TOKEN_FILE`, `GMAIL_API_CREDENTIALS_FILE`, `GMAIL_API_TOKEN_FILE`) take the path directly; append another `_FILE` to read them from a secret.
+- `{NAME}_FILE` reads the value from a file, without trailing CR/LF (Docker and Kubernetes secrets): `TSDMARC_IMAP_PASSWORD_FILE=/run/secrets/imap_password`. It wins over the direct variable; a missing or unreadable file is a configuration error. Keys whose own name ends in `_file` (`GENERAL_LOG_FILE`, `MSGRAPH_TOKEN_FILE`, `GMAIL_API_CREDENTIALS_FILE`, `GMAIL_API_TOKEN_FILE`, `MAILBOX_ATTEMPTS_FILE`) take the path directly; append another `_FILE` to read them from a secret.
 - `TSDMARC_CONFIG_FILE` (or `PARSEDMARC_CONFIG_FILE`) names the configuration file when `-c` is not given.
 - `TSDMARC_DEBUG`, `PARSEDMARC_DEBUG` and `DEBUG` are aliases of `[general] debug`. A `DEBUG` that isn't a boolean (such as `DEBUG=*`, common with Node tools) is ignored with a warning.
 - With no configuration file, `TSDMARC_*` / `PARSEDMARC_*` variables alone configure the run:

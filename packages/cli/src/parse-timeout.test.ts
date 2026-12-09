@@ -410,7 +410,7 @@ describe('TestOutputDestinationExceptionsMarkTheBatchUnsaved (standard output)',
 });
 
 // parsedmarc's TestWorkerDeathEndsTheRun, adapted to tsdmarc's model
-// (difference 48): a worker that dies fails only its own file, which stays
+// (difference 46): a worker that dies fails only its own file, which stays
 // in place to be retried (parsedmarc doesn't archive it either); the run goes
 // on, saves the other reports and exits 0.
 describe('TestWorkerDeathEndsTheRun (adapted: only the file fails)', () => {

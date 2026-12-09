@@ -15,16 +15,16 @@ The pages under **Packages** in the sidebar are generated from the TypeScript so
 | SMTP TLS reports | `parseSmtpTlsReportJson`, `parsedSmtpTlsReportsToCsv`, `parsedSmtpTlsReportsToCsvRows`, `SMTP_TLS_CSV_FIELDS` |
 | Decompression | `extractReport`, `extractReportFromFilePath`, `extractReportFromStream`, `MAX_DECOMPRESSED_REPORT_SIZE` |
 | Configuration | [`createParserConfig`](../../api/tsdmarc/functions/createparserconfig/), `resolveParserConfig`, `DEFAULT_PARSER_OPTIONS`, `ParserOptions`, `ParserConfig` |
-| Mailboxes | [`getDmarcReportsFromMailbox`](../../api/tsdmarc/functions/getdmarcreportsfrommailbox/), [`watchInbox`](../../api/tsdmarc/functions/watchinbox/), `MailboxConnection`, `MaildirConnection` |
+| Mailboxes | [`getDmarcReportsFromMailbox`](../../api/tsdmarc/functions/getdmarcreportsfrommailbox/), [`watchInbox`](../../api/tsdmarc/functions/watchinbox/), `MailboxConnection`, `MaildirConnection`, `AttemptStore`, `attemptKey` |
 | Saving | [`saveOutput`](../../api/tsdmarc/functions/saveoutput/), `appendJson`, `appendCsv`, `getReportZip`, `rowsToCsv`, `CsvDictWriter`, `csvFormulaEscape` |
 | Serialization | `toSnakeCaseKeys`, `toCamelCaseKeys`, `pyJsonDumps` |
 | Light outputs | `HECClient` (Splunk), `LokiClient` (Grafana Loki), `SyslogClient`, `GelfClient`, `WebhookClient` |
 | Enrichment | `loadIpDb`, `configureIpinfoApi`, `loadReverseDnsMap`, `loadPslOverrides`, `getIpAddressInfo`, `getReverseDns`, `queryDns`, `reverseNameFromAddress`, `getBaseDomain` |
-| Parallelism | `parallelMap`, `parseReportFileTask`, `parseReportEmailTask`, `WorkerCrashedError`, `JobTimeoutError` |
+| Parallelism | `parallelMap`, `parseReportFileTask`, `parseReportEmailTask`, `emailTimeoutResult`, `fileTimeoutResult`, `killChildProcesses`, `WorkerCrashedError`, `JobTimeoutError` |
 | Logging | `logger`, `getLogger`, `configureLogging`, `captureLogs`, `DEBUG` … `CRITICAL` |
-| Errors | `ParserError`, `InvalidDMARCReport`, `InvalidAggregateReport`, `InvalidFailureReport`, `InvalidSMTPTLSReport`, `EmailTooLargeError`, `DownloadError`, `LokiError` |
+| Errors | `ParserError`, `InvalidDMARCReport`, `InvalidAggregateReport`, `InvalidFailureReport`, `InvalidSMTPTLSReport`, `ParseTimeoutError`, `MessageLimitExceeded`, `EmailTooLargeError`, `DownloadError`, `LokiError` |
 | Types | `AggregateReport`, `FailureReport`, `SMTPTLSReport`, `ParsedReport`, `ParsingResults`, `IPSourceInfo`, … |
-| Utilities | `PyDateTime`, `parseDate`, `humanTimestampToDatetime`, `parseEmail`, `createEmail`, `sanitizeForLog`, `redactUrlCredentials`, `maskNameserverSecrets`, `VERSION` |
+| Utilities | `PyDateTime`, `parseDate`, `humanTimestampToDatetime`, `parseEmail`, `checkMessageLimits`, `createEmail`, `sanitizeForLog`, `redactUrlCredentials`, `maskNameserverSecrets`, `VERSION` |
 
 ## Integration packages
 
@@ -36,7 +36,7 @@ The pages under **Packages** in the sidebar are generated from the TypeScript so
 | [`@tsdmarc/smtp`](../../api/tsdmarc/smtp/readme/) | `emailResults`, `sendEmail`, `SMTPError` |
 | [`@tsdmarc/elasticsearch`](../../api/tsdmarc/elasticsearch/readme/) | `setHosts`, `saveAggregateReportToElasticsearch`, `saveFailureReportToElasticsearch`, `saveSmtpTlsReportToElasticsearch`, `createIndexes`, `migrateIndexes`, `AlreadySaved` |
 | [`@tsdmarc/opensearch`](../../api/tsdmarc/opensearch/readme/) | `setHosts`, `saveAggregateReportToOpenSearch`, `saveFailureReportToOpenSearch`, `saveSmtpTlsReportToOpenSearch`, `AlreadySaved` |
-| [`@tsdmarc/postgres`](../../api/tsdmarc/postgres/readme/) | `PostgreSQLClient`, `AlreadySaved` |
+| [`@tsdmarc/postgres`](../../api/tsdmarc/postgres/readme/) | `PostgreSQLClient`, `AlreadySaved`, `PostgreSQLRejectedReport`, `PostgreSQLError` |
 | [`@tsdmarc/kafka`](../../api/tsdmarc/kafka/readme/) | `KafkaClient`, `KafkaError` |
 | [`@tsdmarc/s3`](../../api/tsdmarc/s3/readme/) | `S3Client` |
 | [`@tsdmarc/loganalytics`](../../api/tsdmarc/loganalytics/readme/) | `LogAnalyticsClient`, `LogAnalyticsConfig`, `LogAnalyticsException` |

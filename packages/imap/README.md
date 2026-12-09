@@ -74,14 +74,14 @@ Errors: `IMAPClientError`, `IMAPTimeoutError`, `IMAPClientAbortError`, `MaxRetri
 
 ## Notes
 
-- **No credentials over plain text** (mailsuite 2.3.4, GHSA-2x4j-7g3q-wr6f). `starttls` is ignored with `ssl: true`:
+- **No credentials over plain text** (since mailsuite 2.3.4, GHSA-2x4j-7g3q-wr6f). `starttls` is ignored with `ssl: true`:
   - `null` (default) upgrades when STARTTLS is advertised, and otherwise fails before logging in with `IMAPClientError("The IMAP server does not advertise STARTTLS, so credentials would be sent in plain text. ...")`.
   - `true` requires the upgrade and fails with `STARTTLS required but not supported by the server`.
   - `false` never upgrades and logs in over plain text, with the warning `Sending IMAP credentials unencrypted because starttls=False`. Only for local or otherwise trusted servers.
 - **imapflow differences.** Connecting is async (`IMAPConnection.connect()`). OAuth2 picks OAUTHBEARER or XOAUTH2 by itself. imapflow prefixes the personal namespace to folder paths, which may affect shared-namespace paths. Messages are fetched with `BODY.PEEK[]` and then flagged `\Seen`, which matches Python's RFC822 fetch.
 - **Reconnects** re-select the folder that was selected before, not `INBOX`. mailsuite re-selects INBOX, so its retried move or delete applies the reports folder's UIDs to INBOX. `timeout` works like imaplib's socket timeout: it only runs while a command waits for the server.
 - IMAP cannot send mail: `sendMessage()` throws `NotImplementedError`. Use `sendEmail()` from [`@tsdmarc/smtp`](https://www.npmjs.com/package/@tsdmarc/smtp).
-- **CLI:** the `[imap]` section of [`@tsdmarc/cli`](https://www.npmjs.com/package/@tsdmarc/cli) configures this connection. Its `starttls` key (or `TSDMARC_IMAP_STARTTLS`), as in parsedmarc 11.2.1, is passed as `starttls`; with `starttls = False` and `ssl = False` a warning is logged at startup.
+- **CLI:** the `[imap]` section of [`@tsdmarc/cli`](https://www.npmjs.com/package/@tsdmarc/cli) configures this connection. Its `starttls` key (or `TSDMARC_IMAP_STARTTLS`), as in parsedmarc since 11.2.1, is passed as `starttls`; with `starttls = False` and `ssl = False` a warning is logged at startup.
 
 All deliberate differences from parsedmarc are listed in [Differences from parsedmarc](https://github.com/helixnebulatech/tsdmarc/blob/main/architecture/README.md#differences-from-parsedmarc).
 

@@ -126,7 +126,7 @@ Restart it after every DavMail upgrade (`sudo systemctl restart davmail`), and c
 
 ## Configuring tsdmarc for DavMail
 
-DavMail listens without TLS on the loopback interface (`127.0.0.1`). tsdmarc, like parsedmarc 11.2.1, refuses to send a password over a connection that wasn't upgraded with STARTTLS, so allow it explicitly for this local gateway with `starttls = False`:
+DavMail listens without TLS on the loopback interface (`127.0.0.1`). tsdmarc, like parsedmarc since 11.2.1, refuses to send a password over a connection that wasn't upgraded with STARTTLS, so allow it explicitly for this local gateway with `starttls = False`:
 
 ```ini
 [imap]

@@ -92,17 +92,17 @@ await sendEmail('smtp.example.com', 'dmarc@example.com', {
 | `plainMessage` | `string \| null` | `null` | Plain text body. |
 | `attachments` | `[filename, Uint8Array][] \| null` | `null` | Attached as `application/octet-stream`. |
 
-`EmailResultsOptions` also takes `starttls`, like parsedmarc 11.2.1's `email_results()`.
+`EmailResultsOptions` also takes `starttls`, like parsedmarc's `email_results()` (since 11.2.1).
 
 Connection and protocol failures throw `SMTPError`.
 
 ## Notes
 
-- **No credentials over plain text** (mailsuite 2.3.4, GHSA-2x4j-7g3q-wr6f). `starttls` is ignored with `requireEncryption`:
+- **No credentials over plain text** (since mailsuite 2.3.4, GHSA-2x4j-7g3q-wr6f). `starttls` is ignored with `requireEncryption`:
   - `null` (default) upgrades when STARTTLS is advertised. When it is not, a username and password make it throw `SMTPError("The SMTP server does not advertise STARTTLS, so credentials would be sent in plain text. ...")` before `AUTH`; without credentials the mail is sent in plain text with a warning.
   - `true` requires the upgrade and throws `SMTPError("STARTTLS required but not supported by the server")`.
   - `false` never upgrades: credentials and mail are sent in plain text, with the warning `Sending SMTP credentials unencrypted because starttls=False` when there are credentials. Only for local or otherwise trusted servers.
-- **CLI:** the `[smtp]` section of [`@tsdmarc/cli`](https://www.npmjs.com/package/@tsdmarc/cli) configures `emailResults()`. Its `starttls` key (or `TSDMARC_SMTP_STARTTLS`), as in parsedmarc 11.2.1, is passed as `starttls`; with `starttls = False` and `ssl = False` a warning is logged at startup.
+- **CLI:** the `[smtp]` section of [`@tsdmarc/cli`](https://www.npmjs.com/package/@tsdmarc/cli) configures `emailResults()`. Its `starttls` key (or `TSDMARC_SMTP_STARTTLS`), as in parsedmarc since 11.2.1, is passed as `starttls`; with `starttls = False` and `ssl = False` a warning is logged at startup.
 
 All deliberate differences from parsedmarc are listed in [Differences from parsedmarc](https://github.com/helixnebulatech/tsdmarc/blob/main/architecture/README.md#differences-from-parsedmarc).
 
