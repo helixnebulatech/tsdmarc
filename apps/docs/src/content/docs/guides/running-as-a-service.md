@@ -28,14 +28,28 @@ After=network.target network-online.target elasticsearch.service
 ExecStart=/opt/tsdmarc/node_modules/.bin/tsdmarc -c /etc/tsdmarc.ini
 ExecReload=/bin/kill -HUP $MAINPID
 KillSignal=SIGTERM
+KillMode=mixed
 TimeoutStopSec=60
 User=tsdmarc
 Group=tsdmarc
+StateDirectory=tsdmarc
 Restart=always
 RestartSec=5m
 
 [Install]
 WantedBy=multi-user.target
+```
+
+`KillMode=mixed` sends the stop signal to the main tsdmarc process only, so the batch in progress can finish within `TimeoutStopSec`, after which systemd kills the whole group. With the default `control-group` mode, systemd would also signal the `msgconvert` processes tsdmarc runs for Outlook `.msg` samples, and a conversion cut short makes that message fail as invalid. (tsdmarc's parsing workers are threads of its one process, so they are not signalled separately.)
+
+`StateDirectory=tsdmarc` makes systemd create `/var/lib/tsdmarc`, owned by the `tsdmarc` user, before the service starts. Point the [attempts file](../mailboxes/#messages-that-crash-tsdmarc-are-not-retried-forever) there in `/etc/tsdmarc.ini`, so a message that kills the service is not parsed again on every restart, and consider a `parse_timeout` so that one message that takes far too long is set aside as invalid instead of holding up the rest:
+
+```ini title="/etc/tsdmarc.ini"
+[general]
+parse_timeout = 300
+
+[mailbox]
+attempts_file = /var/lib/tsdmarc/attempts.json
 ```
 
 Then enable and start it:
@@ -62,7 +76,7 @@ After a crash, systemd restarts the service after 5 minutes (`RestartSec`).
 
 ## Stopping
 
-On `SIGTERM` or `SIGINT` (`systemctl stop`, Ctrl-C), tsdmarc finishes the current batch, flushes its outputs, closes every connection and exits. A waiting watch (IMAP IDLE or the pause between checks) is interrupted right away. Keep `TimeoutStopSec` comfortably above the time a batch takes, or systemd will kill tsdmarc mid-batch. In the foreground, a second Ctrl-C quits immediately, skipping the flush.
+On `SIGTERM` or `SIGINT` (`systemctl stop`, Ctrl-C), tsdmarc finishes the current batch, flushes its outputs, closes every connection and exits. A waiting watch (IMAP IDLE or the pause between checks) is interrupted right away. Keep `TimeoutStopSec` comfortably above the time a batch takes, or systemd will kill tsdmarc mid-batch. In the foreground, a second Ctrl-C quits immediately, skipping the flush, after stopping any running `msgconvert` process.
 
 ## Reloading the configuration
 
@@ -71,7 +85,7 @@ Send `SIGHUP` (or `systemctl reload tsdmarc`, with the `ExecReload` line above) 
 - all outputs (Elasticsearch, OpenSearch, Kafka, S3, Splunk, PostgreSQL, syslog, GELF, webhooks, Log Analytics);
 - the multi-tenant `index_prefix_domain_map` (the YAML file is re-read);
 - DNS and IP data settings (`nameservers`, `dns_timeout`, `ip_db_path`, `ipinfo_url`, `offline`, …), which also refreshes the IP database, reverse DNS map and PSL overrides;
-- processing options (`strip_attachment_payloads`, `batch_size`, `check_timeout`, …);
+- processing options (`strip_attachment_payloads`, `batch_size`, `check_timeout`, `parse_timeout`, `attempts_file`, …);
 - log level and log file (`debug`, `verbose`, `warnings`, `silent`, `log_file`).
 
 Mailbox connection settings (IMAP host and credentials, Microsoft Graph, Gmail API, Maildir path) are **not** reloaded; changing them needs a restart.
@@ -83,3 +97,5 @@ If the new configuration has an error (a missing setting, an output that can't b
 ## One-shot runs
 
 Without `watch`, tsdmarc processes the mailbox once and exits, which suits a systemd timer or cron. Note that the `max_unsaved_retries` counters live in memory, so in one-shot runs unsaved messages are simply retried on every run; set `max_unsaved_retries = 0` to move them to `Archive/Unsaved` on the first failure instead.
+
+The `attempts_file` count, unlike `max_unsaved_retries`, is kept on disk, so it also works across one-shot runs.

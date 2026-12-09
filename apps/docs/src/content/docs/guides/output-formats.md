@@ -102,6 +102,7 @@ Notes on the fields:
 - `source` is the enrichment of the sending IP: reverse DNS, its base domain, the service `name` and `type` from the reverse DNS map, and the country and ASN from the IP database.
 - Reports covering more than `normalize_timespan_threshold_hours` (24) are split into per-day records: `timespan_requires_normalization` is set on the report, `normalized_timespan` on each record, and `interval_begin` / `interval_end` give each record's day.
 - `begin_date`, `end_date` and the intervals are in the machine's local time zone, as in parsedmarc. Set `TZ` for predictable output.
+- As in parsedmarc 11.3, every text field is a string or `null`: XML attributes are dropped, and an element that has child elements gives only its own text. `identifiers` holds only `header_from`, `envelope_from` and `envelope_to`, and each policy override reason only `type` and `comment`. A report is invalid when a `count` is outside 0..2,147,483,647, its date range is negative or longer than 366 days, or it is dated more than 2 days in the future. A report that would normalize to more than 250,000 daily records (`max_normalized_records`) is not split, with a warning.
 
 ### CSV
 
@@ -198,6 +199,7 @@ From the anonymized [failure report email sample](https://github.com/helixnebula
 - `sample` is the original message (or only its headers, with `sample_headers_only: true`), and `parsed_sample` its parsed form.
 - Header names inside `headers`, and keys taken from headers such as `message-id` or `x-mailer`, are kept as they appear; they are data, not field names.
 - With `strip_attachment_payloads`, attachment `payload`s are removed.
+- As in mail-parser 4.9.0, `parsed_sample` also has `header_decoding_defects` when a header's encoded words can't be decoded (the header keeps its literal value), and `resource_limit_defects` when a nested attachment was left out because serializing it went over mail-parser's budget. A failure report whose `Arrival-Date` is more than 2 days in the future is invalid.
 - Any other field of the feedback report is kept, named in lower case with `-` replaced by `_`.
 
 ### CSV
@@ -255,6 +257,8 @@ When saving to a directory, each failure report's sample is also written to `sam
 
 ### CSV
 
+As in parsedmarc 11.3, field types are checked (a field that must be text and isn't makes the report invalid), counts must be between 0 and 2,147,483,647, `mx_host_patterns` comes from the RFC 8460 `mx-host` key (or the older `mx-host-pattern`), and a `sending-mta-ip` or `receiving-ip` that is not an IP address is dropped with a warning.
+
 One row per policy, plus one row per failure detail:
 
 ```text
@@ -266,5 +270,5 @@ organization_name,begin_date,end_date,report_id,result_type,successful_session_c
 - **JSON files** (`aggregate.json`, `failure.json`, `smtp_tls.json`) hold one JSON array. New reports are appended to an existing file, which is rewritten as a single valid array, indented by 2, like parsedmarc's `json.dump(…, ensure_ascii=False, indent=2)`. The new file is written next to the old one and renamed over it, so a crash or a full disk leaves the old content whole (the directory must be writable). A file that is corrupt, unreadable or not an array is moved to `<file>.corrupt-<timestamp>` with a warning and a new one is started; parsedmarc overwrites it. Large files already in this layout only get the new entries added.
 - **CSV files** follow Python's `csv.DictWriter`: `\r\n` line endings, quotes only when needed, `True`/`False` for booleans, empty cells for `null`. Rows are appended; the header is written once.
 - Text cells starting with `=`, `+`, `-`, `@`, a tab or a carriage return get a leading `'` ([CSV injection](https://owasp.org/www-community/attacks/CSV_Injection) protection, as in parsedmarc 11.1.0 and later). Turn it off with `csv_formula_escape = False` (tsdmarc only).
-- Integers beyond 2^53 (such as a huge `count` in a malformed report) are written exactly, as Python does.
+- Integers beyond 2^53 are written exactly, as Python does (parsed reports can't hold them any more, since counts are limited to 2,147,483,647, but a report you build yourself can).
 - Non-ASCII text is written as is, not `\u`-escaped. The content is equal to parsedmarc's; printed JSON may differ in escaping only.

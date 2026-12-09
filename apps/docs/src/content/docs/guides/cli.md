@@ -125,11 +125,13 @@ Messages are processed in batches of `batch_size`. Each batch is written to ever
 Retrying a batch re-sends it. Elasticsearch, OpenSearch and PostgreSQL skip reports they already have, and S3 overwrites the same object key (or, with `prevent_overwrite`, leaves an identical object alone), but Kafka, Splunk HEC, syslog, GELF, webhooks, Loki, Log Analytics and the JSON/CSV files append, so each retry adds another copy. Unlike parsedmarc, a webhook that fails or answers with a non-2xx status, and syslog or GELF messages lost over TCP/TLS, count as output errors and hold the batch back; UDP syslog and GELF are best-effort.
 :::
 
-An output error never ends the run: it is logged (`Elasticsearch exception Error: …`, `PostgreSQL`, `Splunk HEC`, `File output`, …), the other reports and outputs are still saved, and the batch counts as not saved. parsedmarc lets some of these errors end the process, which with a mailbox repeats on every start.
+An output error never ends the run: it is logged (`Elasticsearch exception Error: …`, `PostgreSQL`, `Splunk HEC`, `File output`, `Standard output exception` when printing the results fails, …), the other reports and outputs are still saved, and the batch counts as not saved. parsedmarc lets some of these errors end the process, which with a mailbox repeats on every start. A report PostgreSQL rejects (`PostgreSQLRejectedReport`) is logged and skipped instead, as in parsedmarc, unless `fail_on_output_error` is set.
+
+An Elasticsearch or OpenSearch `hosts` setting no client can be built from stops startup with `Elasticsearch: could not build a client from the hosts setting (details withheld because they may include credentials; URL-encode special characters in the password, or use the separate user and password settings)`, as in parsedmarc.
 
 Some messages are held back without being invalid:
 
-- **Parsing timeouts and crashed workers.** A message that takes longer than `[general] job_timeout` to parse, or whose worker runs out of memory (`max_worker_heap_mb`) or crashes, is logged (`Timed out parsing message UID …`, `Worker failed parsing message UID …`), retried, and then moved to `Unsaved`, even with `delete` or `delete_invalid`. parsedmarc has no timeout, and a crashed worker ends its run.
+- **Parsing timeouts and crashed workers.** A message that takes longer than `[general] job_timeout` to parse, or whose worker runs out of memory (`max_worker_heap_mb`) or crashes, is logged (`Timed out parsing message UID …`, `Worker failed parsing message UID …`), retried, and then moved to `Unsaved`, even with `delete` or `delete_invalid`. parsedmarc has no `job_timeout`, and a crashed worker ends its batch. `[general] parse_timeout`, which parsedmarc has, is different: a message over it is invalid. With `[mailbox] attempts_file`, a crashed worker is counted there instead, and a message whose parse never finished twice is set aside as invalid (see [Mailboxes](../mailboxes/#messages-that-crash-tsdmarc-are-not-retried-forever)).
 - **Enrichment failures.** When enrichment can't work at all (a revoked `ipinfo_api_token`, no readable IP database), processing stops: nothing more is saved, moved or deleted, and the next run retries. In watch mode, IMAP and Maildir log the error and check again; Gmail and Microsoft Graph end the watch; a one-shot run exits with status 1. parsedmarc files those reports as invalid or empty, and deletes them with `delete`.
 
 ## Emailing the results
@@ -151,7 +153,7 @@ Messages go to standard error as `LEVEL:tsdmarc:message`. By default only errors
 
 ## Reloading and stopping
 
-In watch mode, `SIGHUP` reloads the configuration after the current batch, and `SIGTERM`/`SIGINT` stop after the current batch, closing every connection. See [Running as a service](../running-as-a-service/).
+In watch mode, `SIGHUP` reloads the configuration after the current batch, and `SIGTERM`/`SIGINT` stop after the current batch, closing every connection. A second Ctrl-C quits at once, after stopping any running `msgconvert` process. See [Running as a service](../running-as-a-service/).
 
 ## Performance tuning
 
@@ -159,6 +161,7 @@ For large mailbox imports or backfills:
 
 - Lower `[mailbox] batch_size` (for example `100`–`500` instead of no limit) to reduce peak memory and pressure on the outputs.
 - Raise `[general] n_procs` to parse in several worker threads. It helps most when a run is bound by DNS/GeoIP enrichment. Each worker keeps its own DNS/GeoIP cache, at most about `2 × n_procs` messages are in flight, and DNS query volume can multiply by up to `n_procs`.
+- Set `[general] parse_timeout` (for example to `300`) so that one message or file that takes far too long to parse is set aside as invalid instead of holding up the rest of the run.
 - Use `[mailbox] since` to catch up in smaller time windows (`1d`, `7d`, …).
 - Set `strip_attachment_payloads = True` if failure reports carry large attachments you don't need.
 - Run tsdmarc on a different host from Elasticsearch/OpenSearch, or reserve enough memory for both.
