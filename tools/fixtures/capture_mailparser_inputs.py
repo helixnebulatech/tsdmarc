@@ -13,11 +13,13 @@ longer than 4,000 characters (the performance tests) and messages holding
 lone surrogates (only a ``str`` built by hand has them).
 
 The checkout must be the tag tsdmarc ports, in a virtual environment with
-that mail-parser and pytest (not .venv, which has no pytest)::
+that mail-parser, its ``outlook`` extra, pytest and pytest-mock (not .venv,
+which has no pytest). The whole suite must pass: a failed test or fixture
+may never have reached the parser, so the corpus is then left unchanged::
 
     git -C upstream/mail-parser worktree add --detach /tmp/mp 4.14.0
     uv venv /tmp/mpvenv -p 3.14
-    uv pip install -p /tmp/mpvenv/bin/python /tmp/mp pytest
+    uv pip install -p /tmp/mpvenv/bin/python "/tmp/mp[outlook]" pytest pytest-mock
     /tmp/mpvenv/bin/python tools/fixtures/capture_mailparser_inputs.py /tmp/mp
     .venv/bin/python -I tools/fixtures/generate_mailparser.py
 """
@@ -88,7 +90,7 @@ def main() -> int:
             "PYTHONPATH": directory,
             "MPCAP_OUT": str(output),
         }
-        subprocess.run(
+        completed = subprocess.run(
             [
                 sys.executable,
                 "-m",
@@ -106,6 +108,15 @@ def main() -> int:
             env=environment,
             check=False,
         )
+        if completed.returncode != 0:
+            # A test that failed (or a fixture that never ran) may not have
+            # reached the parser: its messages would silently drop out.
+            print(
+                f"mail-parser's test suite failed (exit status {completed.returncode});"
+                f" {CORPUS} is unchanged",
+                file=sys.stderr,
+            )
+            return 1
         captured = json.loads(output.read_text(encoding="utf-8"))
     inputs = [
         entry

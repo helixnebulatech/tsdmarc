@@ -46,9 +46,14 @@ const entries = corpus.entries.filter(
 // `random_string()`: the name of an attachment that declares none.
 const RANDOM_NAME = /^[a-z]{10}\.(?:txt|rtf)$/u;
 
-/** Replace the random names Python and tsdmarc each made up. */
+/**
+ * Replace the random names Python and tsdmarc each made up. A name of the
+ * same shape that the message declares (`attachment.txt`) is in its text
+ * and stays, so a declared name that became a random one still differs.
+ */
 function withoutRandomNames(
   mail: Record<string, unknown>,
+  input: string,
 ): Record<string, unknown> {
   const copy = structuredClone(mail);
   for (const key of ['attachments', 'resource_limit_defects']) {
@@ -59,7 +64,11 @@ function withoutRandomNames(
     for (const item of list as Record<string, unknown>[]) {
       for (const field of ['filename', 'safe_filename']) {
         const value = item[field];
-        if (typeof value === 'string' && RANDOM_NAME.test(value)) {
+        if (
+          typeof value === 'string' &&
+          RANDOM_NAME.test(value) &&
+          !input.includes(value)
+        ) {
           item[field] = value.replace(/^[a-z]{10}/u, 'random');
         }
       }
@@ -81,6 +90,22 @@ describe(`mail-parser ${corpus['mail-parser']} differential corpus`, () => {
     );
   });
 
+  it('keeps a declared name that looks like a random one', () => {
+    const input =
+      'Content-Type: multipart/mixed; boundary="B"\n\n--B\nContent-Type: text/plain\nContent-Disposition: attachment; filename=attachment.txt\n\nx\n--B--\n';
+    const declared = { attachments: [{ filename: 'attachment.txt' }] };
+    const generated = { attachments: [{ filename: 'qwertyuiop.txt' }] };
+    expect(withoutRandomNames(generated, input)).not.toEqual(
+      withoutRandomNames(declared, input),
+    );
+    expect(
+      withoutRandomNames(
+        { attachments: [{ filename: 'asdfghjklz.txt' }] },
+        input,
+      ),
+    ).toEqual(withoutRandomNames(generated, input));
+  });
+
   it.each(entries.map(entry => [entry.origin, entry] as const))(
     '%s',
     (_origin, entry) => {
@@ -98,8 +123,8 @@ describe(`mail-parser ${corpus['mail-parser']} differential corpus`, () => {
       }
       const parsed = MailParser.fromString(entry.input);
       const result = entry.result as NonNullable<Entry['result']>;
-      expect(withoutRandomNames(parsed.mail)).toEqual(
-        withoutRandomNames(result.mail),
+      expect(withoutRandomNames(parsed.mail, entry.input)).toEqual(
+        withoutRandomNames(result.mail, entry.input),
       );
       expect(parsed.headers).toEqual(result.headers);
     },
