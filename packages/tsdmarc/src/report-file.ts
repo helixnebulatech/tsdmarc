@@ -28,7 +28,12 @@ import {
 import { MAGIC_GZIP, MAGIC_ZIP, startsWith } from './internal/magic';
 import { errorText, excOrigin } from './internal/py';
 import { logger } from './log';
-import { parallelMap, parseReportEmailTask } from './parallel';
+import {
+  checkParseTimeout,
+  emailTimeoutResult,
+  parallelMap,
+  parseReportEmailTask,
+} from './parallel';
 import { classifyParsedEmail, parseReportEmail } from './report-email';
 import { parseSmtpTlsReportJson } from './smtp-tls';
 import type {
@@ -291,11 +296,13 @@ function mboxMessageTooLarge(
 }
 
 /**
- * An mbox message that failed to parse is logged and skipped. Unlike
- * parsedmarc, where any `ParserError` but `InvalidDMARCReport` ends the run
- * and loses the reports already parsed, whatever the rest of the file holds:
- * one bad attachment is such an error. A worker that crashed or timed out on
- * a message is skipped the same way. An {@link EnrichmentError} (an unusable
+ * An mbox message that failed to parse is logged and skipped. parsedmarc
+ * skips only `InvalidDMARCReport` and `InvalidSMTPTLSReport` (their message
+ * is logged as is, here too), and any other `ParserError` ends the run and
+ * loses the reports already parsed; tsdmarc skips every error, with its
+ * type. A message that ran past `parseTimeout` is a `ParseTimeoutError`, an
+ * `InvalidDMARCReport`. A worker that crashed or ran past `jobTimeout` on a
+ * message is skipped the same way. An {@link EnrichmentError} (an unusable
  * IP database, a revoked IPinfo token) ends the run instead: it would skip
  * every message.
  */
@@ -305,7 +312,10 @@ function handleMboxError(error: unknown, index: number): void {
   if (enrichmentError !== null) {
     throw enrichmentError;
   }
-  if (error instanceof InvalidDMARCReport) {
+  if (
+    error instanceof InvalidDMARCReport ||
+    error instanceof InvalidSMTPTLSReport
+  ) {
     logger.warning(sanitizeForLog(error.message));
     return;
   }
@@ -324,6 +334,13 @@ export interface GetDmarcReportsFromMboxOptions extends ParserConfigInput {
    * `config`). Reading, dedup and result assembly stay in the caller.
    */
   nProcs?: number;
+  /**
+   * Stop parsing a message after this many seconds and skip it with a
+   * warning, as an invalid message (`0`, the default: no limit). When set,
+   * messages are parsed in worker threads even with `nProcs` 1. A negative
+   * or non-finite value throws `ValueError`. Not part of `config`.
+   */
+  parseTimeout?: number;
 }
 
 /**
@@ -337,7 +354,8 @@ export async function getDmarcReportsFromMbox(
   input: string,
   options: GetDmarcReportsFromMboxOptions = {},
 ): Promise<ParsingResults> {
-  const { nProcs = 1, ...configOptions } = options;
+  const { nProcs = 1, parseTimeout = 0, ...configOptions } = options;
+  checkParseTimeout(parseTimeout);
   const config = resolveParserConfig(configOptions);
   const aggregateReports: AggregateReport[] = [];
   const failureReports: FailureReport[] = [];
@@ -358,7 +376,7 @@ export async function getDmarcReportsFromMbox(
     const totalMessages = messageKeys.length;
     logger.debug(`Found ${totalMessages} messages in ${input}`);
 
-    if (nProcs > 1 && totalMessages > 1) {
+    if (parseTimeout > 0 || (nProcs > 1 && totalMessages > 1)) {
       // Positions of the messages sent to workers, oldest first.
       const positions: number[] = [];
       async function* jobs(): AsyncGenerator<Uint8Array> {
@@ -380,6 +398,8 @@ export async function getDmarcReportsFromMbox(
       >(parseReportEmailTask(config), jobs(), nProcs, {
         onJobError: error =>
           error instanceof Error ? error : new Error(String(error)),
+        parseTimeout,
+        timeoutResult: emailTimeoutResult,
       })) {
         const index = positions.shift() ?? 0;
         if (result instanceof Error) {

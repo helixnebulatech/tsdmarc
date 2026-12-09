@@ -88,6 +88,8 @@ export interface CliOptions {
   mailboxCheckTimeout: number | null;
   mailboxMaxUnsavedRetries: number | null;
   mailboxSince: string | null;
+  /** `[mailbox] attempts_file`, path expanded (`null`: no record). */
+  mailboxAttemptsFile: string | null;
   imapHost: string | null;
   imapSkipCertificateVerification: boolean;
   imapSsl: boolean;
@@ -281,6 +283,8 @@ export interface CliOptions {
   maxLookupTimePerReport: number;
   /** `[general] job_timeout` in seconds (0: no limit; not in parsedmarc). */
   jobTimeout: number;
+  /** `[general] parse_timeout` in seconds (0: no limit). */
+  parseTimeout: number;
   /** `[general] max_worker_heap_mb` (0: the runtime's; not in parsedmarc). */
   maxWorkerHeapMb: number;
   /** `[elasticsearch] max_indexes_per_report` (not in parsedmarc). */
@@ -372,6 +376,7 @@ export function createOptions(args: Partial<CliArgs> = {}): CliOptions {
     mailboxCheckTimeout: 30,
     mailboxMaxUnsavedRetries: 2,
     mailboxSince: null,
+    mailboxAttemptsFile: null,
     imapHost: null,
     imapSkipCertificateVerification: false,
     imapSsl: true,
@@ -530,6 +535,7 @@ export function createOptions(args: Partial<CliArgs> = {}): CliOptions {
     maxFailedLookupTimePerReport: DEFAULT_MAX_FAILED_LOOKUP_TIME_PER_REPORT,
     maxLookupTimePerReport: DEFAULT_MAX_LOOKUP_TIME_PER_REPORT,
     jobTimeout: DEFAULT_JOB_TIMEOUT,
+    parseTimeout: 0,
     maxWorkerHeapMb: DEFAULT_MAX_WORKER_HEAP_MB,
     elasticsearchMaxIndexesPerReport: null,
     opensearchMaxIndexesPerReport: null,

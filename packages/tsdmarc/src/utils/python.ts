@@ -28,6 +28,40 @@ export function pyFloatRepr(value: number): string {
   return text.includes('.') || text.includes('e') ? text : `${text}.0`;
 }
 
+/** Significant digits of Python's `g` format without a precision. */
+const G_PRECISION = 6;
+/** The smallest exponent `g` still writes in fixed-point notation. */
+const G_MIN_FIXED_EXPONENT = -4;
+
+/**
+ * Python's `format(value, 'g')` (`f"{value:g}"`): six significant digits,
+ * trailing zeros dropped, exponent notation below 1e-4 and from 1e6
+ * (`300`, `2.5`, `1e+06`, `1e-05`, `inf`, `nan`).
+ */
+export function pyFormatG(value: number): string {
+  if (Number.isNaN(value)) {
+    return 'nan';
+  }
+  if (!Number.isFinite(value)) {
+    return value > 0 ? 'inf' : '-inf';
+  }
+  if (value === 0) {
+    return Object.is(value, -0) ? '-0' : '0';
+  }
+  const [mantissa = '', power = '0'] = value
+    .toExponential(G_PRECISION - 1)
+    .split('e');
+  const exponent = Number(power);
+  const stripZeros = (text: string): string =>
+    text.includes('.') ? text.replace(/\.?0+$/u, '') : text;
+  if (exponent < G_MIN_FIXED_EXPONENT || exponent >= G_PRECISION) {
+    const sign = exponent < 0 ? '-' : '+';
+    const digits = String(Math.abs(exponent)).padStart(2, '0');
+    return `${stripZeros(mantissa)}e${sign}${digits}`;
+  }
+  return stripZeros(value.toFixed(G_PRECISION - 1 - exponent));
+}
+
 /** A list or dict {@link pyRepr} is writing: its children with key prefixes. */
 interface ReprContainer {
   open: string;

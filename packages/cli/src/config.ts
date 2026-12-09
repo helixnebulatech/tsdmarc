@@ -14,12 +14,18 @@ import {
   NoAnswer,
   NXDOMAIN,
   queryDns,
+  pyRepr,
   redactUrlCredentials,
   reverseNameFromAddress,
 } from 'tsdmarc';
 import { isMap, isScalar, isSeq, parseDocument } from 'yaml';
 
-import { ConfigParser, type SectionProxy } from './configparser';
+import {
+  ConfigParser,
+  ConfigValueError,
+  pyFloat,
+  type SectionProxy,
+} from './configparser';
 import { applyEnvOverrides } from './env';
 import { ConfigurationError } from './errors';
 import type { CliOptions } from './options';
@@ -148,6 +154,28 @@ function nonNegativeInt(section: SectionProxy, key: string): number {
   const value = section.getint(key) ?? 0;
   if (value < 0) {
     throw new ConfigurationError(`${key} must be 0 or a positive integer`);
+  }
+  return value;
+}
+
+/**
+ * `[general] parse_timeout`: Python's `float()`, which also reads `inf` and
+ * `nan`; neither is a number of seconds.
+ */
+function parseTimeoutSetting(raw: string): number {
+  let value: number;
+  try {
+    value = pyFloat(raw);
+  } catch (error) {
+    if (!(error instanceof ConfigValueError)) {
+      throw error;
+    }
+    value = Number.NaN;
+  }
+  if (!Number.isFinite(value) || value < 0) {
+    throw new ConfigurationError(
+      `parse_timeout must be a number of seconds, 0 or greater, got ${pyRepr(raw)}`,
+    );
   }
   return value;
 }
@@ -283,6 +311,9 @@ async function parseGeneral(
   }
   if (general.has('job_timeout')) {
     opts.jobTimeout = nonNegativeInt(general, 'job_timeout');
+  }
+  if (general.has('parse_timeout')) {
+    opts.parseTimeout = parseTimeoutSetting(general.getItem('parse_timeout'));
   }
   if (general.has('max_worker_heap_mb')) {
     opts.maxWorkerHeapMb = nonNegativeInt(general, 'max_worker_heap_mb');
@@ -457,6 +488,9 @@ function parseMailbox(config: ConfigParser, opts: CliOptions): void {
   }
   if (mailbox.has('since')) {
     opts.mailboxSince = mailbox.getItem('since');
+  }
+  if (mailbox.has('attempts_file')) {
+    opts.mailboxAttemptsFile = expandPath(mailbox.getItem('attempts_file'));
   }
 }
 

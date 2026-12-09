@@ -16,6 +16,7 @@ import path from 'node:path';
 
 import type { EmailLimits } from '../config';
 import { EmailParserError, emailTooLargeError } from '../errors';
+import { trackChildProcess } from '../internal/child-processes';
 import { PyValueError } from '../internal/py';
 import { logger } from '../log';
 import type { EmailAddress, ParsedEmail } from '../types';
@@ -272,6 +273,7 @@ function runMsgconvert(cwd: string): Promise<void> {
       stdio: 'ignore',
       windowsHide: true,
     });
+    trackChildProcess(child);
     const timer = setTimeout(() => {
       timedOut = true;
       child.kill('SIGKILL');

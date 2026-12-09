@@ -41,6 +41,7 @@ import {
   ParserError,
   ParseTimeoutError,
 } from './errors';
+import { killChildProcess, noteChildProcess } from './internal/child-processes';
 import { configureLogging, FileHandler, logger } from './log';
 import { getRawMarks, type RawMarks, restoreRawMarks } from './serialize';
 import type { ReverseDNSService } from './types';
@@ -48,6 +49,7 @@ import { PyDateTime } from './utils/datetime';
 import { pslOverrides } from './utils/domains';
 import { ValueError } from './utils/email';
 import { ipInfoState } from './utils/ip-info';
+import { pyFloatRepr, pyFormatG } from './utils/python';
 
 /**
  * Pool initializer (parsedmarc's `_init_worker`): restore the parent's
@@ -408,6 +410,7 @@ export type ToWorkerMessage =
 /** Messages from a worker to the parent. */
 export type FromWorkerMessage =
   | { type: 'ready' }
+  | { type: 'child'; pid: number; running: boolean }
   | { type: 'result'; id: number; ok: true; value: EncodedValue }
   | { type: 'result'; id: number; ok: false; error: EncodedError };
 
@@ -433,6 +436,67 @@ export class WorkerCrashedError extends Error {
 /** A job ran longer than `jobTimeout`; its worker was stopped and replaced. */
 export class JobTimeoutError extends Error {
   override name = 'JobTimeoutError';
+}
+
+/**
+ * A job ran longer than `parseTimeout`; `parallelMap()` yields the
+ * `timeoutResult` in its place, so callers never see this error.
+ */
+class ParseTimeoutExpired extends Error {
+  override name = 'ParseTimeoutExpired';
+}
+
+/**
+ * Throws {@link ValueError} unless `parseTimeout` is a finite number of
+ * seconds, 0 or more (parsedmarc's `_check_parse_timeout`).
+ */
+export function checkParseTimeout(parseTimeout: number): void {
+  if (
+    typeof parseTimeout !== 'number' ||
+    !Number.isFinite(parseTimeout) ||
+    parseTimeout < 0
+  ) {
+    const shown =
+      typeof parseTimeout === 'number'
+        ? pyFloatRepr(parseTimeout)
+        : String(parseTimeout);
+    throw new ValueError(
+      `parse_timeout must be a finite number of seconds >= 0, got ${shown}`,
+    );
+  }
+}
+
+/**
+ * The `timeoutResult` for `parseReportEmailJob` (parsedmarc's
+ * `_email_timeout_result`): a {@link ParseTimeoutError}, an
+ * `InvalidDMARCReport`, so the mbox loop warns and goes on and the mailbox
+ * loop files the message under `Invalid`, as for any message that can't be
+ * parsed.
+ */
+export function emailTimeoutResult(
+  _content: unknown,
+  seconds: number,
+): ParseTimeoutError {
+  return new ParseTimeoutError(
+    `Parsing the message took longer than parse_timeout (${pyFormatG(seconds)} seconds) and was stopped`,
+  );
+}
+
+/**
+ * The `timeoutResult` for `parseReportFileJob` (parsedmarc's
+ * `_file_timeout_result`): the path with a {@link ParseTimeoutError}, so the
+ * CLI logs the failure and moves the file to `Invalid`.
+ */
+export function fileTimeoutResult(
+  filePath: string,
+  seconds: number,
+): [string, ParseTimeoutError] {
+  return [
+    filePath,
+    new ParseTimeoutError(
+      `Parsing took longer than parse_timeout (${pyFormatG(seconds)} seconds) and was stopped`,
+    ),
+  ];
 }
 
 const BROKEN_POOL_MESSAGE =
@@ -506,6 +570,8 @@ interface PoolWorker {
   /** The worker exited, failed or was stopped; its later events are ignored. */
   gone: boolean;
   timer: ReturnType<typeof setTimeout> | null;
+  /** Child processes (`msgconvert`) the worker has running. */
+  childPids: Set<number>;
 }
 
 const MS_PER_SECOND = 1000;
@@ -538,6 +604,8 @@ class WorkerPool {
   private readonly size: number;
   private readonly init: WorkerInit;
   private readonly jobTimeoutMs: number | null;
+  /** `parseTimeout` in seconds, or null without one. */
+  private readonly parseTimeout: number | null;
   private readonly resourceLimits: ResourceLimits | null;
   private readonly workers: PoolWorker[] = [];
   private readonly queue: PoolTask[] = [];
@@ -550,11 +618,13 @@ class WorkerPool {
     init: WorkerInit,
     jobTimeout: number | null,
     maxWorkerHeapMb: number | null,
+    parseTimeout: number,
   ) {
     this.size = size;
     this.init = init;
     this.jobTimeoutMs =
       jobTimeout !== null && jobTimeout > 0 ? jobTimeout * MS_PER_SECOND : null;
+    this.parseTimeout = parseTimeout > 0 ? parseTimeout : null;
     this.resourceLimits =
       maxWorkerHeapMb !== null && maxWorkerHeapMb > 0
         ? {
@@ -624,8 +694,18 @@ class WorkerPool {
       ready: false,
       gone: false,
       timer: null,
+      childPids: new Set(),
     };
     entry.worker.on('message', (message: FromWorkerMessage) => {
+      if (message.type === 'child') {
+        if (message.running) {
+          entry.childPids.add(message.pid);
+        } else {
+          entry.childPids.delete(message.pid);
+        }
+        noteChildProcess(message.pid, message.running);
+        return;
+      }
       if (message.type === 'ready') {
         entry.ready = true;
         // A job sent while the worker was starting is timed from now.
@@ -662,15 +742,34 @@ class WorkerPool {
     return entry;
   }
 
-  /** Start the `jobTimeout` timer of a worker's current task. */
+  /**
+   * Start the timer of a worker's current task: the earlier of
+   * `parseTimeout` and `jobTimeout`.
+   */
   private startTimer(entry: PoolWorker): void {
     const task = entry.current;
-    if (this.jobTimeoutMs === null || task === null || entry.timer !== null) {
+    if (task === null || entry.timer !== null) {
       return;
     }
+    const parseTimeoutMs =
+      this.parseTimeout === null ? null : this.parseTimeout * MS_PER_SECOND;
+    let delay: number;
+    let parseTimeoutFirst: boolean;
+    if (
+      parseTimeoutMs !== null &&
+      (this.jobTimeoutMs === null || parseTimeoutMs <= this.jobTimeoutMs)
+    ) {
+      delay = parseTimeoutMs;
+      parseTimeoutFirst = true;
+    } else if (this.jobTimeoutMs === null) {
+      return;
+    } else {
+      delay = this.jobTimeoutMs;
+      parseTimeoutFirst = false;
+    }
     entry.timer = setTimeout(() => {
-      this.timeOut(entry, task);
-    }, this.jobTimeoutMs);
+      this.timeOut(entry, task, parseTimeoutFirst);
+    }, delay);
   }
 
   /** Clear a worker's current task and its timer. */
@@ -690,6 +789,15 @@ class WorkerPool {
     }
   }
 
+  /** Kill the child processes a stopped worker left running. */
+  private static killChildren(entry: PoolWorker): void {
+    for (const pid of entry.childPids) {
+      killChildProcess(pid);
+      noteChildProcess(pid, false);
+    }
+    entry.childPids.clear();
+  }
+
   /**
    * A worker died. Before it finished starting, the pool is unusable
    * (Python's `BrokenProcessPool`); after, only its running job fails and a
@@ -702,6 +810,7 @@ class WorkerPool {
     const task = entry.current;
     this.release(entry);
     this.remove(entry);
+    WorkerPool.killChildren(entry);
     if (!entry.ready) {
       this.breakPool(cause, task);
       return;
@@ -718,19 +827,36 @@ class WorkerPool {
     this.dispatch();
   }
 
-  private timeOut(entry: PoolWorker, task: PoolTask): void {
+  /**
+   * Stop a worker whose task ran past its deadline. Only that worker is
+   * stopped; parsedmarc restarts every worker process (its pool can't stop
+   * one), and the warning keeps its wording.
+   */
+  private timeOut(
+    entry: PoolWorker,
+    task: PoolTask,
+    parseTimeoutFirst: boolean,
+  ): void {
     if (entry.gone || entry.current !== task) {
       return;
     }
     this.release(entry);
     this.remove(entry);
     void entry.worker.terminate();
+    WorkerPool.killChildren(entry);
     task.state = 'done';
-    task.reject(
-      new JobTimeoutError(
-        `Job did not finish within ${String((this.jobTimeoutMs ?? 0) / MS_PER_SECOND)} seconds`,
-      ),
-    );
+    if (parseTimeoutFirst) {
+      logger.warning(
+        `A parsing job ran longer than parse_timeout (${pyFormatG(this.parseTimeout ?? 0)} seconds) and was stopped; restarting the worker processes`,
+      );
+      task.reject(new ParseTimeoutExpired('parse_timeout expired'));
+    } else {
+      task.reject(
+        new JobTimeoutError(
+          `Job did not finish within ${String((this.jobTimeoutMs ?? 0) / MS_PER_SECOND)} seconds`,
+        ),
+      );
+    }
     this.dispatch();
   }
 
@@ -791,6 +917,9 @@ class WorkerPool {
       this.release(entry);
     }
     await Promise.all(workers.map(entry => entry.worker.terminate()));
+    for (const entry of workers) {
+      WorkerPool.killChildren(entry);
+    }
   }
 }
 
@@ -831,6 +960,19 @@ export interface ParallelMapOptions<J = unknown, R = unknown> {
    * limit. Default: `maxWorkerHeapMb` of the task's config, else no limit.
    */
   maxWorkerHeapMb?: number | null;
+  /**
+   * Seconds a job may run before its worker is stopped and
+   * `timeoutResult(job, parseTimeout)` is yielded in its place, in its
+   * position (parsedmarc's `parse_timeout`). Counted from when the job
+   * reaches a started worker, so a job waiting behind a slow neighbour isn't
+   * charged for the wait. Only the overdue worker is stopped and replaced;
+   * the other running jobs go on (parsedmarc restarts every worker). With
+   * `jobTimeout` too, the earlier deadline applies. `0` (the default): no
+   * limit. A negative or non-finite value throws {@link ValueError} at once.
+   */
+  parseTimeout?: number;
+  /** The value yielded for a job stopped by `parseTimeout`; required with it. */
+  timeoutResult?: ((job: J, seconds: number) => R) | null;
 }
 
 function iterate<J>(
@@ -888,9 +1030,14 @@ async function waitFor(
  * position, unless `onJobError` turns it into a result. A dead worker is
  * replaced; only a worker that fails while starting breaks the pool
  * ({@link BrokenProcessPool}). parsedmarc's process pool breaks on any
- * dead worker.
+ * dead worker. A job that runs past `parseTimeout` yields
+ * `timeoutResult(job, parseTimeout)` instead, after the warning
+ * `A parsing job ran longer than parse_timeout (<n> seconds) and was
+ * stopped; restarting the worker processes`.
  *
- * Throws {@link ValueError} right away when `nProcs` is less than 1.
+ * Throws {@link ValueError} right away when `nProcs` is less than 1, when
+ * `parseTimeout` is negative or not finite, or when `parseTimeout` is set
+ * without `timeoutResult`.
  */
 export function parallelMap<J, R>(
   task: ParallelTask,
@@ -900,6 +1047,11 @@ export function parallelMap<J, R>(
 ): AsyncGenerator<R> {
   if (nProcs < 1) {
     throw new ValueError(`n_procs must be at least 1, got ${nProcs}`);
+  }
+  const { parseTimeout = 0, timeoutResult = null } = options;
+  checkParseTimeout(parseTimeout);
+  if (parseTimeout > 0 && timeoutResult === null) {
+    throw new ValueError('parse_timeout requires a timeout_result');
   }
   return generate<J, R>(task, jobs, nProcs, options);
 }
@@ -918,6 +1070,8 @@ async function* generate<J, R>(
     onJobError = null,
     jobTimeout = task.config?.jobTimeout ?? null,
     maxWorkerHeapMb = task.config?.maxWorkerHeapMb ?? null,
+    parseTimeout = 0,
+    timeoutResult = null,
   } = options;
   const iterator = iterate(jobs);
   const pull = async (): Promise<IteratorResult<J>> => iterator.next();
@@ -940,6 +1094,7 @@ async function* generate<J, R>(
     },
     jobTimeout,
     maxWorkerHeapMb,
+    parseTimeout,
   );
   const settle = async (poolTask: PoolTask, wait: boolean): Promise<R> => {
     if (wait && heartbeat !== null) {
@@ -948,6 +1103,9 @@ async function* generate<J, R>(
     try {
       return (await poolTask.promise) as R;
     } catch (error) {
+      if (error instanceof ParseTimeoutExpired && timeoutResult !== null) {
+        return timeoutResult(poolTask.job as J, parseTimeout);
+      }
       if (onJobError === null || error instanceof BrokenProcessPool) {
         throw error;
       }

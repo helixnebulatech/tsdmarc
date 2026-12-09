@@ -18,6 +18,7 @@ import {
   getReportZip,
   InvalidIPinfoAPIKey,
   isMbox,
+  killChildProcesses,
   loadIpDb,
   loadPslOverrides,
   loadReverseDnsMap,
@@ -87,9 +88,16 @@ export const cliTerminal: { isStderrTty: () => boolean } = {
   isStderrTty: (): boolean => Boolean(process.stderr.isTTY),
 };
 
-/** Hooks for tests: the hard exit of a second SIGINT (`os._exit(130)`). */
-export const cliProcess: { hardExit: (code: number) => never } = {
+/**
+ * Hooks for tests: the hard exit of a second SIGINT (`os._exit(130)`) and
+ * the child processes it kills first.
+ */
+export const cliProcess: {
+  hardExit: (code: number) => never;
+  killChildProcesses: () => void;
+} = {
   hardExit: (code: number): never => process.exit(code),
+  killChildProcesses,
 };
 
 function errorMessage(error: unknown): string {
@@ -132,6 +140,9 @@ function installSignalHandlers(signals: SignalState): () => void {
   const onSigint = (): void => {
     signals.sigintCount += 1;
     if (signals.sigintCount >= 2) {
+      // The exit ends the worker threads, but not the msgconvert processes
+      // they or this thread started: those would run on as orphans.
+      cliProcess.killChildProcesses();
       cliProcess.hardExit(130);
     }
     signals.shutdownRequested = true;
@@ -362,6 +373,7 @@ async function parseInputFiles(context: RunContext): Promise<void> {
     config: parserConfig,
     nProcs,
     shouldStop: () => signals.shutdownRequested,
+    parseTimeout: opts.parseTimeout,
   })) {
     progressBar?.update(1);
     const enrichmentError = findEnrichmentError(result);
@@ -421,6 +433,7 @@ async function parseInputFiles(context: RunContext): Promise<void> {
     const reports = await getDmarcReportsFromMbox(mboxPath, {
       config: parserConfig,
       nProcs,
+      parseTimeout: opts.parseTimeout,
     });
     appendReports(context, reports);
   }
@@ -437,6 +450,36 @@ function appendReports(context: RunContext, reports: ParsingResults): void {
   for (const report of reports.smtpTlsReports) {
     context.smtpTlsReports.push(report);
   }
+}
+
+/**
+ * Save the reports parsed from input files when the mailbox run fails with
+ * a `ParserError` (parsedmarc's `process_reports(file_parsing_results)`
+ * before `sys.exit(1)`), then archive their files if every output took
+ * them.
+ */
+async function saveFileResultsBeforeExit(
+  context: RunContext,
+  fileParsingResults: ParsingResults,
+): Promise<void> {
+  const nonempty =
+    fileParsingResults.aggregateReports.length > 0 ||
+    fileParsingResults.failureReports.length > 0 ||
+    fileParsingResults.smtpTlsReports.length > 0;
+  if (!nonempty) {
+    return;
+  }
+  let outputErrors: string[];
+  try {
+    outputErrors = await processReports(context.state, fileParsingResults);
+  } catch (error) {
+    if (!(error instanceof ParserError)) {
+      throw error;
+    }
+    logger.error(sanitizeForLog(error.message));
+    return;
+  }
+  archiveSavedFiles(context, outputErrors);
 }
 
 /** Archive the parsed files, unless an output didn't get their reports. */
@@ -697,6 +740,8 @@ async function runWithClients(context: RunContext): Promise<void> {
         nProcs,
         saveCallback: mailboxSaveCallback,
         maxUnsavedRetries: mailboxMaxUnsavedRetries,
+        parseTimeout: opts.parseTimeout,
+        attemptsFile: opts.mailboxAttemptsFile,
       });
       appendReports(context, reports);
     } catch (error) {
@@ -704,8 +749,12 @@ async function runWithClients(context: RunContext): Promise<void> {
         throw error;
       }
       if (error instanceof ParserError) {
-        // fail_on_output_error: the batch's messages stay in the mailbox.
+        // fail_on_output_error: the batch's messages stay in the mailbox,
+        // and earlier batches were saved. The reports from input files are
+        // saved before exiting, as parsedmarc does; their files are archived
+        // only if every output took them.
         logger.error(sanitizeForLog(error.message));
+        await saveFileResultsBeforeExit(context, fileParsingResults);
         exit(1);
       }
       if (isGraphError(error) && msgraphConnection !== null) {
@@ -787,6 +836,9 @@ async function runWithClients(context: RunContext): Promise<void> {
             signals.reloadRequested || signals.shutdownRequested,
           nProcs,
           maxUnsavedRetries: mailboxMaxUnsavedRetries,
+          // Read from opts, which a reload replaces.
+          parseTimeout: opts.parseTimeout,
+          attemptsFile: opts.mailboxAttemptsFile,
           signal: watchAbort.signal,
         });
       } catch (error) {
