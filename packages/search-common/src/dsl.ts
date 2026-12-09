@@ -1,9 +1,9 @@
 // The parts of elasticsearch-dsl / opensearch-dsl that parsedmarc relies on.
 //
 // parsedmarc declares its documents as DSL `Document`/`InnerDoc` classes.
-// It never installs their mappings (create_indexes() deliberately creates
-// bare indexes), but the classes still decide what a saved document looks
-// like: `Document.save()` cleans every declared field (`Integer` → int,
+// It never installs their mappings (create_indexes() installs only the date
+// and sample header mappings of `INDEX_MAPPINGS`), but the classes still
+// decide what a saved document looks like: `Document.save()` cleans every declared field (`Integer` → int,
 // `Ip` → validated canonical address, `Date` → datetime) and serializes with
 // `to_dict(skip_empty=True)`, which drops `None`, `[]` and `{}` values at
 // each object level. This module reproduces that from a field schema, and
@@ -30,6 +30,7 @@ export type ScalarFieldType =
   | 'integer'
   | 'ip'
   | 'keyword'
+  | 'long'
   | 'text';
 
 export interface SubField {
@@ -47,11 +48,6 @@ export interface ObjectField {
   readonly type: 'nested' | 'object';
   /** Declared inner fields; `undefined` for a dynamic `Object()`. */
   readonly properties?: DocumentSchema;
-  /**
-   * The mapping {@link indexMapping} installs for this field, beyond what
-   * the DSL class declares (see `FAILURE_SAMPLE_DOC.headers`).
-   */
-  readonly indexMapping?: Readonly<Record<string, unknown>>;
 }
 
 export type Field = ObjectField | ScalarField;
@@ -158,6 +154,7 @@ export function integerOrNull(value: unknown, field: string): unknown {
 function serializeScalar(field: ScalarField, value: unknown): unknown {
   switch (field.type) {
     case 'integer':
+    case 'long':
       return pyInt(value);
     case 'boolean':
       return value === 'false' ? false : pyBool(value);
@@ -240,23 +237,6 @@ export function schemaMapping(schema: DocumentSchema): {
   return { properties };
 }
 
-function indexProperties(schema: DocumentSchema): Record<string, unknown> {
-  const properties: Record<string, unknown> = {};
-  for (const [name, field] of Object.entries(schema)) {
-    if (field.type === 'date') {
-      properties[name] = { type: 'date' };
-    } else if (isObjectField(field) && field.indexMapping !== undefined) {
-      properties[name] = structuredClone(field.indexMapping);
-    } else if (field.type === 'object' && field.properties !== undefined) {
-      const inner = indexProperties(field.properties);
-      if (Object.keys(inner).length > 0) {
-        properties[name] = { properties: inner };
-      }
-    }
-  }
-  return properties;
-}
-
 /**
  * The field parsedmarc 11.2 adds to every saved document: the date that
  * picks the dated index (or that a data stream sorts by). Not declared on
@@ -275,41 +255,24 @@ export const TIMESTAMP_MAPPING: {
 };
 
 /**
- * The mappings of an index the save functions create: the declared date
- * fields, and date detection off. Otherwise the first document of an index
- * decides whether a text field is a date (`<report_id>2026-11-01</report_id>`),
- * and the index name comes from a date the sender picks too, so one report can
- * break the indexes of days to come. Plus the `indexMapping` of object fields
- * that carry one. Nothing else is declared: the dashboards need the dynamic
- * `object` mapping of the rest (see `createIndexes()`). With date detection
- * off, `@timestamp` is declared too (see {@link TIMESTAMP_FIELD}).
- */
-export function indexMapping(schema: DocumentSchema): IndexMapping {
-  return {
-    date_detection: false,
-    properties: { ...TIMESTAMP_MAPPING.properties, ...indexProperties(schema) },
-  };
-}
-
-/**
- * The mappings of a data stream's index template: `mappings` (such as the
- * ones the save functions create dated indexes with) with
- * {@link TIMESTAMP_FIELD} as a date, which a data stream requires, or only
- * that field.
+ * `_with_timestamp_mapping()`: the mappings of a data stream's index
+ * template, a copy of `mappings` (such as the ones the save functions create
+ * dated indexes with) that also maps {@link TIMESTAMP_FIELD} as a date, which
+ * a data stream requires; only that field without `mappings`. The argument is
+ * not modified.
  */
 export function dataStreamMapping(
   mappings: IndexMapping | null,
 ): Record<string, unknown> {
-  if (mappings === null) {
-    return structuredClone(TIMESTAMP_MAPPING);
-  }
-  return {
-    ...structuredClone(mappings),
-    properties: {
-      ...structuredClone(mappings.properties),
-      ...structuredClone(TIMESTAMP_MAPPING.properties),
-    },
+  const result: Record<string, unknown> = mappings
+    ? { ...structuredClone(mappings) }
+    : {};
+  const properties = (result.properties ?? {}) as Record<string, unknown>;
+  result.properties = {
+    ...properties,
+    ...structuredClone(TIMESTAMP_MAPPING.properties),
   };
+  return result;
 }
 
 /** A query clause, as the DSL's `Q()` renders it. */

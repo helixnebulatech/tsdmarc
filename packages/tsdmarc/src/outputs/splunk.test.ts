@@ -659,6 +659,45 @@ describe('saveSmtpTlsReportsToSplunk', () => {
     },
   );
 
+  // Port of TestSmtpTlsTimestampErrorIsSplunkError (GHSA-4272-4r8g-6c5h),
+  // adapted: parsedmarc 11.3 raises SplunkError for a begin_date that does
+  // not convert, which loses the batch's SMTP TLS events; tsdmarc sends the
+  // report without `time` (Differences from parsedmarc), and never a
+  // non-SplunkError.
+  it.each([5, 'not a date'])(
+    'sends a report whose begin_date %j does not convert, without a time',
+    async beginDate => {
+      const bad = { ...smtpTlsReport(), beginDate } as unknown as SMTPTLSReport;
+      await expect(
+        client().saveSmtpTlsReportsToSplunk([bad]),
+      ).resolves.toBeUndefined();
+      const events = sentEvents();
+      expect(events).toHaveLength(1);
+      expect(events[0]).not.toHaveProperty('time');
+    },
+  );
+
+  it('logs the skipped verification before the begin_date warning', async () => {
+    const hec = new HECClient('http://h:8088', 't', 'dmarc', {
+      verify: false,
+    });
+    const bad = {
+      ...smtpTlsReport(),
+      beginDate: 'not a date',
+    } as unknown as SMTPTLSReport;
+    await hec.saveSmtpTlsReportsToSplunk(bad);
+    expect(
+      logs.output.filter(
+        line =>
+          line.includes('Skipping certificate verification') ||
+          line.includes('without an event time'),
+      ),
+    ).toEqual([
+      'DEBUG:tsdmarc:Skipping certificate verification for Splunk HEC',
+      'WARNING:tsdmarc:Sending SMTP TLS report to Splunk without an event time: invalid begin_date not a date',
+    ]);
+  });
+
   it('normalizes a single report to a list', async () => {
     await client().saveSmtpTlsReportsToSplunk(smtpTlsReport());
     expect(fetchMock).toHaveBeenCalledTimes(1);

@@ -666,29 +666,63 @@ describe('TestParseConfigGeneral', () => {
     expect(options.postgresqlQueryTimeout).toBe(30);
   });
 
-  it('says so when [postgresql] TLS options meet a connection_string', async () => {
-    const logs = captureLogs();
-    let options: CliOptions;
-    try {
-      options = await parsed(
+  // Ported from TestParseConfigPostgreSQL (GHSA-xvp7-7762-gx9g).
+  it.each([
+    [{ host: 'db.example.com' }],
+    [{ connection_string: 'host=db.example.com' }],
+  ])(
+    'test_postgresql_sslmode_and_sslrootcert_with_host_and_dsn (%j)',
+    async connection => {
+      const options = await parsed(
         configWith('postgresql', {
-          connection_string: 'postgresql://db.example.com/dmarc',
-          sslmode: 'verify-full',
-          query_timeout: '30',
+          ...connection,
+          sslmode: 'Verify-Full',
+          sslrootcert: '/etc/ssl/db-ca.pem',
+          sslcert: '/etc/ssl/client.crt',
+          sslkey: '/etc/ssl/client.key',
         }),
       );
-    } finally {
-      logs.restore();
-    }
-    expect(options.postgresqlQueryTimeout).toBe(30);
-    expect(
-      logs.records.some(
-        record =>
-          record.levelName === 'ERROR' &&
-          record.message.includes('sslmode') &&
-          record.message.includes('connection_string'),
+      expect(options.postgresqlSslmode).toBe('verify-full');
+      expect(options.postgresqlSslrootcert).toBe('/etc/ssl/db-ca.pem');
+      // tsdmarc's client-certificate keys apply the same way.
+      expect(options.postgresqlSslcert).toBe('/etc/ssl/client.crt');
+      expect(options.postgresqlSslkey).toBe('/etc/ssl/client.key');
+    },
+  );
+
+  it('test_postgresql_sslmode_unset_leaves_defaults', async () => {
+    const options = await parsed(
+      configWith('postgresql', { host: 'db.example.com' }),
+    );
+    expect(options.postgresqlSslmode).toBeNull();
+    expect(options.postgresqlSslrootcert).toBeNull();
+  });
+
+  it('test_postgresql_invalid_sslmode_raises', async () => {
+    await expect(
+      parsed(configWith('postgresql', { host: 'h', sslmode: 'on' })),
+    ).rejects.toThrow(
+      new ConfigurationError(
+        'postgresql sslmode must be one of disable, allow, prefer, require, verify-ca, verify-full',
       ),
-    ).toBe(true);
+    );
+  });
+
+  it('test_postgresql_sslrootcert_path_is_expanded', async () => {
+    vi.stubEnv('HOME', '/home/someone');
+    try {
+      const options = await parsed(
+        configWith('postgresql', {
+          host: 'h',
+          sslrootcert: '~/certs/db-ca.pem',
+        }),
+      );
+      expect(options.postgresqlSslrootcert).toBe(
+        path.join('/home/someone', 'certs', 'db-ca.pem'),
+      );
+    } finally {
+      vi.unstubAllEnvs();
+    }
   });
 
   it('ignores keys it does not know, as parsedmarc does', async () => {

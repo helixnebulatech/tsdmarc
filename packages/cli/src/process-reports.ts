@@ -12,6 +12,7 @@ import {
   AlreadySaved as PostgresAlreadySaved,
   type PostgreSQLClient,
   PostgreSQLError,
+  PostgreSQLRejectedReport,
 } from '@tsdmarc/postgres';
 import type { S3Client } from '@tsdmarc/s3';
 import {
@@ -314,6 +315,7 @@ async function attempt(
 async function saveToPostgres(
   context: SaveContext,
   pgClient: PostgreSQLClient | undefined,
+  failOnOutputError: boolean,
   save: (client: PostgreSQLClient) => Promise<void>,
 ): Promise<void> {
   try {
@@ -323,6 +325,14 @@ async function saveToPostgres(
   } catch (error) {
     if (error instanceof PostgresAlreadySaved) {
       logger.warning(sanitizeForLog(error.message));
+    } else if (error instanceof PostgreSQLRejectedReport) {
+      // PostgreSQL rejected a value of this one report; the connection is
+      // fine, so it doesn't hold the batch.
+      if (failOnOutputError) {
+        context.logOutputError('PostgreSQL', error.message);
+      } else {
+        logger.error(error.message);
+      }
     } else if (error instanceof PostgreSQLError) {
       context.logOutputError('PostgreSQL', error.message);
     } else {
@@ -491,9 +501,14 @@ export async function processReports(
           await s3Client.saveAggregateReportToS3(report);
         }
       });
-      await saveToPostgres(context, pgClient, async client => {
-        await client.saveAggregateReportToPostgresql(report);
-      });
+      await saveToPostgres(
+        context,
+        pgClient,
+        opts.failOnOutputError,
+        async client => {
+          await client.saveAggregateReportToPostgresql(report);
+        },
+      );
       await attempt(context, 'Syslog', async () => {
         if (syslogClient) {
           await syslogClient.saveAggregateReportToSyslog(report);
@@ -541,9 +556,14 @@ export async function processReports(
           await s3Client.saveFailureReportToS3(report);
         }
       });
-      await saveToPostgres(context, pgClient, async client => {
-        await client.saveFailureReportToPostgresql(report);
-      });
+      await saveToPostgres(
+        context,
+        pgClient,
+        opts.failOnOutputError,
+        async client => {
+          await client.saveFailureReportToPostgresql(report);
+        },
+      );
       await attempt(context, 'Syslog', async () => {
         if (syslogClient) {
           await syslogClient.saveFailureReportToSyslog(report);
@@ -591,9 +611,14 @@ export async function processReports(
           await s3Client.saveSmtpTlsReportToS3(report);
         }
       });
-      await saveToPostgres(context, pgClient, async client => {
-        await client.saveSmtpTlsReportToPostgresql(report);
-      });
+      await saveToPostgres(
+        context,
+        pgClient,
+        opts.failOnOutputError,
+        async client => {
+          await client.saveSmtpTlsReportToPostgresql(report);
+        },
+      );
       await attempt(context, 'Syslog', async () => {
         if (syslogClient) {
           await syslogClient.saveSmtpTlsReportToSyslog(report);

@@ -9,12 +9,13 @@
 // variables, then libpq's defaults) into the pg configurations to try.
 
 import { readFile, stat } from 'node:fs/promises';
+import { isIP } from 'node:net';
 import { homedir } from 'node:os';
 import path from 'node:path';
 import type { ConnectionOptions, SecureVersion } from 'node:tls';
 
 import type { ClientConfig } from 'pg';
-import { logger } from 'tsdmarc';
+import { logger, redactUrlCredentials, sanitizeForLog } from 'tsdmarc';
 
 const DEFAULT_PORT = 5432;
 /** psycopg's `_DEFAULT_CONNECT_TIMEOUT`, used when none is configured. */
@@ -27,20 +28,39 @@ const USER_KEY_MODE_MASK = 0o077;
 /** Owner read/write, group read (0640), allowed for root-owned keys. */
 const ROOT_KEY_MODE_MASK = 0o037;
 
+const IPV4 = 4;
+const IPV6 = 6;
+const LOOPBACK_IPV4_FIRST_OCTET = '127';
+/** `::ffff:127.x.y.z` as the URL parser normalizes it. */
+const IPV4_MAPPED_LOOPBACK = /^\[::ffff:7f[0-9a-f]{2}:[0-9a-f]{1,4}\]$/u;
+const IPV6_SCOPE = /%.*$/su;
+
 /** libpq's compiled-in socket directories (Debian/psycopg, then upstream). */
 export const DEFAULT_SOCKET_DIRECTORIES: readonly string[] = [
   '/var/run/postgresql',
   '/tmp',
 ];
 
-const SSL_MODES = new Set([
+/** libpq's sslmode values, weakest first (parsedmarc's `SSL_MODES`). */
+export const SSL_MODES: readonly string[] = [
   'disable',
   'allow',
   'prefer',
   'require',
   'verify-ca',
   'verify-full',
+];
+/**
+ * The sslmode used when none is set (parsedmarc's `DEFAULT_SSL_MODE`):
+ * libpq's own `prefer` falls back to plain TCP when the server, or an
+ * attacker on the path, declines TLS.
+ */
+export const DEFAULT_SSL_MODE = 'require';
+const VERIFYING_SSL_MODES: ReadonlySet<string> = new Set([
+  'verify-ca',
+  'verify-full',
 ]);
+const SSL_MODE_SET: ReadonlySet<string> = new Set(SSL_MODES);
 
 /** Keywords mapped onto pg; any other libpq keyword is ignored with a warning. */
 const SUPPORTED_KEYWORDS = new Set([
@@ -337,7 +357,7 @@ function parsePort(value: string | undefined): number {
 
 /**
  * Resolve libpq connection parameters into the pg configurations to try,
- * in order. `sslmode=prefer` (libpq's default) tries TLS, then plain;
+ * in order. `sslmode=prefer` (libpq's default, not tsdmarc's) tries TLS, then plain;
  * `allow` tries plain, then TLS; the others give one configuration.
  *
  * @param parameters - libpq keyword/value parameters.
@@ -367,11 +387,11 @@ export async function resolveConnection(
     }
   }
 
-  const port = parsePort(get('port', 'PGPORT'));
   const configuredHost = get('host', 'PGHOST');
   if (configuredHost?.includes(',')) {
     throw new Error('multiple hosts in "host" are not supported');
   }
+  const port = parsePort(get('port', 'PGPORT'));
   const host =
     configuredHost === undefined || configuredHost === ''
       ? await defaultHost(port, context)
@@ -409,11 +429,14 @@ export async function resolveConnection(
     }
   }
 
-  // With sslrootcert=system, libpq defaults to (and requires) verify-full.
+  // parsedmarc's default is `require`, not libpq's `prefer` (which an
+  // attacker on the network can turn into plain text). With
+  // sslrootcert=system, libpq defaults to (and requires) verify-full.
   const systemRoots = get('sslrootcert', 'PGSSLROOTCERT') === 'system';
   const sslMode =
-    get('sslmode', 'PGSSLMODE') ?? (systemRoots ? 'verify-full' : 'prefer');
-  if (!SSL_MODES.has(sslMode)) {
+    get('sslmode', 'PGSSLMODE') ||
+    (systemRoots ? 'verify-full' : DEFAULT_SSL_MODE);
+  if (!SSL_MODE_SET.has(sslMode)) {
     throw new Error(`invalid sslmode value: "${sslMode}"`);
   }
   if (systemRoots && sslMode !== 'verify-full') {
@@ -437,6 +460,98 @@ export async function resolveConnection(
     return [plain, tls];
   }
   return [tls];
+}
+
+/** Whether an IP address is a loopback address (Python's `is_loopback`). */
+function isLoopbackAddress(address: string): boolean {
+  const family = isIP(address);
+  if (family === IPV4) {
+    return address.split('.')[0] === LOOPBACK_IPV4_FIRST_OCTET;
+  }
+  if (family !== IPV6) {
+    return false;
+  }
+  let hostname: string;
+  try {
+    ({ hostname } = new URL(`http://[${address}]`));
+  } catch {
+    return false;
+  }
+  // Python 3.13+ also reads an IPv4-mapped address as its IPv4 address.
+  return hostname === '[::1]' || IPV4_MAPPED_LOOPBACK.test(hostname);
+}
+
+/**
+ * Whether one libpq `host` entry is a Unix socket or loopback (parsedmarc's
+ * `_is_local_host()`): empty (libpq's default socket), a socket directory
+ * (`/...`), a Linux abstract socket (`@...`), `localhost` or a loopback IP.
+ */
+function isLocalHost(host: string): boolean {
+  if (!host || host.startsWith('/') || host.startsWith('@')) {
+    return true;
+  }
+  if (host.toLowerCase() === 'localhost') {
+    return true;
+  }
+  // Python's ipaddress accepts an IPv6 scope ID.
+  return isLoopbackAddress(host.replace(IPV6_SCOPE, ''));
+}
+
+/** A libpq `host` value safe to log (parsedmarc's `_log_safe_host()`). */
+function logSafeHost(host: string): string {
+  return sanitizeForLog(
+    host
+      .split(',')
+      .map(entry => redactUrlCredentials(entry))
+      .join(','),
+  );
+}
+
+/**
+ * The warning to log when a remote server's certificate would not be
+ * checked, or `null` (parsedmarc's `_warn_if_server_unverified()`).
+ *
+ * Below `verify-ca`, anyone who can impersonate a TCP host can receive the
+ * password. A Unix socket, `localhost`, a loopback address or an unset host
+ * is not warned about, and neither is `sslmode=require` with a root
+ * certificate file that exists (libpq then verifies like `verify-ca`). The
+ * host is the one tsdmarc connects to: `host`, else `PGHOST` (`hostaddr` is
+ * not supported, see `resolveConnection()`). With a connection string the
+ * warning names no value from it (a password with an unencoded `@` or `/`
+ * puts a fragment of it in the host or the sslmode), and the mode only when
+ * it is a known one.
+ *
+ * @param parameters - The libpq parameters, explicit TLS options applied.
+ * @param fromConnectionString - Whether they come from a connection string.
+ */
+export async function unverifiedServerWarning(
+  parameters: ReadonlyMap<string, string>,
+  fromConnectionString: boolean,
+  context: ConnectionContext = DEFAULT_CONTEXT,
+): Promise<string | null> {
+  const get = (keyword: string, envVar: string): string | undefined =>
+    parameters.get(keyword) || context.env[envVar] || undefined;
+  const host = get('host', 'PGHOST');
+  if (!host || host.split(',').every(entry => isLocalHost(entry.trim()))) {
+    return null;
+  }
+  const rootCert = get('sslrootcert', 'PGSSLROOTCERT');
+  const mode =
+    get('sslmode', 'PGSSLMODE') ??
+    (rootCert === 'system' ? 'verify-full' : DEFAULT_SSL_MODE);
+  if (VERIFYING_SSL_MODES.has(mode)) {
+    return null;
+  }
+  if (mode === 'require' && rootCert && (await isFile(rootCert))) {
+    return null;
+  }
+  const advice =
+    'set [postgresql] sslmode = verify-full and sslrootcert to protect the password from an impersonated server';
+  if (fromConnectionString) {
+    const shownMode = SSL_MODE_SET.has(mode) ? mode : 'not a recognized value';
+    return `The PostgreSQL connection_string does not verify the server certificate (sslmode is ${shownMode}); ${advice}`;
+  }
+  return `PostgreSQL connection to ${logSafeHost(host)} uses sslmode=${sanitizeForLog(mode)}, which does not verify the server certificate; ${advice}`;
 }
 
 /**

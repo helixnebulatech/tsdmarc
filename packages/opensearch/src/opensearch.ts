@@ -36,6 +36,7 @@ import {
 import {
   errorMessage,
   getKey,
+  isDateError,
   KeyError,
   setOwn,
   ValueError,
@@ -327,7 +328,17 @@ const TRAILING_PORT = /:(\d+)$/u;
  */
 function nodeUrl(host: string, useSsl: boolean): string {
   const withScheme = host.includes('://') ? host : `//${host}`;
-  const parsed = new URL(withScheme, 'http://placeholder');
+  let parsed: URL;
+  try {
+    parsed = new URL(withScheme, 'http://placeholder');
+  } catch {
+    // The URL error quotes its input, password included (an unencoded `/`
+    // or `#` in a password is what makes a URL unparseable), so it is
+    // neither shown nor kept as the cause.
+    throw new ValueError(
+      `Could not parse URL ${pyRepr(redactUrlCredentials(host))}`,
+    );
+  }
   const schemeIsHttps = withScheme.toLowerCase().startsWith('https://');
   const netloc = withScheme.split('//', 2)[1]?.split(NETLOC_END, 1)[0] ?? '';
   const hostPort = netloc.slice(netloc.lastIndexOf('@') + 1);
@@ -1145,35 +1156,56 @@ function isAligned(result: string | null | undefined): boolean {
   );
 }
 
-/** The indexes of one report, at most `maxIndexesPerReport` of them. */
+/**
+ * The dated indexes of one report, at most `maxIndexesPerReport` of them
+ * (parsedmarc: `MAX_INDEXES_PER_REPORT`, 31). Each new index costs a shard;
+ * the records past the limit go to the report's first index, keeping their
+ * own dates.
+ */
 class ReportIndexes {
   readonly #limit: number;
+  // Distinct dated indexes this report has used, in first-use order.
   readonly #names = new Set<string>();
-  #warned = false;
+  #routed = 0;
 
   constructor(options: SaveOptions) {
     this.#limit = options.maxIndexesPerReport ?? DEFAULT_MAX_INDEXES_PER_REPORT;
   }
 
-  /** `name`, or the report's first index once the limit is reached. */
-  pick(name: string): string {
+  /**
+   * The index of a record dated for `name`: `name`, or the report's first
+   * index once the limit is reached (`routed`, so it isn't created again).
+   */
+  pick(name: string): { index: string; routed: boolean } {
+    const [first] = this.#names;
     if (
+      first === undefined ||
       this.#limit === 0 ||
       this.#names.has(name) ||
       this.#names.size < this.#limit
     ) {
       this.#names.add(name);
-      return name;
+      return { index: name, routed: false };
     }
-    const [first = name] = this.#names;
-    if (!this.#warned) {
-      this.#warned = true;
-      logger.warning(
-        `An aggregate report spans more than ${this.#limit} indexes; ` +
-          `saving the remaining records to ${first}`,
-      );
+    return { index: first, routed: true };
+  }
+
+  /** Count a record saved to the first index instead of its own. */
+  countRouted(): void {
+    this.#routed += 1;
+  }
+
+  /** The warning parsedmarc logs once the report is saved. */
+  warnRouted(reportId: unknown): void {
+    const [first] = this.#names;
+    if (this.#routed === 0 || first === undefined) {
+      return;
     }
-    return first;
+    logger.warning(
+      `${this.#routed} records of report ${sanitizeForLog(pyStr(reportId))} ` +
+        `were saved to ${first} instead of their own dated index: a report ` +
+        `may create at most ${this.#limit} indexes`,
+    );
   }
 }
 
@@ -1369,16 +1401,19 @@ export async function saveAggregateReportToOpenSearch(
   for (const [position, record] of records.entries()) {
     const { aggDoc, recordBegin } = recordDocument(record, publishedPolicy);
     let index = undatedIndexName('dmarc_aggregate', options);
+    let routed = false;
     if (!options.useDataStreams) {
       // Picked for stored records too, so the others keep their index.
-      index = indexes.pick(
+      ({ index, routed } = indexes.pick(
         `${index}-${indexDate(recordBegin, options.monthlyIndexes)}`,
-      );
+      ));
     }
     if (storedRecords.has(position)) {
       continue;
     }
-    if (options.useDataStreams) {
+    if (routed) {
+      indexes.countRouted();
+    } else if (options.useDataStreams) {
       await createDataStreams(
         [index],
         indexSettings(options),
@@ -1402,13 +1437,16 @@ export async function saveAggregateReportToOpenSearch(
       throw new OpenSearchError(`OpenSearch error: ${errorMessage(error)}`);
     }
   }
+  indexes.warnRouted(reportId);
 }
+
+const ADDRESS_HEADERS = ['from', 'to', 'reply-to'] as const;
 
 /**
  * Flatten a mailparser address header (`[[display_name, address], ...]`) to
  * one string from its first address: the bare address when the display
  * name is empty, otherwise `Name <address>`. `null` when there is no address
- * (`From:`, `To: undisclosed-recipients:;`), which parsedmarc fails on.
+ * (`From:`, `To: undisclosed-recipients:;`).
  */
 function flattenAddressHeader(value: unknown): unknown {
   if (pyLength(value) === 0) {
@@ -1469,14 +1507,28 @@ export async function saveFailureReportToOpenSearch(
   const sampleDateValue = getKey(parsedSample, 'date');
   let sampleDate: PyDateTime | null = null;
   if (sampleDateValue !== null && sampleDateValue !== undefined) {
-    sampleDate = humanTimestampToDatetime(String(sampleDateValue));
+    try {
+      sampleDate = humanTimestampToDatetime(String(sampleDateValue));
+    } catch (error) {
+      if (!isDateError(error)) {
+        throw error;
+      }
+      throw new InvalidFailureReport(
+        `Invalid sample Date: ${sanitizeForLog(errorMessage(error))}`,
+        { cause: error },
+      );
+    }
   }
   const originalHeaders = asRecord(getKey(parsedSample, 'headers'));
   const headers: Record<string, unknown> = {};
   for (const [name, value] of Object.entries(originalHeaders)) {
     // The cluster reads a dot in a field name as a nested object, so that
     // `Subject.x` would make `sample.headers.subject` an object in the index.
-    setOwn(headers, name.toLowerCase().replaceAll('.', '_'), value);
+    const field = name.toLowerCase().replaceAll('.', '_');
+    // And it rejects the whole document for a field without a name.
+    if (field !== '') {
+      setOwn(headers, field, value);
+    }
   }
 
   // arrival_date_utc is a UTC wall-clock string; without assumeUtc the
@@ -1500,25 +1552,26 @@ export async function saveFailureReportToOpenSearch(
   let from: Record<string, unknown> | null = null;
   let to: Record<string, unknown> | null = null;
   let subject: unknown = null;
-  if (Object.hasOwn(headers, 'from')) {
-    // Convert the From header from a list of [name, address] to a string.
-    headers.from = flattenAddressHeader(headers.from);
-    if (headers.from !== null) {
-      from = { 'sample.headers.from': headers.from };
-      queries.push({ match_phrase: from });
+  // From, To and Reply-To are flattened to their first address so they can
+  // be displayed and aggregated as strings. A header with no address is left
+  // out of the document; From and To also feed the dedup query.
+  for (const name of ADDRESS_HEADERS) {
+    if (Object.hasOwn(headers, name)) {
+      const flattened = flattenAddressHeader(headers[name]);
+      if (flattened === null) {
+        Reflect.deleteProperty(headers, name);
+      } else {
+        headers[name] = flattened;
+      }
     }
+  }
+  if (Object.hasOwn(headers, 'from')) {
+    from = { 'sample.headers.from': headers.from };
+    queries.push({ match_phrase: from });
   }
   if (Object.hasOwn(headers, 'to')) {
-    headers.to = flattenAddressHeader(headers.to);
-    if (headers.to !== null) {
-      to = { 'sample.headers.to': headers.to };
-      queries.push({ match_phrase: to });
-    }
-  }
-  if (Object.hasOwn(headers, 'reply-to')) {
-    // Flattened like From/To so it can be displayed and aggregated; not
-    // part of the dedup query.
-    headers['reply-to'] = flattenAddressHeader(headers['reply-to']);
+    to = { 'sample.headers.to': headers.to };
+    queries.push({ match_phrase: to });
   }
   if (Object.hasOwn(headers, 'subject')) {
     subject = headers.subject;

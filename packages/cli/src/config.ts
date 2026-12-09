@@ -5,6 +5,7 @@ import { accessSync, constants, existsSync, readFileSync } from 'node:fs';
 import path from 'node:path';
 
 import { AuthMethod } from '@tsdmarc/msgraph';
+import { SSL_MODES } from '@tsdmarc/postgres';
 import {
   DNSSyntaxError,
   LOKI_TIMESTAMP_MODES,
@@ -907,8 +908,6 @@ function parseS3(s3: SectionProxy, opts: CliOptions): void {
   }
 }
 
-const POSTGRESQL_TLS_KEYS = ['sslmode', 'sslrootcert', 'sslcert', 'sslkey'];
-
 function parsePostgresql(pg: SectionProxy, opts: CliOptions): void {
   // Not in parsedmarc. 0 waits forever.
   if (pg.has('query_timeout')) {
@@ -916,15 +915,6 @@ function parsePostgresql(pg: SectionProxy, opts: CliOptions): void {
   }
   if (pg.has('connection_string')) {
     opts.postgresqlConnectionString = pg.getItem('connection_string');
-    // The client ignores these with a connection string, and a TLS setting
-    // ignored in silence is a weaker connection than the file asks for.
-    for (const key of POSTGRESQL_TLS_KEYS) {
-      if (pg.has(key)) {
-        logger.error(
-          `[postgresql] ${key} is ignored with connection_string: put it in the connection string`,
-        );
-      }
-    }
   } else if (pg.has('host')) {
     opts.postgresqlHost = pg.getItem('host');
     if (pg.has('port')) {
@@ -939,24 +929,33 @@ function parsePostgresql(pg: SectionProxy, opts: CliOptions): void {
     if (pg.has('database')) {
       opts.postgresqlDatabase = pg.getItem('database');
     }
-    // Not in parsedmarc. sslrootcert may also be libpq's word `system`.
-    if (pg.has('sslmode')) {
-      opts.postgresqlSslmode = pg.getItem('sslmode');
-    }
-    if (pg.has('sslrootcert')) {
-      opts.postgresqlSslrootcert = expandPath(pg.getItem('sslrootcert'));
-    }
-    if (pg.has('sslcert')) {
-      opts.postgresqlSslcert = expandPath(pg.getItem('sslcert'));
-    }
-    if (pg.has('sslkey')) {
-      opts.postgresqlSslkey = expandPath(pg.getItem('sslkey'));
-    }
   } else {
     throw new ConfigurationError(
       'host (or connection_string) setting missing from the ' +
         'postgresql config section',
     );
+  }
+  // The TLS settings apply with either connection style and override the
+  // connection string's own values.
+  if (pg.has('sslmode')) {
+    const sslmode = pg.getItem('sslmode').trim().toLowerCase();
+    if (!SSL_MODES.includes(sslmode)) {
+      throw new ConfigurationError(
+        `postgresql sslmode must be one of ${SSL_MODES.join(', ')}`,
+      );
+    }
+    opts.postgresqlSslmode = sslmode;
+  }
+  // sslrootcert may also be libpq's word `system`.
+  if (pg.has('sslrootcert')) {
+    opts.postgresqlSslrootcert = expandPath(pg.getItem('sslrootcert'));
+  }
+  // Not in parsedmarc.
+  if (pg.has('sslcert')) {
+    opts.postgresqlSslcert = expandPath(pg.getItem('sslcert'));
+  }
+  if (pg.has('sslkey')) {
+    opts.postgresqlSslkey = expandPath(pg.getItem('sslkey'));
   }
 }
 

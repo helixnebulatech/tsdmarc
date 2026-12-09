@@ -8,39 +8,30 @@
 // a `+00` suffix via `ensureUtcSuffix()`. Using the wrong helper silently
 // shifts timestamps.
 
-import { isIP } from 'node:net';
-
-import {
-  humanTimestampToDatetime,
-  logger,
-  PyDateTime,
-  pyStr,
-  sanitizeForLog,
-} from 'tsdmarc';
+import { humanTimestampToDatetime, PyDateTime, pyStr } from 'tsdmarc';
 
 // `datetime.strptime(value, "%Y-%m-%d %H:%M:%S")`: %Y takes 4 digits, the
 // other fields 1 or 2.
 const NAIVE_TIMESTAMP =
   /^(\d{4})-(\d{1,2})-(\d{1,2}) (\d{1,2}):(\d{1,2}):(\d{1,2})$/u;
 const DATE_PART_LENGTH = 10;
-/** ISO 8601 as PostgreSQL reads it; its offsets stop at 15:59. */
-const POSTGRES_TIMESTAMP =
-  /^\d{4}-\d{2}-\d{2}(?:[T ]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?)?(?:Z|[+-](?:0\d|1[0-5])(?::?\d{2})?)?$/u;
-const INT4_MAX = 2_147_483_647;
-const INT4_MIN = -2_147_483_648;
-const INET_NETMASK = /^(?<address>[^/]+)\/(?<bits>\d{1,3})$/u;
-const IPV4_BITS = 32;
-const IPV6_BITS = 128;
 
 /** What stands for a NUL, which PostgreSQL rejects in `text` and `jsonb`. */
 const NUL_REPLACEMENT = '\uFFFD';
 const JSON_ESCAPE = /\\(?:u0000|[\s\S])/gu;
 
-/** `value`, as PostgreSQL's text types can hold it. */
-export function withoutNul<T>(value: T): T | string {
-  return typeof value === 'string'
-    ? value.replaceAll('\u0000', NUL_REPLACEMENT)
-    : value;
+/**
+ * `value`, as PostgreSQL's text types can hold it: NUL in a string, or in the
+ * strings of an array (`TEXT[]` columns), becomes U+FFFD.
+ */
+export function withoutNul(value: unknown): unknown {
+  if (typeof value === 'string') {
+    return value.replaceAll('\u0000', NUL_REPLACEMENT);
+  }
+  if (Array.isArray(value)) {
+    return value.map(item => withoutNul(item));
+  }
+  return value;
 }
 
 /**
@@ -58,7 +49,9 @@ export function jsonWithoutNul(text: string): string {
  *
  * Several parsers produce `YYYY-MM-DD HH:MM:SS` strings that are known to
  * be UTC but lack an explicit offset. PostgreSQL `TIMESTAMPTZ` columns need
- * the offset to avoid interpreting the value in the session timezone.
+ * the offset to avoid interpreting the value in the session timezone. A
+ * value that is not a string is returned unchanged, for PostgreSQL to accept
+ * or reject.
  */
 export function ensureUtcSuffix<T extends string | null | undefined>(
   value: T,
@@ -73,80 +66,6 @@ export function ensureUtcSuffix<T extends string | null | undefined>(
     return `${value}+00`;
   }
   return value;
-}
-
-/**
- * A report's date-time for a `TIMESTAMPTZ` column. dateutil, which validates
- * these at parsing time, reads forms PostgreSQL refuses (`12`, offsets past
- * 15:59), which would fail the whole batch: those are sent in UTC. Forms
- * PostgreSQL reads go through {@link ensureUtcSuffix} unchanged; like there,
- * a value with no offset is UTC. Unparseable ones are left to PostgreSQL.
- */
-export function normalizeTimestamp<T extends string | null | undefined>(
-  value: T,
-): T | string {
-  if (!value || typeof value !== 'string' || POSTGRES_TIMESTAMP.test(value)) {
-    return ensureUtcSuffix(value);
-  }
-  try {
-    const datetime = humanTimestampToDatetime(value, {
-      assumeUtc: true,
-      toUtc: true,
-    });
-    return `${datetime.strftime('%Y-%m-%d %H:%M:%S')}+00`;
-  } catch {
-    return ensureUtcSuffix(value);
-  }
-}
-
-/** Whether PostgreSQL's `INET` reads `value`: an address, maybe with a netmask. */
-function isInet(value: string): boolean {
-  const netmask = INET_NETMASK.exec(value)?.groups;
-  const address = netmask?.address ?? value;
-  // Node accepts an IPv6 zone (`fe80::1%eth0`); INET doesn't.
-  const family = address.includes('%') ? 0 : isIP(address);
-  if (family === 0) {
-    return false;
-  }
-  const maxBits = family === 4 ? IPV4_BITS : IPV6_BITS;
-  return netmask === undefined || Number(netmask.bits) <= maxBits;
-}
-
-/**
- * A reporter's IP for an `INET` column, or `null` with a warning when
- * PostgreSQL would refuse it: SMTP TLS reports carry these unvalidated, and
- * one bad value would fail the whole batch.
- */
-export function inetOrNull(value: unknown, column: string): string | null {
-  if (value === null || value === undefined) {
-    return null;
-  }
-  if (typeof value === 'string' && isInet(value)) {
-    return value;
-  }
-  logger.warning(
-    `PostgreSQL: storing NULL in ${column}: ${sanitizeForLog(pyStr(value))} is not an IP address`,
-  );
-  return null;
-}
-
-/**
- * A reporter's count for an `INTEGER` column, clamped with a warning: a value
- * past its range would fail the whole batch (reports keep exact big integers,
- * and the other outputs still get them).
- */
-export function int4<T>(value: T, column: string): T | number {
-  if (typeof value !== 'number' && typeof value !== 'bigint') {
-    return value;
-  }
-  if (value >= INT4_MIN && value <= INT4_MAX) {
-    return value;
-  }
-  const clamped = value > INT4_MAX ? INT4_MAX : INT4_MIN;
-  logger.warning(
-    `PostgreSQL: storing ${clamped} in ${column}: ${value} is out of range`,
-  );
-  return clamped;
 }
 
 /**

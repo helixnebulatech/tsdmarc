@@ -293,9 +293,9 @@ export interface CliOptions {
   postgresqlPassword: string | null;
   postgresqlDatabase: string | null;
   postgresqlConnectionString: string | null;
-  /** `[postgresql] sslmode` (not in parsedmarc). */
+  /** `[postgresql] sslmode`, lowercased and validated. */
   postgresqlSslmode: string | null;
-  /** `[postgresql] sslrootcert`: a CA file or `system` (not in parsedmarc). */
+  /** `[postgresql] sslrootcert`: a CA file, or `system`. */
   postgresqlSslrootcert: string | null;
   /** `[postgresql] sslcert` (not in parsedmarc). */
   postgresqlSslcert: string | null;
