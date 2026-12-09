@@ -194,6 +194,8 @@ export interface ParsedEmail {
   headerDecodingDefects?: unknown[];
   /** Multipart attachment copies left out over the serialization budget (mail-parser 4.9). */
   resourceLimitDefects?: unknown[];
+  /** Units of the message that failed unexpectedly and were left out (mail-parser 4.14). */
+  parserErrorDefects?: unknown[];
   [key: string]: unknown;
 }
 

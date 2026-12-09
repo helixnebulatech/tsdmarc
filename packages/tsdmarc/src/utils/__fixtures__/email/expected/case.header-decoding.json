@@ -28,6 +28,11 @@
       },
       {
         "header-decoding": [
+          "HeaderDecodeDefect: part 0, x-bad-base64[0]: invalid-encoded-word: ValueError; raw='=?utf-8?b?#####?='"
+        ]
+      },
+      {
+        "header-decoding": [
           "HeaderDecodeDefect: part 0, x-bad-bytes[0]: invalid-encoded-word: UnicodeDecodeError; raw='=?utf-8?q?=FF=FE?= rest'"
         ]
       },
@@ -48,7 +53,17 @@
       },
       {
         "header-decoding": [
+          "HeaderDecodeDefect: part 2, content-type[0]: undelimited-encoded-word; raw='name==?nope?q?file.txt?='"
+        ]
+      },
+      {
+        "header-decoding": [
           "HeaderDecodeDefect: part 2, content-disposition[0]: invalid-encoded-word: LookupError; raw='attachment; filename==?nope?q?file.txt?='"
+        ]
+      },
+      {
+        "header-decoding": [
+          "HeaderDecodeDefect: part 2, content-disposition[0]: undelimited-encoded-word; raw='filename==?nope?q?file.txt?='"
         ]
       },
       {
@@ -72,6 +87,14 @@
         "occurrence": 0,
         "part": 0,
         "raw": "=?x-unknown?q?abc?= tail",
+        "reason": "invalid-encoded-word",
+        "recovered": true
+      },
+      {
+        "header": "x-bad-base64",
+        "occurrence": 0,
+        "part": 0,
+        "raw": "=?utf-8?b?#####?=",
         "reason": "invalid-encoded-word",
         "recovered": true
       },
@@ -108,11 +131,27 @@
         "recovered": true
       },
       {
+        "header": "content-type",
+        "occurrence": 0,
+        "part": 2,
+        "raw": "name==?nope?q?file.txt?=",
+        "reason": "undelimited-encoded-word",
+        "recovered": true
+      },
+      {
         "header": "content-disposition",
         "occurrence": 0,
         "part": 2,
         "raw": "attachment; filename==?nope?q?file.txt?=",
         "reason": "invalid-encoded-word",
+        "recovered": true
+      },
+      {
+        "header": "content-disposition",
+        "occurrence": 0,
+        "part": 2,
+        "raw": "filename==?nope?q?file.txt?=",
+        "reason": "undelimited-encoded-word",
         "recovered": true
       }
     ],
@@ -122,7 +161,7 @@
       "MIME-Version": "1.0",
       "Subject": "café au lait",
       "To": [["", "b@example.com"]],
-      "X-Bad-Base64": "",
+      "X-Bad-Base64": "=?utf-8?b?#####?=",
       "X-Bad-Bytes": "=?utf-8?q?=FF=FE?= rest",
       "X-Language": "café",
       "X-Literal": "Café crème brûlée",
@@ -143,6 +182,7 @@
       }
     ],
     "to_domains": ["example.com"],
+    "x-bad-base64": "=?utf-8?b?#####?=",
     "x-bad-bytes": "=?utf-8?q?=FF=FE?= rest",
     "x-language": "café",
     "x-literal": "Café crème brûlée",

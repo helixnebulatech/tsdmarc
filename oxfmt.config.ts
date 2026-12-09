@@ -16,6 +16,8 @@ export default defineConfig({
     '**/turbo.json',
     'tools/tsconfig/**',
     'fixtures/**',
+    // Generated, one entry per line (tools/fixtures/generate_mailparser.py).
+    'packages/tsdmarc/src/utils/__fixtures__/mailparser/**',
     'samples/**',
     'dashboards/**',
     'upstream/**',

@@ -1,0 +1,24 @@
+From: a@example.com
+Subject: close clash
+MIME-Version: 1.0
+Content-Type: multipart/mixed; boundary="B"
+
+--B
+Content-Type: text/plain
+
+first
+--B
+Content-Type: multipart/alternative; boundary="B--"
+
+--B--
+Content-Type: text/plain
+
+hidden one
+--B--
+Content-Type: application/octet-stream
+Content-Disposition: attachment; filename="hidden.bin"
+
+DATA
+--B----
+--B--
+epilogue

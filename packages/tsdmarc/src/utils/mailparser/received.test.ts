@@ -1,10 +1,12 @@
 // Envelope addresses in Received headers, ported from mail-parser 4.9.0's
-// tests/test_received_envelope.py.
+// tests/test_received_envelope.py, and the sender addresses of the `from`
+// clause (mail-parser 4.14.0, tests/test_sender_address_ambiguity.py),
+// checked against Python's `sender_ip_candidates()`.
 
 import { describe, expect, it } from 'vitest';
 
 import { MailParser } from './core';
-import { parseReceived } from './received';
+import { parseReceived, senderIpCandidates } from './received';
 
 /** CPU milliseconds since `start`: a loaded machine doesn't make bounds flaky. */
 function cpuMsSince(start: NodeJS.CpuUsage): number {
@@ -275,5 +277,112 @@ describe('envelope addresses (mail-parser 4.9.0)', () => {
       parseReceived(header);
     }
     expect(cpuMsSince(start)).toBeLessThan(3000);
+  });
+});
+
+describe('sender addresses of the from clause (mail-parser 4.14.0)', () => {
+  it.each([
+    [
+      'from mail.example.com ([8.8.8.8]) by mx.example.net with ESMTP id 1; Mon, 30 Nov 2026 19:00:00 +0100',
+      ['8.8.8.8'],
+      false,
+    ],
+    [
+      'from evil (helo=[1.2.3.4]) ([9.9.9.9]) by mx.example.net; Mon, 30 Nov 2026 19:00:01 +0100',
+      ['9.9.9.9'],
+      false,
+    ],
+    [
+      'from relay (relay [10.0.0.1] [10.0.0.2]) by mx.example.net; Mon, 30 Nov 2026 19:00:02 +0100',
+      [],
+      true,
+    ],
+    [
+      'from x (rdns [1.2.3.4]) by z (rdns [5.6.7.8]) by mx; Mon, 30 Nov 2026 19:00:03 +0100',
+      [],
+      true,
+    ],
+    [
+      'from [8.8.4.4] (helo=x) by mx.example.net; Mon, 30 Nov 2026 19:00:04 +0100',
+      ['8.8.4.4'],
+      false,
+    ],
+    [
+      'from 8.8.8.8 (HELO x) (helo=x@1.2.3.4) by mx; Mon, 30 Nov 2026 19:00:04 +0100',
+      [],
+      false,
+    ],
+    [
+      'from x (account 8.8.8.8@evil.example HELO y) ([5.6.7.8]) by mx; Mon, 30 Nov 2026 19:00:04 +0100',
+      [],
+      true,
+    ],
+    [
+      'from host ([IPv6:2001:db8::1]) by mx; Mon, 30 Nov 2026 19:00:04 +0100',
+      ['2001:db8::1'],
+      false,
+    ],
+    [
+      'from host (2001:db8::1 [2001:0db8:0:0::1]) by mx; Mon, 30 Nov 2026 19:00:04 +0100',
+      ['2001:db8::1', '2001:0db8:0:0::1'],
+      false,
+    ],
+    [
+      'from static.4.3.2.1.example ([1.2.3.4]) by mx; Mon, 30 Nov 2026 19:00:04 +0100',
+      ['1.2.3.4'],
+      false,
+    ],
+    [
+      'from x ([8.8.8.8]:25 helo=y) by mx; Mon, 30 Nov 2026 19:00:04 +0100',
+      ['8.8.8.8'],
+      false,
+    ],
+    [
+      'from x (helo=y 8.8.8.8) by mx; Mon, 30 Nov 2026 19:00:04 +0100',
+      [],
+      true,
+    ],
+    [
+      'from x ([1.2.3.4]) by z (rdns by q) ; Mon, 30 Nov 2026 19:00:04 +0100',
+      [],
+      true,
+    ],
+    ['by mx; Mon, 30 Nov 2026 19:00:04 +0100', [], false],
+    ['from x ([1.2.3.4]', [], false],
+  ] as const)('%s', (header, addresses, ambiguous) => {
+    expect(senderIpCandidates(header)).toEqual({ addresses, ambiguous });
+  });
+
+  it('reports an ambiguous hop as a defect', () => {
+    const parsed = MailParser.fromString(
+      `Received: from relay (relay [10.0.0.1] [10.0.0.2]) by mx; ${DATE}\r\n\r\nbody`,
+    );
+    expect(parsed.receivedHeaderDefects).toEqual([
+      {
+        reason: 'ambiguous-sender-address',
+        recovered: false,
+        raw: `from relay (relay [10.0.0.1] [10.0.0.2]) by mx; ${DATE}`,
+        header: 'received',
+        occurrence: 0,
+      },
+    ]);
+  });
+
+  it('reads the from clause in linear time', () => {
+    // The comments are closed, so that the clause is split and every HELO
+    // marker is scanned (an unclosed comment ends the split at once).
+    const start = process.cpuUsage();
+    senderIpCandidates(`from ${'ffff:'.repeat(50_000)} by mx; ${DATE}`);
+    expect(
+      senderIpCandidates(
+        `from x ${'(helo=x) '.repeat(20_000)}([1.2.3.4]) by mx; ${DATE}`,
+      ),
+    ).toEqual({ addresses: ['1.2.3.4'], ambiguous: false });
+    expect(
+      senderIpCandidates(
+        `from x (${'helo=x '.repeat(20_000)}[1.2.3.4]) by mx; ${DATE}`,
+      ),
+    ).toEqual({ addresses: [], ambiguous: true });
+    expect(cpuMsSince(start)).toBeLessThan(4000);
   });
 });

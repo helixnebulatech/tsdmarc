@@ -17,9 +17,14 @@
         "text/plain": [
           "CharsetDecodeDefect: part 7, charset 'x-no-such-charset' failed; decoded with utf-8. Original bytes remain in the MIME part."
         ]
+      },
+      {
+        "text/plain": [
+          "PayloadEncodingDefect: part 8, 1 non-ASCII code point(s) are not octets of the wire; shown as 1 Latin-1 octet(s) (U+0080..U+00FF), as the email package decodes them. Original bytes remain in the MIME part."
+        ]
       }
     ],
-    "defects_categories": ["CharsetDecodeDefect"],
+    "defects_categories": ["CharsetDecodeDefect", "PayloadEncodingDefect"],
     "filename_safe_subject": "charsets",
     "from": {
       "address": "a@example.com",

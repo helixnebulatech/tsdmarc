@@ -1,0 +1,11 @@
+From: a@example.com
+To: b@example.com
+Subject: folded with CRLF
+ and a tab
+	then =?utf-8?q?caf=C3=A9?=
+ =?utf-8?q?_ok?=
+X-Folded: kept
+ folded
+Date: Mon, 30 Nov 2026 19:00:00 +0100
+
+body

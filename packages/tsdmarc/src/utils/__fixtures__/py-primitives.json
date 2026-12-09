@@ -36903,7 +36903,19 @@
       "input": "\"=?utf-8?b?w4lsw6hu?=\" <q@example.com>",
       "decode_names": true,
       "parsed": [["=?utf-8?b?w4lsw6hu?=", "q@example.com"]],
-      "diagnostics": []
+      "diagnostics": [
+        {
+          "reason": "encoded-word-in-quoted-string",
+          "raw": "\"=?utf-8?b?w4lsw6hu?=\" <q@example.com>",
+          "recovered": true,
+          "candidates": [
+            {
+              "display_name": "=?utf-8?b?w4lsw6hu?=",
+              "address": "q@example.com"
+            }
+          ]
+        }
+      ]
     },
     {
       "input": "\"=?utf-8?b?w4lsw6hu?=\" <q@example.com>",

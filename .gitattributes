@@ -1,0 +1,7 @@
+# Test inputs and parsedmarc's expected output are compared byte for byte,
+# and their line endings are part of what they test (LF-only and CRLF
+# messages parse differently). Git must never convert them, whatever
+# core.autocrlf says.
+samples/** -text
+fixtures/** -text
+**/__fixtures__/** -text

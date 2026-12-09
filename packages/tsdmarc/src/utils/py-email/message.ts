@@ -7,6 +7,7 @@ import { LookupError, pyDecode, pyEncode, UnicodeError } from '../py-codecs';
 import { pyLStrip, pyRepr, pyRStrip, pyStrip } from '../py-str';
 import {
   Charset,
+  charsetName,
   encodeEscapedText,
   formatParam,
   hasSurrogates,
@@ -20,6 +21,7 @@ import {
   type MessageDefect,
 } from './errors';
 import { asString } from './generator';
+import { encodeHeaderValue } from './header';
 import {
   collapseRfc2231Value,
   decodeParams,
@@ -313,6 +315,31 @@ export class Message {
   defects: MessageDefect[] = [];
   private defaultType = 'text/plain';
 
+  /**
+   * Whether the generator writes a declared empty boundary (`--`) as it
+   * is. compat32's generator makes up a boundary for it instead.
+   */
+  get keepsEmptyBoundary(): boolean {
+    return false;
+  }
+
+  /**
+   * `policy.fold(name, value)` as the generator calls it (`maxheaderlen=0`,
+   * `\n` line separator): compat32 re-encodes the value with
+   * `email.header.Header`.
+   */
+  foldHeader(name: string, value: string): string {
+    return `${name}: ${encodeHeaderValue(name, value)}\n`;
+  }
+
+  /**
+   * `policy.header_fetch_parse()` as `str()` sees it: compat32 reads a
+   * value holding surrogate-escaped bytes as an `unknown-8bit` Header.
+   */
+  protected fetchValue(value: string): string {
+    return sanitizeHeaderValue(value);
+  }
+
   /** `msg.as_string()`. */
   asString(): string {
     return asString(this);
@@ -426,6 +453,15 @@ export class Message {
       'surrogateescape',
     );
     this.setCharset(cs);
+  }
+
+  /**
+   * `set_payload(payload, charset)` with the charset `get_param()` returned,
+   * as the generator re-encodes an 8-bit copy. An RFC 2231 tuple is no
+   * charset to `Message`.
+   */
+  setPayloadForParam(payload: string, charset: ParamValue): void {
+    this.setPayload(payload, charsetName(charset));
   }
 
   /** `set_charset(charset)` (the non-`None` case). */
@@ -552,14 +588,11 @@ export class Message {
   // unknown-8bit Header objects do under str() (see sanitizeHeaderValue).
 
   values(): string[] {
-    return this.headers.map(([, value]) => sanitizeHeaderValue(value));
+    return this.headers.map(([, value]) => this.fetchValue(value));
   }
 
   items(): [string, string][] {
-    return this.headers.map(([key, value]) => [
-      key,
-      sanitizeHeaderValue(value),
-    ]);
+    return this.headers.map(([key, value]) => [key, this.fetchValue(value)]);
   }
 
   /** `raw_items()`: values as stored. */
@@ -571,7 +604,7 @@ export class Message {
     const lower = name.toLowerCase();
     for (const [key, value] of this.headers) {
       if (key.toLowerCase() === lower) {
-        return sanitizeHeaderValue(value);
+        return this.fetchValue(value);
       }
     }
     return undefined;
@@ -581,7 +614,7 @@ export class Message {
     const lower = name.toLowerCase();
     const values = this.headers
       .filter(([key]) => key.toLowerCase() === lower)
-      .map(([, value]) => sanitizeHeaderValue(value));
+      .map(([, value]) => this.fetchValue(value));
     return values.length > 0 ? values : undefined;
   }
 
@@ -629,7 +662,8 @@ export class Message {
     this.defaultType = ctype;
   }
 
-  private getParamsPreserve(
+  /** `_get_params_preserve()`: the parameters, quoting kept. */
+  protected getParamsPreserve(
     header: string,
   ): [string, ParamValue][] | undefined {
     const value = this.get(header);
