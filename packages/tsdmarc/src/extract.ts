@@ -1,9 +1,10 @@
 // Report extraction, ported from parsedmarc/__init__.py: detect zip, gzip,
 // XML or JSON content and return the report text.
 //
-// Decompression is capped at MAX_DECOMPRESSED_REPORT_SIZE (100 MiB): report
-// attachments come from anyone who can send mail to a monitored mailbox, and
-// deflate reaches ~1000:1 on degenerate input. gzip and zip go through ports
+// Decompression is capped at MAX_DECOMPRESSED_REPORT_SIZE (32 MiB), and so is
+// an uncompressed report: report attachments come from anyone who can send
+// mail to a monitored mailbox, and deflate reaches ~1000:1 on degenerate
+// input. gzip and zip go through ports
 // of zlib's inflate and of CPython's `zipfile` (src/internal) so results and
 // error messages match parsedmarc on corrupt input too.
 
@@ -23,8 +24,13 @@ import { readFirstZipMember, SLOW_ZIP_METHODS } from './internal/zipfile';
 import { ZlibDecompressor } from './internal/zlib';
 import { decodeUtf8 } from './utils/text';
 
-/** Largest decompressed report accepted, in bytes. */
-export const MAX_DECOMPRESSED_REPORT_SIZE: number = 100 * 1024 * 1024;
+/**
+ * Largest report accepted, in bytes: the data decompressed from one zip or
+ * gzip attachment, an uncompressed report, and a report file
+ * (parsedmarc's `MAX_DECOMPRESSED_REPORT_SIZE`, 32 MiB). Text is measured
+ * as UTF-8.
+ */
+export const MAX_DECOMPRESSED_REPORT_SIZE: number = 32 * 1024 * 1024;
 
 /**
  * Largest decompressed zip member accepted for the bzip2, LZMA and
@@ -39,7 +45,10 @@ export const MAX_DECOMPRESSED_SLOW_CODEC_SIZE: number = 10 * 1024 * 1024;
 const BASE64_TEXT = /^[A-Za-z0-9+/]*={0,2}$/u;
 
 export interface ExtractOptions {
-  /** Override the decompression cap (tests); defaults to 100 MiB. */
+  /**
+   * Override the cap on decompressed and uncompressed reports (tests);
+   * defaults to {@link MAX_DECOMPRESSED_REPORT_SIZE}.
+   */
   maxDecompressedSize?: number;
   /**
    * Override the cap for bzip2, LZMA and Zstandard zip members (tests);
@@ -48,7 +57,8 @@ export interface ExtractOptions {
   maxSlowCodecSize?: number;
   /**
    * Largest stream or file read, in bytes; `0` disables the check. Defaults
-   * to 100 MiB, the largest report once decompressed. Not in parsedmarc.
+   * to {@link MAX_DECOMPRESSED_REPORT_SIZE}. Not in parsedmarc, which reads
+   * a compressed stream whole.
    */
   maxInputSize?: number;
   /** Told how many bytes were decompressed (not called for plain content). */
@@ -162,6 +172,10 @@ function extractFromBytes(data: Uint8Array, limits: Limits): string {
     startsWith(data, MAGIC_XML_TAG) ||
     startsWith(data, MAGIC_JSON)
   ) {
+    // An uncompressed report is held to the decompressed cap.
+    if (data.length > limit) {
+      throw new ParserError(`Report exceeds the ${limit} byte limit`);
+    }
     return decodeUtf8(data, 'ignore');
   }
   throw new ParserError('Not a valid zip, gzip, json, or xml file');
@@ -223,7 +237,7 @@ async function readBounded(
     }
     size += chunk.length;
     if (limit > 0 && size > limit) {
-      throw new ParserError(`Report input exceeds the ${limit} byte limit`);
+      throw new ParserError(`Report exceeds the ${limit} byte limit`);
     }
     chunks.push(chunk);
   }
