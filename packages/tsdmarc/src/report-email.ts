@@ -32,6 +32,7 @@ import {
   noAttribute,
   PyIndexError,
 } from './internal/py';
+import { pyJsonDumps } from './internal/py-json';
 import { logger } from './log';
 import { parseSmtpTlsReportJson } from './smtp-tls';
 import type {
@@ -741,8 +742,6 @@ export async function parseReportEmailJob(
   }
 }
 
-/** Longest dedup key kept as is; any longer is stored as its hash. */
-const MAX_REPORT_KEY_LENGTH = 1024;
 const ASCII_UPPERCASE = /[A-Z]+/gu;
 
 /** A key field as JSON can hold it: strings and null as is, anything else as `str()`. */
@@ -757,13 +756,14 @@ function keyField(value: unknown): string | null {
  * The dedup key of an aggregate report (parsedmarc's
  * `_aggregate_report_dedup_key()`): RFC 9990 section 3.5.1 defines a
  * Report-ID as unique only "among reports to the same domain", so the key
- * is the reporter, the Report-ID and the policy domain, as a JSON array
- * (no delimiter a field could contain). ASCII letters of the domain are
- * compared without case (RFC 4343 section 3); the report is unchanged.
- * Every writer of the seen report ID cache (mbox, mailbox, the CLI's
- * direct files) must use it. The key outlives parsing in that cache and
- * every part comes from the sender, so a long one is replaced by its hash
- * (parsedmarc keeps it whole).
+ * covers the reporter, the Report-ID and the policy domain. ASCII letters of
+ * the domain are compared without case (RFC 4343 section 3); the report is
+ * unchanged. The three fields are encoded as Python's `json.dumps()` of a
+ * tuple would (`ensure_ascii`, `", "` separators), which no delimiter a
+ * field could contain makes ambiguous, and the key is the SHA-256 hex digest
+ * of that text, so it is 64 characters long whatever the sender puts in the
+ * fields. Every writer of the seen report ID cache (mbox, mailbox, the
+ * CLI's direct files) must use it.
  */
 export function aggregateReportKey(report: AggregateReport): string {
   const { reportMetadata, policyPublished } = report;
@@ -774,14 +774,12 @@ export function aggregateReportKey(report: AggregateReport): string {
       letters.toLowerCase(),
     );
   }
-  const key = JSON.stringify([
+  const encoded = pyJsonDumps([
     keyField(reportMetadata.orgName),
     keyField(reportMetadata.reportId),
     domain,
   ]);
-  return key.length > MAX_REPORT_KEY_LENGTH
-    ? createHash('sha256').update(key).digest('hex')
-    : key;
+  return createHash('sha256').update(encoded, 'utf8').digest('hex');
 }
 
 /** Options of {@link classifyParsedEmail}. */

@@ -9,6 +9,7 @@ import { gzipSync } from 'node:zlib';
 
 import { afterEach, describe, expect, it } from 'vitest';
 
+import { parseAggregateReportXml } from './aggregate';
 import { createParserConfig, newSeenAggregateReportIds } from './config';
 import {
   EmailTooLargeError,
@@ -694,16 +695,23 @@ describe('classifyParsedEmail', () => {
     expect(aggregateReportKey(variant({}, 'Ä.example'))).not.toBe(
       aggregateReportKey(variant({}, 'ä.example')),
     );
+    // SHA-256 of Python's json.dumps(("o", "i", None)) and of
+    // json.dumps(("Örg", "id\ud800", "a.example")) (ensure_ascii, ", ")
     expect(
       aggregateReportKey(variant({ orgName: 'o', reportId: 'i' }, null)),
-    ).toBe('["o","i",null]');
+    ).toBe('4a7e82c6fe794308d721903c910efa205bce297aae77dee020c0454d5477ca6f');
+    expect(
+      aggregateReportKey(
+        variant({ orgName: 'Örg', reportId: 'id\uD800' }, 'A.example'),
+      ),
+    ).toBe('07f1506054cdd5e193d2c7971ae9feb99a06da6129ea5b28029afd260345bcca');
     expect(
       aggregateReportKey(variant({ orgName: 'a_b', reportId: 'c' })),
     ).not.toBe(aggregateReportKey(variant({ orgName: 'a', reportId: 'b_c' })));
 
     const hugeId = 'x'.repeat(10_000_000);
     const huge = aggregateReportKey(variant({ reportId: hugeId }));
-    expect(huge.length).toBeLessThan(100);
+    expect(huge).toMatch(/^[0-9a-f]{64}$/u);
     expect(aggregateReportKey(variant({ reportId: `${hugeId}y` }))).not.toBe(
       huge,
     );
@@ -733,6 +741,37 @@ describe('classifyParsedEmail', () => {
     ).toBe('smtp_tls');
     expect(failures).toHaveLength(1);
     expect(smtpTls).toHaveLength(1);
+  });
+});
+
+describe('TestAggregateReportDedupKey', () => {
+  // aggregateReportKey() returns a fixed-size digest of the reporter,
+  // Report-ID and policy domain (GHSA-9fw6-mwqr-p43m).
+  async function key(
+    policyDomain = 'a.example',
+    reportId = '1721054318-shared.example@reporter.example',
+  ): Promise<string> {
+    const xml = `<?xml version="1.0" encoding="UTF-8"?>
+<feedback><report_metadata><org_name>reporter.example</org_name><email>dmarc@reporter.example</email><report_id>${reportId}</report_id><date_range><begin>1680000000</begin><end>1680086400</end></date_range></report_metadata><policy_published><domain>${policyDomain}</domain><p>none</p></policy_published><record><row><source_ip>192.0.2.1</source_ip><count>1</count><policy_evaluated><disposition>none</disposition><dkim>pass</dkim><spf>pass</spf></policy_evaluated></row><identifiers><header_from>a.example</header_from></identifiers><auth_results><spf><domain>a.example</domain><result>pass</result></spf></auth_results></record></feedback>`;
+    const report = await parseAggregateReportXml(xml, {
+      config: createParserConfig({ offline: true }),
+    });
+    return aggregateReportKey(report);
+  }
+
+  it('test_key_size_does_not_depend_on_report_id_size', async () => {
+    const result = await key('a.example', 'x'.repeat(1024 * 1024));
+    expect(result).toMatch(/^[0-9a-f]{64}$/u);
+  });
+
+  it('test_domain_case_is_folded_before_hashing', async () => {
+    expect(await key('A.Example')).toBe(await key('a.example'));
+  });
+
+  it('test_different_report_ids_give_different_keys', async () => {
+    expect(await key('a.example', 'id-one')).not.toBe(
+      await key('a.example', 'id-two'),
+    );
   });
 });
 
