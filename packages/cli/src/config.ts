@@ -245,6 +245,9 @@ async function parseGeneral(
   if (general.has('max_xml_nodes')) {
     opts.maxXmlNodes = nonNegativeInt(general, 'max_xml_nodes');
   }
+  if (general.has('max_xml_tag_length')) {
+    opts.maxXmlTagLength = nonNegativeInt(general, 'max_xml_tag_length');
+  }
   if (general.has('max_smtp_tls_report_size')) {
     opts.maxSmtpTlsReportSize = nonNegativeInt(
       general,

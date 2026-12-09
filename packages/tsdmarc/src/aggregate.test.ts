@@ -1295,12 +1295,19 @@ describe('TestMalformedXmlRecovery', () => {
     // which reads the internal subset before the DOCTYPE is rejected.
     const depth = 64_000;
     const model = `${'('.repeat(depth)}a${',b)'.repeat(depth)}`;
+    const xml = `<?xml version="x"?><!DOCTYPE a [<!ELEMENT a ${model}>]><a/>`;
+    // parsedmarc 11.3.0 refuses the declaration, one tag longer than
+    // 65,536 characters, before any parser reads it.
+    const refused = await rejection(() =>
+      parseAggregateReportXml(xml, OFFLINE),
+    );
+    expect(refused.message).toBe(
+      'Invalid XML: a tag is longer than 65,536 characters',
+    );
+    // Without that check (maxXmlTagLength 0) the recovery still copes.
     const start = cpuStart();
     const error = await rejection(() =>
-      parseAggregateReportXml(
-        `<?xml version="x"?><!DOCTYPE a [<!ELEMENT a ${model}>]><a/>`,
-        OFFLINE,
-      ),
+      parseAggregateReportXml(xml, { ...OFFLINE, maxXmlTagLength: 0 }),
     );
     expect(cpuMsSince(start)).toBeLessThan(2000);
     expect(error).toBeInstanceOf(InvalidAggregateReport);
@@ -1483,8 +1490,9 @@ describe('TestPolicyPublishedEdgeCases', () => {
     expect(report.records.length).toBeGreaterThanOrEqual(1);
     // Exactly what parsedmarc does: the bad record is skipped with a warning.
     expect(report.records).toHaveLength(1);
+    // The count is checked before the source IP is looked up.
     expect(messages).toEqual([
-      "Could not parse record: 'bad-ip' does not appear to be an IPv4 or IPv6 address.",
+      "Could not parse record: invalid literal for int() with base 10: 'not-a-number'",
     ]);
   });
 });
@@ -1659,7 +1667,8 @@ const withRecord = (from: string, to: string): string =>
 async function expectInvalid(
   xml: string,
   message: string | RegExp,
-  cause: new (...args: never[]) => Error,
+  /** The error's cause; `undefined` for an error raised without one. */
+  cause: (new (...args: never[]) => Error) | undefined,
 ): Promise<void> {
   const error = await rejection(() => parseAggregateReportXml(xml, OFFLINE));
   expect(error).toBeInstanceOf(InvalidAggregateReport);
@@ -1668,32 +1677,48 @@ async function expectInvalid(
   } else {
     expect(error.message).toMatch(message);
   }
-  expect(error.cause).toBeInstanceOf(cause);
+  if (cause === undefined) {
+    expect(error.cause).toBeUndefined();
+  } else {
+    expect(error.cause).toBeInstanceOf(cause);
+  }
 }
 
-describe('non-string fields from malformed XML', () => {
-  const MISSING_SECTION = 'Report missing required section';
+const MISSING_SECTION_TEXT = 'Report missing required section';
 
-  it('rejects dict-shaped report fields like Python (AttributeError)', async () => {
-    await expectInvalid(
+describe('non-string fields from malformed XML', () => {
+  const MISSING_SECTION = MISSING_SECTION_TEXT;
+
+  // Expected values from parsedmarc 11.3.0, which parses without attributes
+  // and makes every schema string field a string or None (_scalar).
+  it('drops attributes and keeps a string field with attributes', async () => {
+    const reportId = await parseAggregateReportXml(
       edgeXml({ reportId: '<report_id x="1">abc</report_id>' }),
-      MISSING_SECTION,
-      PyAttributeError,
+      OFFLINE,
     );
-    await expectInvalid(
+    expect(reportId.reportMetadata.reportId).toBe('abc');
+    const orgName = await parseAggregateReportXml(
       edgeXml({ orgName: '<org_name x="1">Foo</org_name>' }),
-      MISSING_SECTION,
-      PyAttributeError,
+      OFFLINE,
     );
-    await expectInvalid(
-      edgeXml({ begin: '<a>1</a>' }),
-      MISSING_SECTION,
-      PyAttributeError,
-    );
-    await expectInvalid(
+    expect(orgName.reportMetadata.orgName).toBe('Foo');
+    const dkim = await parseAggregateReportXml(
       edgeXml({
         record: withRecord('<dkim>pass</dkim>', '<dkim x="1">PASS</dkim>'),
       }),
+      OFFLINE,
+    );
+    expect(dkim.records[0]?.policyEvaluated.dkim).toBe('pass');
+    expect(dkim.records[0]?.alignment).toEqual({
+      spf: true,
+      dkim: true,
+      dmarc: true,
+    });
+  });
+
+  it('rejects sections that are not elements like Python (AttributeError)', async () => {
+    await expectInvalid(
+      edgeXml({ begin: '<a>1</a>' }),
       MISSING_SECTION,
       PyAttributeError,
     );
@@ -1720,6 +1745,7 @@ describe('non-string fields from malformed XML', () => {
   });
 
   it('maps a single bad record to InvalidAggregateReport', async () => {
+    // <source_ip> with only a child element becomes None.
     await expectInvalid(
       edgeXml({
         record: withRecord(
@@ -1727,8 +1753,8 @@ describe('non-string fields from malformed XML', () => {
           '<source_ip><a>1</a></source_ip>',
         ),
       }),
-      MISSING_SECTION,
-      PyAttributeError,
+      'Unexpected error: Source IP address is empty',
+      PyValueError,
     );
     await expectInvalid(
       edgeXml({ records: '<record>junk</record>' }),
@@ -1818,15 +1844,15 @@ describe('non-string fields from malformed XML', () => {
     );
     expect(report.records).toHaveLength(1);
     expect(messages).toEqual([
-      "Could not parse record: 'dict' object has no attribute 'lower'",
+      'Could not parse record: Source IP address is empty',
       "Could not parse record: invalid literal for int() with base 10: 'abc'",
       "Could not parse record: 'str' object has no attribute 'copy'",
       "Could not parse record: 'NoneType' object has no attribute 'copy'",
     ]);
   });
 
-  it('keeps or replaces non-string values like parsedmarc', async () => {
-    const headerFromDict = await parseAggregateReportXml(
+  it('makes every schema string field a string or null like parsedmarc', async () => {
+    const headerFromAttribute = await parseAggregateReportXml(
       edgeXml({
         record: withRecord(
           '<header_from>example.com</header_from>',
@@ -1835,65 +1861,98 @@ describe('non-string fields from malformed XML', () => {
       }),
       OFFLINE,
     );
-    expect(headerFromDict.records[0]?.identifiers.headerFrom).toBe('');
-
-    const dkimDicts = await parseAggregateReportXml(
+    expect(headerFromAttribute.records[0]?.identifiers.headerFrom).toBe(
+      'example.com',
+    );
+    // Mixed content keeps its text.
+    const headerFromChild = await parseAggregateReportXml(
       edgeXml({
         record: withRecord(
-          '<auth_results>',
-          '<auth_results><dkim><domain>Ex.COM</domain><selector x="1">S</selector><result x="2">PASS</result></dkim>',
+          '<header_from>example.com</header_from>',
+          '<header_from>Ex.com<x>1</x></header_from>',
         ),
       }),
       OFFLINE,
     );
-    expect(asJson(dkimDicts.records[0]?.authResults.dkim)).toEqual([
-      {
-        domain: 'Ex.COM',
-        selector: { '@x': '1', '#text': 'S' },
-        result: { '@x': '2', '#text': 'PASS' },
-        humanResult: null,
-      },
-    ]);
-    const dkimRow = parsedAggregateReportsToCsvRows(dkimDicts)[0];
-    expect(dkimRow?.dkim_domains).toBe('ex.com');
-    expect(dkimRow?.dkim_selectors).toBe("{'@x': '1', '#text': 's'}");
-    expect(dkimRow?.dkim_results).toBe("{'@x': '2', '#text': 'pass'}");
+    expect(headerFromChild.records[0]?.identifiers.headerFrom).toBe('ex.com');
 
-    // envelope_from is backfilled with str(domain).lower().
-    const spfDomainDict = await parseAggregateReportXml(
+    for (const dkim of [
+      '<dkim><domain>Ex.COM</domain><selector x="1">S</selector><result x="2">PASS</result></dkim>',
+      '<dkim><domain>Ex.COM</domain><selector><a/>S</selector><result>PASS<b/></result></dkim>',
+    ]) {
+      // oxlint-disable-next-line no-await-in-loop -- one after the other
+      const report = await parseAggregateReportXml(
+        edgeXml({
+          record: withRecord('<auth_results>', `<auth_results>${dkim}`),
+        }),
+        OFFLINE,
+      );
+      expect(asJson(report.records[0]?.authResults.dkim)).toEqual([
+        { domain: 'Ex.COM', selector: 'S', result: 'pass', humanResult: null },
+      ]);
+      const row = parsedAggregateReportsToCsvRows(report)[0];
+      expect(row?.dkim_selectors).toBe('s');
+      expect(row?.dkim_results).toBe('pass');
+    }
+
+    // envelope_from is backfilled from the scalar SPF domain.
+    for (const domain of [
+      '<domain x="1">EX.com</domain>',
+      '<domain><z/>EX.com</domain>',
+    ]) {
+      // oxlint-disable-next-line no-await-in-loop -- one after the other
+      const report = await parseAggregateReportXml(
+        edgeXml({
+          record: withRecord(
+            '<spf><domain>example.com</domain>',
+            `<spf>${domain}`,
+          ),
+        }),
+        OFFLINE,
+      );
+      expect(report.records[0]?.identifiers.envelopeFrom).toBe('ex.com');
+    }
+    // A repeated <domain> is None: the SPF result is skipped and
+    // envelope_from stays None.
+    const repeated = await parseAggregateReportXml(
       edgeXml({
         record: withRecord(
           '<spf><domain>example.com</domain>',
-          '<spf><domain x="1">EX.com</domain>',
+          '<spf><domain>a</domain><domain>b</domain>',
         ),
       }),
       OFFLINE,
     );
-    expect(spfDomainDict.records[0]?.identifiers.envelopeFrom).toBe(
-      "{'@x': '1', '#text': 'ex.com'}",
-    );
+    expect(repeated.records[0]?.authResults.spf).toEqual([]);
+    expect(repeated.records[0]?.identifiers.envelopeFrom).toBeNull();
 
-    const { result: npDict, messages } = await withLogs(WARNING, () =>
+    const { result: npChild, messages } = await withLogs(WARNING, () =>
       parseAggregateReportXml(
         edgeXml({
           policyPublished:
-            '<policy_published><domain>example.com</domain><p>none</p><np x="1">none</np></policy_published>',
+            '<policy_published><domain>example.com</domain><p>none</p><np><q/>x</np></policy_published>',
         }),
         OFFLINE,
       ),
     );
-    expect(npDict.policyPublished.np).toEqual({ '@x': '1', '#text': 'none' });
-    expect(messages).toEqual([
-      "Invalid np value: {'@x': '1', '#text': 'none'}",
-    ]);
-    // Non-str/int/bool CSV values become "".
-    expect(parsedAggregateReportsToCsvRows(npDict)[0]?.np).toBe('');
+    expect(npChild.policyPublished.np).toBe('x');
+    expect(messages).toEqual(['Invalid np value: x']);
+    expect(parsedAggregateReportsToCsvRows(npChild)[0]?.np).toBe('x');
 
-    const generatorDict = await parseAggregateReportXml(
+    const npAttribute = await parseAggregateReportXml(
+      edgeXml({
+        policyPublished:
+          '<policy_published><domain>example.com</domain><p>none</p><np x="1">none</np></policy_published>',
+      }),
+      OFFLINE,
+    );
+    expect(npAttribute.policyPublished.np).toBe('none');
+
+    const generatorAttribute = await parseAggregateReportXml(
       edgeXml({ metadataExtra: '<generator x="1">Gen</generator>' }),
       OFFLINE,
     );
-    expect(generatorDict.reportMetadata.generator).toBe('Gen');
+    expect(generatorAttribute.reportMetadata.generator).toBe('Gen');
 
     const emptyExtraContact = await parseAggregateReportXml(
       edgeXml({ metadataExtra: '<extra_contact_info x="1"/>' }),
@@ -1959,10 +2018,8 @@ describe('non-string fields from malformed XML', () => {
       OFFLINE,
     );
     expect(report.records[0]?.policyEvaluated.policyOverrideReasons).toEqual([
-      { comment: 'c' },
+      { type: null, comment: 'c' },
     ]);
-    // parsedmarc's CSV rows read r_["type"], which raises KeyError here and
-    // loses the batch (deviation).
     const [row] = parsedAggregateReportsToCsvRows(report);
     expect(row?.policy_override_reasons).toBe('none');
     expect(row?.policy_override_comments).toBe('c');
@@ -2184,16 +2241,10 @@ describe('normalizeTimespanThresholdHours boundaries', () => {
       });
       expect(zero.metadata[2]).toBe(false);
       expect(zero.records).toHaveLength(1);
-      const negative = await intervals(JAN_1_2024 + 86_400, JAN_1_2024);
-      expect(negative.metadata).toEqual([
-        '2024-01-02 00:00:00',
-        '2024-01-01 00:00:00',
-        false,
-        -86_400,
-      ]);
-      expect(negative.records).toEqual([
-        ['2024-01-02 00:00:00', '2024-01-01 00:00:00', 100, false],
-      ]);
+      // parsedmarc 11.3.0 rejects a negative span (_check_report_span).
+      await expect(intervals(JAN_1_2024 + 86_400, JAN_1_2024)).rejects.toThrow(
+        new InvalidAggregateReport('Report date range is negative'),
+      );
     });
   });
 
@@ -2426,29 +2477,24 @@ describe('bucketIntervalByDay without a per-day loop', () => {
     ).toThrow('date value out of range');
   });
 
-  it('handles a date_range of thousands of years quickly', async () => {
+  it('rejects a date_range of thousands of years before normalizing it', async () => {
     const records = Array.from(
       { length: 200 },
       () =>
         `<record>${withRecord('<count>1</count>', '<count>5</count>')}</record>`,
     ).join('');
     const started = cpuStart();
-    const report = await parseAggregateReportXml(
+    await expectInvalid(
       edgeXml({ records, begin: '0', end: '253370764800' }),
-      OFFLINE,
+      'Report date range spans more than 366 days',
+      undefined,
     );
     expect(cpuMsSince(started)).toBeLessThan(5000);
-    expect(report.records).toHaveLength(1000);
-    expect(report.records[0]).toMatchObject({
-      count: 1,
-      intervalBegin: '1970-01-01 00:00:00',
-      intervalEnd: '1970-01-02 00:00:00',
-    });
   });
 });
 
-describe('raw report data keeps its keys', () => {
-  it('does not rename camelCase elements or let them overwrite known fields', async () => {
+describe('schema projection (parsedmarc 11.3.0)', () => {
+  it('keeps only the schema identifiers and reason fields', async () => {
     const record = withRecord(
       '<identifiers><header_from>example.com</header_from></identifiers>',
       '<identifiers><header_from>example.com</header_from><envelopeFrom>camel.example</envelopeFrom><envelope_from>snake.example</envelope_from><toString>x</toString></identifiers>',
@@ -2471,21 +2517,37 @@ describe('raw report data keeps its keys', () => {
     const [first] = snake.records;
     expect(first?.identifiers).toEqual({
       header_from: 'example.com',
-      envelopeFrom: 'camel.example',
       envelope_from: 'snake.example',
-      toString: 'x',
       envelope_to: null,
     });
     expect(first?.policy_evaluated?.policy_override_reasons).toEqual([
-      { type: 'other', comment: 'c', toString: 'y' },
+      { type: 'other', comment: 'c' },
     ]);
-    expect(snake.policy_published.p).toEqual({ someValue: '1' });
-    expect(report.records[0]?.identifiers.envelopeFrom).toBe('snake.example');
+    // <p> with only a child element is None, and so is sp, which copies it.
+    expect(snake.policy_published.p).toBeNull();
+    expect(snake.policy_published.sp).toBeNull();
+  });
+
+  it('keeps the reporter order of the identifiers, envelope_to last', async () => {
+    const report = await parseAggregateReportXml(
+      edgeXml({
+        record: withRecord(
+          '<identifiers><header_from>example.com</header_from></identifiers>',
+          '<identifiers><envelope_to>to.example</envelope_to><envelope_from>from.example</envelope_from><header_from>Example.com</header_from></identifiers>',
+        ),
+      }),
+      OFFLINE,
+    );
+    expect(Object.entries(report.records[0]?.identifiers ?? {})).toEqual([
+      ['envelopeFrom', 'from.example'],
+      ['headerFrom', 'example.com'],
+      ['envelopeTo', 'to.example'],
+    ]);
   });
 });
 
 describe('Python evaluation order and errors', () => {
-  it('drops a record whose RFC 9990 reason type is a dict (unhashable)', async () => {
+  it('keeps a reason whose type has attributes', async () => {
     const reason =
       '<reason><type lang="en">other</type><comment>c</comment></reason>';
     const records = [
@@ -2498,21 +2560,11 @@ describe('Python evaluation order and errors', () => {
         OFFLINE,
       ),
     );
-    expect(result.records).toHaveLength(1);
-    expect(messages).toContain(
-      "Could not parse record: cannot use 'dict' as a set element (unhashable type: 'dict')",
-    );
-    await expectInvalid(
-      edgeXml({
-        record: GOOD_RECORD.replace(
-          '</policy_evaluated>',
-          `${reason}</policy_evaluated>`,
-        ),
-        metadataExtra: '<generator>x</generator>',
-      }),
-      "Unexpected error: cannot use 'dict' as a set element (unhashable type: 'dict')",
-      TypeError,
-    );
+    expect(result.records).toHaveLength(2);
+    expect(result.records[0]?.policyEvaluated.policyOverrideReasons).toEqual([
+      { type: 'other', comment: 'c' },
+    ]);
+    expect(messages).toEqual([]);
   });
 
   it('reports a missing <email> before later fields, like Python', async () => {
@@ -2531,8 +2583,8 @@ describe('Python evaluation order and errors', () => {
           '<identifiers><header_from>a</header_from></identifiers><identifiers><header_from>b</header_from></identifiers>',
         ),
       }),
-      'Unexpected error: list indices must be integers or slices, not str',
-      TypeError,
+      MISSING_SECTION_TEXT,
+      PyAttributeError,
     );
     await expectInvalid(
       edgeXml({ policyPublished: '<policy_published/>' }),
@@ -2551,14 +2603,11 @@ describe('Python evaluation order and errors', () => {
     expect(arabic.records[0]?.count).toBe(12);
     const big = await parseAggregateReportXml(
       edgeXml({
-        record: withRecord(
-          '<count>1</count>',
-          '<count> 999999999999999999999　</count>',
-        ),
+        record: withRecord('<count>1</count>', '<count> 2147483647　</count>'),
       }),
       OFFLINE,
     );
-    expect(big.records[0]?.count).toBe(999_999_999_999_999_999_999n);
+    expect(big.records[0]?.count).toBe(2_147_483_647);
     await expectInvalid(
       edgeXml({ record: withRecord('<count>1</count>', '<count>1﻿</count>') }),
       /^Unexpected error: invalid literal for int\(\) with base 10: '1/u,
@@ -2566,20 +2615,43 @@ describe('Python evaluation order and errors', () => {
     );
   });
 
+  it('rejects counts outside 0..2147483647 before the lookup', async () => {
+    for (const [count, shown] of [
+      ['999999999999999999999', '999999999999999999999'],
+      ['2147483648', '2147483648'],
+      ['-1', '-1'],
+    ]) {
+      // oxlint-disable-next-line no-await-in-loop -- one after the other
+      await expectInvalid(
+        edgeXml({
+          record: withRecord('<count>1</count>', `<count>${count}</count>`),
+        }),
+        `Unexpected error: count ${shown} is outside 0..2147483647`,
+        PyValueError,
+      );
+    }
+  });
+
   it('raises Python errors for out-of-range timestamps', async () => {
     await expectInvalid(
       edgeXml({ begin: '99999999999999999999' }),
+      'Report date range is negative',
+      undefined,
+    );
+    await expectInvalid(
+      edgeXml({ begin: '99999999999999999999', end: '99999999999999999999' }),
       'Unexpected error: timestamp out of range for platform time_t',
       RangeError,
     );
+    // ValueError from datetime.fromtimestamp(stamp, timezone.utc), as is.
     await expectInvalid(
-      edgeXml({ end: '9007199254740993' }),
-      'Unexpected error: year must be in 1..9999, not 285428751',
+      edgeXml({ begin: '9007199254740993', end: '9007199254740993' }),
+      'year must be in 1..9999, not 285428751',
       PyValueError,
     );
   });
 
-  it('writes malformed <reason> fields as text in CSV (deviation)', async () => {
+  it('writes reasons with odd shapes to CSV like parsedmarc', async () => {
     const parseReason = async (reason: string) =>
       parsedAggregateReportsToCsvRows(
         await parseAggregateReportXml(
@@ -2598,12 +2670,13 @@ describe('Python evaluation order and errors', () => {
       policy_override_comments: 'none',
       policy_override_reasons: 'other',
     });
+    // A repeated <comment> is None.
     expect(
       await parseReason(
         '<reason><type>other</type><comment>a</comment><comment>b</comment></reason>',
       ),
     ).toMatchObject({
-      policy_override_comments: "['a', 'b']",
+      policy_override_comments: 'none',
       policy_override_reasons: 'other',
     });
     expect(
@@ -2656,45 +2729,36 @@ describe('adversarial XML', () => {
       ),
     });
 
-  it('keeps deeply nested raw data that every output can serialize', async () => {
+  it('drops unknown nested elements, within the depth limit', async () => {
     const report = await parseAggregateReportXml(
-      withIdentifier(`<zz>${nest(400)}</zz>`),
+      withIdentifier(`<zz>${nest(90)}</zz>`),
       OFFLINE,
     );
-    const snake = toSnakeCaseKeys(report);
-    expect(JSON.stringify(snake)).toContain('"v"');
-    expect(structuredClone(report).records).toHaveLength(1);
-    expect(parsedAggregateReportsToCsv(report)).toContain('example.com');
+    expect(asJson(report.records[0]?.identifiers)).toEqual({
+      headerFrom: 'example.com',
+      envelopeFrom: 'example.com',
+      envelopeTo: null,
+    });
   });
 
-  it('rejects raw data nested deeper than 512 levels', async () => {
+  it('rejects XML nested more than 100 levels deep', async () => {
     const error = await rejection(() =>
-      parseAggregateReportXml(
-        withIdentifier(`<zz>${nest(5000)}</zz>`),
-        OFFLINE,
-      ),
+      parseAggregateReportXml(withIdentifier(`<zz>${nest(400)}</zz>`), OFFLINE),
     );
     expect(error).toBeInstanceOf(InvalidAggregateReport);
     expect(error.message).toBe(
-      'Invalid XML: report data nested more than 512 levels deep',
+      'Invalid XML: elements nested more than 100 levels deep',
     );
   });
 
-  it('accepts a deeply nested <email> with attributes, like parsedmarc', async () => {
+  it('makes a nested <email> with attributes None', async () => {
     const xml = edgeXml().replace(
       '<email>test@example.com</email>',
-      `<email lang="en">${nest(5000)}</email>`,
+      `<email lang="en">${nest(90)}</email>`,
     );
-    const { result, messages } = await withLogs(DEBUG, () =>
-      parseAggregateReportXml(xml, OFFLINE),
-    );
-    expect(result.reportMetadata.orgEmail).toBeNull();
-    const discarded = messages.find(message =>
-      message.startsWith('Discarding malformed <email> in report_metadata: '),
-    );
-    expect(discarded).toContain(
-      `{'@lang': 'en', 'x': ${"{'x': ".repeat(4999)}'v'`,
-    );
+    const report = await parseAggregateReportXml(xml, OFFLINE);
+    expect(report.reportMetadata.orgEmail).toBeNull();
+    expect(report.reportMetadata.orgName).toBe('TestOrg');
   });
 });
 
@@ -2728,8 +2792,7 @@ describe('CSV formula escaping (parsedmarc 11.1.0)', () => {
   });
 });
 
-describe('report size limits (not in parsedmarc)', () => {
-  const YEAR_9998 = 253_370_764_800;
+describe('normalization limit', () => {
   const record = (count: number): string =>
     `<record>${GOOD_RECORD.replace(/<count>\d+<\/count>/u, `<count>${count}</count>`)}</record>`;
   const spanning = (seconds: number, records: string): string =>
@@ -2739,86 +2802,79 @@ describe('report size limits (not in parsedmarc)', () => {
       records,
     });
 
-  it('rejects a timespan that would expand past maxNormalizedRecords, before building it', async () => {
-    const before = process.memoryUsage().heapUsed;
-    const xml = edgeXml({
-      begin: '0',
-      end: String(YEAR_9998),
-      records: record(3_000_000).repeat(3),
-    });
-    await expect(parseAggregateReportXml(xml, OFFLINE)).rejects.toThrow(
-      new InvalidAggregateReport(
-        'Report needs too many records to normalize its timespan (max_normalized_records)',
-      ),
-    );
-    expect(process.memoryUsage().heapUsed - before).toBeLessThan(
-      200 * 1024 * 1024,
-    );
-  });
-
-  it('counts the buckets of every record against the limit', async () => {
+  it('keeps records whole over the limit, with parsedmarc warning', async () => {
     const days = 10;
     const xml = spanning(days * 86_400, record(1000).repeat(3));
-    const report = await parseAggregateReportXml(xml, {
+    // 3 records over 11 days touched: 33.
+    const normalized = await parseAggregateReportXml(xml, {
       ...OFFLINE,
       maxNormalizedRecords: 33,
     });
-    expect(report.records.length).toBeGreaterThanOrEqual(30);
-    await expect(
-      parseAggregateReportXml(xml, { ...OFFLINE, maxNormalizedRecords: 29 }),
-    ).rejects.toThrow(InvalidAggregateReport);
+    expect(normalized.reportMetadata.timespanRequiresNormalization).toBe(true);
+    expect(normalized.records.length).toBeGreaterThanOrEqual(30);
+    const { result, messages } = await withLogs(WARNING, () =>
+      parseAggregateReportXml(xml, { ...OFFLINE, maxNormalizedRecords: 32 }),
+    );
+    expect(result.reportMetadata.timespanRequiresNormalization).toBe(false);
+    expect(result.records).toHaveLength(3);
+    expect(result.records.every(item => !item.normalizedTimespan)).toBe(true);
+    expect(result.records[0]?.count).toBe(1000);
+    expect(messages).toEqual([
+      'Report edge-case is not normalized to daily records: 3 records over 11 days would make 33 records, more than 32',
+    ]);
   });
 
-  it('keeps a legitimate long report and disables the limit with 0', async () => {
-    const days = 3000;
-    const xml = spanning(days * 86_400, record(1_000_000));
-    for (const maxNormalizedRecords of [0, 250_000]) {
-      const report = await parseAggregateReportXml(xml, {
-        ...OFFLINE,
-        maxNormalizedRecords,
-      });
-      expect(report.records.length).toBeGreaterThanOrEqual(days);
-      expect(
-        report.records.reduce((sum, item) => sum + Number(item.count), 0),
-      ).toBe(1_000_000);
-    }
+  it('disables the limit with 0', async () => {
+    const days = 366;
+    const xml = spanning(days * 86_400, record(1_000_000).repeat(700));
+    const { result } = await withLogs(WARNING, () =>
+      parseAggregateReportXml(xml, OFFLINE),
+    );
+    expect(result.reportMetadata.timespanRequiresNormalization).toBe(false);
+    const unlimited = await parseAggregateReportXml(
+      spanning(days * 86_400, record(1_000_000)),
+      { ...OFFLINE, maxNormalizedRecords: 0 },
+    );
+    expect(unlimited.records.length).toBeGreaterThanOrEqual(days);
   });
 
-  it('weighs a record by its size: each day copies its results', async () => {
-    // 82 KB of XML: 10,000 days of a record with 1,000 DKIM results, which
-    // the outputs would repeat in each of 10,000 rows.
+  it('weighs a record by its size: each day copies its results (not in parsedmarc)', async () => {
+    // 82 KB of XML: 300 days of a record with 1,000 DKIM results, which the
+    // outputs would repeat in each of 300 rows.
     const dkim =
       '<dkim><domain>d.example</domain><selector>s</selector><result>pass</result></dkim>';
-    const heavy = (days: number, results: number): string =>
-      record(days).replace(
+    const heavy = (count: number, results: number): string =>
+      record(count).replace(
         '<auth_results>',
         `<auth_results>${dkim.repeat(results)}`,
       );
+    const days = 300;
     const start = cpuStart();
-    await expect(
-      parseAggregateReportXml(spanning(10_000 * 86_400, heavy(10_000, 1000)), {
+    const { result, messages } = await withLogs(WARNING, () =>
+      parseAggregateReportXml(spanning(days * 86_400, heavy(days, 1000)), {
         ...OFFLINE,
-        maxNormalizedRecords: 50_000,
+        maxNormalizedRecords: 10_000,
       }),
-    ).rejects.toThrow(
-      new InvalidAggregateReport(
-        'Report needs too many records to normalize its timespan (max_normalized_records)',
-      ),
     );
     expect(cpuMsSince(start)).toBeLessThan(2000);
-    // A few results weigh like any record.
-    const days = 5;
-    const report = await parseAggregateReportXml(
-      spanning(days * 86_400, heavy(days, 2)),
-      { ...OFFLINE, maxNormalizedRecords: days },
+    expect(result.reportMetadata.timespanRequiresNormalization).toBe(false);
+    expect(result.records).toHaveLength(1);
+    expect(messages).toHaveLength(1);
+    expect(messages[0]).toMatch(
+      /^Report edge-case is not normalized to daily records: 1 records over 301 days would make output the size of \d+ records, more than 10000$/u,
     );
-    expect(report.records).toHaveLength(days);
+    // A few results weigh like any record.
+    const report = await parseAggregateReportXml(
+      spanning(5 * 86_400, heavy(5, 2)),
+      { ...OFFLINE, maxNormalizedRecords: 6 },
+    );
+    expect(report.records).toHaveLength(5);
   });
 
-  it('weighs the report data that every row copies', async () => {
+  it('weighs the report data that every row copies (not in parsedmarc)', async () => {
     // Each row of the CSV and each search document repeats the report's
     // 200 KB of extra_contact_info.
-    const days = 20_000;
+    const days = 300;
     const contact = (text: string): string =>
       edgeXml({
         begin: '1700000000',
@@ -2826,60 +2882,42 @@ describe('report size limits (not in parsedmarc)', () => {
         records: record(days),
         metadataExtra: `<extra_contact_info>${text}</extra_contact_info>`,
       });
-    const start = cpuStart();
-    await expect(
+    const { result } = await withLogs(WARNING, () =>
       parseAggregateReportXml(contact('x'.repeat(200_000)), {
         ...OFFLINE,
-        maxNormalizedRecords: 50_000,
+        maxNormalizedRecords: 10_000,
       }),
-    ).rejects.toThrow(InvalidAggregateReport);
-    expect(cpuMsSince(start)).toBeLessThan(2000);
+    );
+    expect(result.reportMetadata.timespanRequiresNormalization).toBe(false);
     const report = await parseAggregateReportXml(
       contact('mailto:dmarc@example.org'),
-      { ...OFFLINE, maxNormalizedRecords: days },
+      { ...OFFLINE, maxNormalizedRecords: days + 1 },
     );
     expect(report.records).toHaveLength(days);
   });
+});
 
-  it('checks the nesting of shared day buckets once', async () => {
-    // Every bucket shares the record's 1,000 results: walking them once per
-    // bucket took seconds before the report could be returned.
-    const results =
-      '<dkim><domain>d.example</domain><selector>s</selector><result>pass</result></dkim>'.repeat(
-        1000,
-      );
-    const days = 20_000;
-    const xml = spanning(
-      days * 86_400,
-      record(days).replace('<auth_results>', `<auth_results>${results}`),
-    );
-    const start = cpuStart();
-    const report = await parseAggregateReportXml(xml, {
-      ...OFFLINE,
-      maxNormalizedRecords: 0,
-    });
-    expect(cpuMsSince(start)).toBeLessThan(3000);
-    expect(report.records).toHaveLength(days);
-  });
-
+describe('XML limits', () => {
   it('rejects deep XML at maxXmlDepth without recovering it', async () => {
     const xml = `<feedback>${'<a>'.repeat(2000)}`;
     await expect(
       parseAggregateReportXml(xml, { ...OFFLINE, maxXmlDepth: 1000 }),
     ).rejects.toThrow(
       new InvalidAggregateReport(
-        'Invalid XML: XML nests more than 1000 elements',
+        'Invalid XML: elements nested more than 1000 levels deep',
       ),
     );
   });
 
-  it('accepts unknown deep XML under the default maxXmlDepth', async () => {
-    const deep = `${'<a>'.repeat(50_000)}${'</a>'.repeat(50_000)}`;
+  it('accepts deeper XML when maxXmlDepth allows it', async () => {
+    const deep = `${'<a>'.repeat(5000)}${'</a>'.repeat(5000)}`;
     const xml = edgeXml().replace('</feedback>', `${deep}</feedback>`);
-    await expect(parseAggregateReportXml(xml, OFFLINE)).resolves.toBeDefined();
     await expect(
-      parseAggregateReportXml(xml, { ...OFFLINE, maxXmlDepth: 10 }),
-    ).rejects.toThrow('XML nests more than 10 elements');
+      parseAggregateReportXml(xml, { ...OFFLINE, maxXmlDepth: 0 }),
+    ).resolves.toBeDefined();
+    await expect(parseAggregateReportXml(xml, OFFLINE)).rejects.toThrow(
+      'Invalid XML: elements nested more than 100 levels deep',
+    );
   });
 
   it('rejects XML over maxXmlNodes, counting attributes', async () => {
@@ -2889,30 +2927,37 @@ describe('report size limits (not in parsedmarc)', () => {
         `<feedback>${'<a b=""/>'.repeat(600)}</feedback>`,
         options,
       ),
-    ).rejects.toThrow(
-      'Invalid XML: XML has more than 1000 elements and attributes',
-    );
+    ).rejects.toThrow('Invalid XML: more than 1,000 elements and attributes');
+    // Counted before parsing: every attribute needs an "=".
     const attributes = Array.from({ length: 2000 }, (_, i) => `a${i}=""`);
     await expect(
       parseAggregateReportXml(`<feedback ${attributes.join(' ')}/>`, options),
-    ).rejects.toThrow('XML has more than 1000 elements and attributes');
+    ).rejects.toThrow(
+      new InvalidAggregateReport(
+        'Invalid XML: more than 1,000 `=` characters, so more attributes than the node limit allows',
+      ),
+    );
     await expect(
       parseAggregateReportXml(edgeXml(), { ...OFFLINE, maxXmlNodes: 100 }),
     ).resolves.toBeDefined();
   });
 
   it('also limits the recovered text', async () => {
-    // Expat stops at the bad end tag, so only the second pass sees the nodes.
+    // Expat stops at the bad end tag, so only the recovery sees the nodes.
     const xml = `<feedback><x></y>${'<a/>'.repeat(2000)}</feedback>`;
     await expect(
       parseAggregateReportXml(xml, { ...OFFLINE, maxXmlNodes: 1000 }),
-    ).rejects.toThrow('XML has more than 1000 elements and attributes');
+    ).rejects.toThrow(
+      new InvalidAggregateReport(
+        'Invalid XML: more than 1,000 elements and attributes',
+      ),
+    );
   });
 
   it('keeps a large legitimate report under the default limits', async () => {
-    const records = record(1).repeat(200_000);
+    const records = `<record>${GOOD_RECORD}</record>`.repeat(50_000);
     const report = await parseAggregateReportXml(edgeXml({ records }), OFFLINE);
-    expect(report.records).toHaveLength(200_000);
+    expect(report.records).toHaveLength(50_000);
   });
 });
 

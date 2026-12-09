@@ -575,9 +575,10 @@ describe('TestParseConfigGeneral', () => {
 
   it.each([
     ['max_normalized_records', 'maxNormalizedRecords', 250_000],
-    ['max_xml_depth', 'maxXmlDepth', 100_000],
-    ['max_xml_nodes', 'maxXmlNodes', 5_000_000],
-    ['max_smtp_tls_report_size', 'maxSmtpTlsReportSize', 10 * 1024 * 1024],
+    ['max_xml_depth', 'maxXmlDepth', 100],
+    ['max_xml_nodes', 'maxXmlNodes', 1_000_000],
+    ['max_xml_tag_length', 'maxXmlTagLength', 65_536],
+    ['max_smtp_tls_report_size', 'maxSmtpTlsReportSize', 0],
     ['max_header_lines', 'maxHeaderLines', 100_000],
     ['max_expanded_email_size', 'maxExpandedEmailSize', 512 * 1024 * 1024],
     ['job_timeout', 'jobTimeout', 3600],

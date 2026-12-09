@@ -464,6 +464,7 @@ describe('the limits added by tsdmarc', () => {
     ['GENERAL_MAX_NORMALIZED_RECORDS', 'general', 'max_normalized_records'],
     ['GENERAL_MAX_XML_DEPTH', 'general', 'max_xml_depth'],
     ['GENERAL_MAX_XML_NODES', 'general', 'max_xml_nodes'],
+    ['GENERAL_MAX_XML_TAG_LENGTH', 'general', 'max_xml_tag_length'],
     ['GENERAL_MAX_SMTP_TLS_REPORT_SIZE', 'general', 'max_smtp_tls_report_size'],
     ['GENERAL_MAX_HEADER_LINES', 'general', 'max_header_lines'],
     ['GENERAL_MAX_EXPANDED_EMAIL_SIZE', 'general', 'max_expanded_email_size'],

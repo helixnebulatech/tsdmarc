@@ -715,6 +715,7 @@ export function buildParserConfig(opts: CliOptions): ParserConfig {
     maxNormalizedRecords: opts.maxNormalizedRecords,
     maxXmlDepth: opts.maxXmlDepth,
     maxXmlNodes: opts.maxXmlNodes,
+    maxXmlTagLength: opts.maxXmlTagLength,
     maxSmtpTlsReportSize: opts.maxSmtpTlsReportSize,
     maxLookupsPerReport: opts.maxLookupsPerReport,
     maxFailedLookupsPerReport: opts.maxFailedLookupsPerReport,
