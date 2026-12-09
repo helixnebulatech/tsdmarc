@@ -120,9 +120,9 @@ export function newIpAddressCache(): IPAddressCache {
   return new ExpiringDict({ maxLen: 10_000, maxAgeSeconds: 14_400 });
 }
 
-/** Seen aggregate report ID cache: 100,000,000 entries, 1 hour expiry. */
+/** Seen aggregate report ID cache: 100,000 entries, 1 hour expiry. */
 export function newSeenAggregateReportIds(): SeenAggregateReportIds {
-  return new ExpiringDict({ maxLen: 100_000_000, maxAgeSeconds: 3600 });
+  return new ExpiringDict({ maxLen: 100_000, maxAgeSeconds: 3600 });
 }
 
 /** Module-default IP address info cache. */

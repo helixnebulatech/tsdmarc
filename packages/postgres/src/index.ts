@@ -300,7 +300,15 @@ export class PostgreSQLClient {
         this.#closed = true;
       }
     });
-    await connection.connect();
+    try {
+      await connection.connect();
+    } catch (error) {
+      // pg leaves the socket open after some failures (a rejected TLS
+      // handshake, an authentication error); the connect error is the one
+      // to report.
+      await connection.end().catch(() => undefined);
+      throw error;
+    }
     this.#connection = connection;
     this.#closed = false;
   }

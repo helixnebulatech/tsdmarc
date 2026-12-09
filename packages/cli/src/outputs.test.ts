@@ -2,6 +2,8 @@
 // TestInitOutputClientsRollback, TestNormalizeIndexPrefix and
 // TestMigrationIndexNames.
 
+import { inspect } from 'node:util';
+
 import * as elastic from '@tsdmarc/elasticsearch';
 import { KafkaClient } from '@tsdmarc/kafka';
 import * as opensearch from '@tsdmarc/opensearch';
@@ -600,6 +602,9 @@ describe('credentials in output client errors', () => {
       expect((error as Error).message).toContain(`${name}: `);
       expect((error as Error).message).not.toContain(password);
       expect((error as Error).message).not.toContain('user:');
+      // Nor anywhere in the cause chain (the runtime's URL TypeError quotes
+      // the URL or keeps it in `input`).
+      expect(inspect(error, { depth: null })).not.toContain(password);
       expect(logs.output.join('\n')).not.toContain(password);
     },
   );

@@ -1523,7 +1523,11 @@ export async function saveFailureReportToElasticsearch(
   for (const [name, value] of Object.entries(originalHeaders)) {
     // The cluster reads a dot in a field name as a nested object, so that
     // `Subject.x` would make `sample.headers.subject` an object in the index.
-    setOwn(headers, name.toLowerCase().replaceAll('.', '_'), value);
+    const field = name.toLowerCase().replaceAll('.', '_');
+    // And it rejects the whole document for a field without a name.
+    if (field !== '') {
+      setOwn(headers, field, value);
+    }
   }
 
   // arrival_date_utc is a UTC wall-clock string; without assumeUtc the

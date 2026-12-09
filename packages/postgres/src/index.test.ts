@@ -45,6 +45,8 @@ const pg = vi.hoisted(() => {
     /** Errors for the next connect() calls, in order. */
     connectErrors: [] as Error[],
     queryError: null as Error | null,
+    /** What end() rejects with, if anything. */
+    endError: null as Error | null,
     nextId: 1000,
   };
   const TRANSACTION = new Set(['BEGIN', 'COMMIT', 'ROLLBACK']);
@@ -61,7 +63,9 @@ const pg = vi.hoisted(() => {
     });
     readonly end = vi.fn(() => {
       this.emitter.emit('end');
-      return Promise.resolve();
+      return state.endError
+        ? Promise.reject(state.endError)
+        : Promise.resolve();
     });
     readonly query = vi.fn((text: string, values?: unknown[]) => {
       this.log.push(TRANSACTION.has(text) ? text : 'SQL');
@@ -198,6 +202,7 @@ beforeEach(() => {
   pg.state.queue = [];
   pg.state.connectError = null;
   pg.state.connectErrors = [];
+  pg.state.endError = null;
   pg.state.queryError = null;
   // Keep the developer's ~/.postgresql and PG* variables out of the tests.
   vi.stubEnv('HOME', mkdtempSync(path.join(tmpdir(), 'tsdmarc-pg-home-')));
@@ -398,6 +403,29 @@ describe('PostgreSQL client construction', () => {
     await expect(
       PostgreSQLClient.create({ host: 'localhost' }),
     ).rejects.toThrow(new PostgreSQLError('refused'));
+  });
+
+  it('closes every pg client whose connect() failed', async () => {
+    pg.state.connectErrors = [
+      new Error('The server does not support SSL connections'),
+      new Error('password authentication failed for user "test"'),
+    ];
+    await expect(PostgreSQLClient.create({ host: 'db' })).rejects.toThrow(
+      new PostgreSQLError('password authentication failed for user "test"'),
+    );
+    expect(pg.state.clients).toHaveLength(2);
+    for (const connection of pg.state.clients) {
+      expect(connection.end).toHaveBeenCalledOnce();
+    }
+  });
+
+  it('reports the connect error when closing the failed client fails too', async () => {
+    pg.state.connectError = new Error('refused');
+    pg.state.endError = new Error('Client was never connected');
+    await expect(
+      PostgreSQLClient.create({ host: 'localhost', sslmode: 'disable' }),
+    ).rejects.toThrow(new PostgreSQLError('refused'));
+    expect(lastConnection().end).toHaveBeenCalledOnce();
   });
 
   it('test_connect_failure_detail_is_url_redacted', async () => {
@@ -1180,14 +1208,17 @@ describe('PostgreSQL save errors', () => {
 });
 
 describe('PostgreSQL values from the report', () => {
-  function smtpTlsReport(detail: Record<string, unknown>): SMTPTLSReport {
+  function smtpTlsReport(
+    detail: Record<string, unknown>,
+    policy: Record<string, unknown> = {},
+  ): SMTPTLSReport {
     return {
       organizationName: 'o',
       beginDate: '2024-09-03T00:00:00+16:00',
       endDate: 'Jan 5 2024',
       contactInfo: 'c',
       reportId: 'r',
-      policies: [{ policyDomain: 'd', failureDetails: [detail] }],
+      policies: [{ policyDomain: 'd', failureDetails: [detail], ...policy }],
     } as unknown as SMTPTLSReport;
   }
 
@@ -1222,6 +1253,38 @@ describe('PostgreSQL values from the report', () => {
         value => typeof value === 'string' && value.includes('\\\\u0000'),
       ),
     ).toBe(true);
+  });
+
+  it('binds no NUL inside TEXT[] values either', async () => {
+    const { client, connection } = await makeClient();
+    await client.saveFailureReportToPostgresql({
+      feedbackType: 'auth-failure',
+      arrivalDateUtc: '2024-01-01 00:00:00',
+      reportedDomain: 'example.com',
+      source: { ipAddress: '192.0.2.1' },
+      authFailure: ['dk\u0000im'],
+      authenticationMechanisms: ['sp\u0000f'],
+      sample: 'sample',
+      parsedSample: { subject: 's', to: [], headers: {} },
+    } as unknown as FailureReport);
+    await client.saveSmtpTlsReportToPostgresql(
+      smtpTlsReport(
+        { receivingIp: '192.0.2.1' },
+        {
+          policyStrings: ['version: STSv1\u0000'],
+          mxHostPatterns: ['*.mx\u0000.example.com'],
+        },
+      ),
+    );
+
+    const arrays = connection.executed
+      .flatMap(({ values }) => values)
+      .filter(value => Array.isArray(value));
+    expect(arrays).toContainEqual(['dk�im']);
+    expect(arrays).toContainEqual(['sp�f']);
+    expect(arrays).toContainEqual(['version: STSv1�']);
+    expect(arrays).toContainEqual(['*.mx�.example.com']);
+    expect(JSON.stringify(arrays)).not.toContain(String.raw`\u0000`);
   });
 
   it('binds what PostgreSQL accepts instead of failing the batch', async () => {

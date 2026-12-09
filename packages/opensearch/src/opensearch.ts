@@ -327,7 +327,17 @@ const TRAILING_PORT = /:(\d+)$/u;
  */
 function nodeUrl(host: string, useSsl: boolean): string {
   const withScheme = host.includes('://') ? host : `//${host}`;
-  const parsed = new URL(withScheme, 'http://placeholder');
+  let parsed: URL;
+  try {
+    parsed = new URL(withScheme, 'http://placeholder');
+  } catch {
+    // The URL error quotes its input, password included (an unencoded `/`
+    // or `#` in a password is what makes a URL unparseable), so it is
+    // neither shown nor kept as the cause.
+    throw new ValueError(
+      `Could not parse URL ${pyRepr(redactUrlCredentials(host))}`,
+    );
+  }
   const schemeIsHttps = withScheme.toLowerCase().startsWith('https://');
   const netloc = withScheme.split('//', 2)[1]?.split(NETLOC_END, 1)[0] ?? '';
   const hostPort = netloc.slice(netloc.lastIndexOf('@') + 1);
@@ -1476,7 +1486,11 @@ export async function saveFailureReportToOpenSearch(
   for (const [name, value] of Object.entries(originalHeaders)) {
     // The cluster reads a dot in a field name as a nested object, so that
     // `Subject.x` would make `sample.headers.subject` an object in the index.
-    setOwn(headers, name.toLowerCase().replaceAll('.', '_'), value);
+    const field = name.toLowerCase().replaceAll('.', '_');
+    // And it rejects the whole document for a field without a name.
+    if (field !== '') {
+      setOwn(headers, field, value);
+    }
   }
 
   // arrival_date_utc is a UTC wall-clock string; without assumeUtc the

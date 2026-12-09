@@ -36,11 +36,18 @@ const IPV6_BITS = 128;
 const NUL_REPLACEMENT = '\uFFFD';
 const JSON_ESCAPE = /\\(?:u0000|[\s\S])/gu;
 
-/** `value`, as PostgreSQL's text types can hold it. */
-export function withoutNul<T>(value: T): T | string {
-  return typeof value === 'string'
-    ? value.replaceAll('\u0000', NUL_REPLACEMENT)
-    : value;
+/**
+ * `value`, as PostgreSQL's text types can hold it: a string, or every string
+ * of an array (`TEXT[]` columns such as `auth_failure` or `policy_strings`).
+ */
+export function withoutNul(value: unknown): unknown {
+  if (typeof value === 'string') {
+    return value.replaceAll('\u0000', NUL_REPLACEMENT);
+  }
+  if (Array.isArray(value)) {
+    return value.map(withoutNul);
+  }
+  return value;
 }
 
 /**

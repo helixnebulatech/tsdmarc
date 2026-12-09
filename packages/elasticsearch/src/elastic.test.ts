@@ -1347,6 +1347,17 @@ describe('report data the cluster must not choke on', () => {
     },
   );
 
+  it('leaves out a header without a name, which the cluster rejects', async () => {
+    const report = failureReport();
+    const headers = report.parsedSample.headers as Record<string, unknown>;
+    headers[''] = 'no name';
+    await saveFailureReportToElasticsearch(report);
+    const sample = savedDocument().sample as Record<string, unknown>;
+    expect(Object.keys(sample.headers as object)).not.toContain('');
+    expect(Object.values(sample.headers as object)).not.toContain('no name');
+    expect(Object.keys(sample.headers as object).length).toBeGreaterThan(0);
+  });
+
   it('keeps header names free of dots, which would become objects', async () => {
     const report = failureReport();
     const headers = report.parsedSample.headers as Record<string, unknown>;

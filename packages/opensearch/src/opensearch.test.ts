@@ -8,6 +8,7 @@
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
+import { inspect } from 'node:util';
 
 import { fromNodeProviderChain } from '@aws-sdk/credential-providers';
 import type * as OpenSearch from '@opensearch-project/opensearch';
@@ -1374,12 +1375,20 @@ describe('saveSmtpTlsReportToOpenSearch', () => {
 });
 
 describe('setHosts: secrets in error messages', () => {
-  it.each(['https://user:pa/ss@es:9200', 'https://user:pa#ss@es:9200'])(
+  it.each([
+    ['https://user:s3cr/et@es:9200', "'https://***@es:9200'"],
+    ['https://user:s3cr#et@es:9200', "'https://***@es:9200'"],
+    ['user:s3cr/et@es:9200', "'***@es:9200'"],
+  ])(
     'does not repeat the password of an unparseable URL: %s',
-    async url => {
+    async (url, masked) => {
       const error = await setHosts(url).catch((caught: unknown) => caught);
-      expect(error).toBeInstanceOf(Error);
-      expect(String(error)).not.toContain('pa');
+      expect(error).toBeInstanceOf(ValueError);
+      expect((error as Error).message).toBe(`Could not parse URL ${masked}`);
+      // The runtime's TypeError quotes the whole URL (Bun, Deno) or keeps it
+      // in `input` (Node), so it must not travel along as the cause.
+      expect((error as Error).cause).toBeUndefined();
+      expect(inspect(error, { depth: null })).not.toContain('s3cr');
     },
   );
 });
@@ -1406,6 +1415,17 @@ describe('report data the cluster must not choke on', () => {
       );
     },
   );
+
+  it('leaves out a header without a name, which the cluster rejects', async () => {
+    const report = failureReport();
+    const headers = report.parsedSample.headers as Record<string, unknown>;
+    headers[''] = 'no name';
+    await saveFailureReportToOpenSearch(report);
+    const sample = savedDocument().sample as Record<string, unknown>;
+    expect(Object.keys(sample.headers as object)).not.toContain('');
+    expect(Object.values(sample.headers as object)).not.toContain('no name');
+    expect(Object.keys(sample.headers as object).length).toBeGreaterThan(0);
+  });
 
   it('keeps header names free of dots, which would become objects', async () => {
     const report = failureReport();
