@@ -14,7 +14,7 @@
       },
       {
         "header-decoding": [
-          "HeaderDecodeDefect: part 0, x-bad-b64[0]: invalid-encoded-word: HeaderParseError; raw='=?utf-8?b?A===?='"
+          "HeaderDecodeDefect: part 0, x-bad-b64[0]: invalid-encoded-word: ValueError; raw='=?utf-8?b?A===?='"
         ]
       }
     ],

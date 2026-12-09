@@ -1,0 +1,26 @@
+From: a@example.com
+Subject: boundary defects
+MIME-Version: 1.0
+Content-Type: multipart/mixed; boundary="outer#[bad] "
+
+--outer#[bad]
+Content-Type: multipart/alternative; boundary="xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+
+--xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+Content-Type: text/plain
+
+plain
+--xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx--
+--outer#[bad]
+Content-Type: multipart/related; boundary=""
+
+--
+Content-Type: text/plain
+
+empty boundary part
+----
+--outer#[bad]
+Content-Type: multipart/mixed
+
+no boundary at all
+--outer#[bad]--

@@ -1,0 +1,77 @@
+{
+  "input": "cases/payload-non-ascii.eml",
+  "result": {
+    "attachments": [
+      {
+        "binary": true,
+        "charset": null,
+        "content-disposition": "attachment; filename=\"data.txt\"",
+        "content-id": "",
+        "content_transfer_encoding": "base64",
+        "filename": "data.txt",
+        "mail_content_type": "application/octet-stream",
+        "payload": "/GJlciBcdTIwYWM=",
+        "safe_filename": "data.txt",
+        "sha256": "84420fa2afc8b88f8fe94cf86ff18f88f14ee5415897abcb0ae24405eb8e7540"
+      },
+      {
+        "binary": false,
+        "charset": null,
+        "content-disposition": "attachment; filename=\"inner.eml\"",
+        "content-id": "",
+        "content_transfer_encoding": "",
+        "filename": "inner.eml",
+        "mail_content_type": "message/rfc822",
+        "payload": "From: Jürgen <j@example.com>\nSubject: inner ünï\nX-Feed: a\fb\nContent-Type: multipart/mixed; boundary=\"\"\n\n--\nContent-Type: text/plain\n\ninner\n----\n",
+        "safe_filename": "inner.eml",
+        "sha256": "216aa2f779ec7cda2fb02d56ff197e589636e1a3868addcad9b15f87ab80d993"
+      }
+    ],
+    "bcc": [],
+    "body": "café ☕ 😀\n--- mail_boundary ---\ncafé é\n--- mail_boundary ---\ninner",
+    "cc": [],
+    "content-type": "multipart/mixed; boundary=\"b\"",
+    "date": null,
+    "defects": [
+      {
+        "text/plain": [
+          "PayloadEncodingDefect: part 1, 3 non-ASCII code point(s) are not octets of the wire; shown as 1 Latin-1 octet(s) (U+0080..U+00FF) and 2 \\uXXXX or \\UXXXXXXXX escape(s) (every other code point, surrogates included), as the email package decodes them. Original bytes remain in the MIME part."
+        ]
+      },
+      {
+        "text/plain": [
+          "PayloadEncodingDefect: part 2, 1 non-ASCII code point(s) are not octets of the wire; shown as 1 Latin-1 octet(s) (U+0080..U+00FF), as the email package decodes them. Original bytes remain in the MIME part."
+        ]
+      },
+      {
+        "application/octet-stream": [
+          "PayloadEncodingDefect: part 3, 2 non-ASCII code point(s) are not octets of the wire; shown as 1 Latin-1 octet(s) (U+0080..U+00FF) and 1 \\uXXXX or \\UXXXXXXXX escape(s) (every other code point, surrogates included), as the email package decodes them. Original bytes remain in the MIME part."
+        ]
+      },
+      {
+        "mime-headers": [
+          "MimeHeaderDefect: part 5, invalid-boundary-parameter: empty; raw=''"
+        ]
+      }
+    ],
+    "defects_categories": ["MimeHeaderDefect", "PayloadEncodingDefect"],
+    "filename_safe_subject": "non-ASCII payloads",
+    "from": {
+      "address": "a@example.com",
+      "display_name": null,
+      "domain": "example.com",
+      "local": "a"
+    },
+    "has_defects": true,
+    "headers": {
+      "Content-Type": "multipart/mixed; boundary=\"b\"",
+      "From": [["", "a@example.com"]],
+      "MIME-Version": "1.0",
+      "Subject": "non-ASCII payloads"
+    },
+    "mime-version": "1.0",
+    "reply_to": [],
+    "subject": "non-ASCII payloads",
+    "to": []
+  }
+}

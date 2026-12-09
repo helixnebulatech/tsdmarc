@@ -505,6 +505,7 @@ const TOP_LEVEL_KEYS: Readonly<Record<string, string>> = {
   filename_safe_subject: 'filenameSafeSubject',
   has_defects: 'hasDefects',
   header_decoding_defects: 'headerDecodingDefects',
+  parser_error_defects: 'parserErrorDefects',
   received_header_defects: 'receivedHeaderDefects',
   reply_to: 'replyTo',
   resource_limit_defects: 'resourceLimitDefects',

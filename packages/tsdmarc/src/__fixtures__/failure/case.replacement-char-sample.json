@@ -26,6 +26,14 @@
       "body": "r�sum�\n",
       "cc": [],
       "date": null,
+      "defects": [
+        {
+          "text/plain": [
+            "PayloadEncodingDefect: part 0, 2 non-ASCII code point(s) are not octets of the wire; shown as 2 \\uXXXX or \\UXXXXXXXX escape(s) (every other code point, surrogates included), as the email package decodes them. Original bytes remain in the MIME part."
+          ]
+        }
+      ],
+      "defects_categories": ["PayloadEncodingDefect"],
       "filename_safe_subject": "caf�",
       "from": {
         "address": "victim@example.com",
@@ -33,7 +41,7 @@
         "domain": "example.com",
         "local": "victim"
       },
-      "has_defects": false,
+      "has_defects": true,
       "headers": {
         "From": [["J�r�me", "victim@example.com"]],
         "Subject": "caf�",

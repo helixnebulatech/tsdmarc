@@ -1,0 +1,229 @@
+{
+  "input": "cases/encoded-word-flaws.eml",
+  "result": {
+    "address_header_defects": [
+      {
+        "candidates": [
+          {
+            "address": "cc@example.com",
+            "display_name": "=?utf-8?q?=0Dline?="
+          }
+        ],
+        "header": "cc",
+        "occurrence": 0,
+        "raw": "=?utf-8?q?=0Dline?= <cc@example.com>",
+        "reason": "control-characters-in-encoded-word",
+        "recovered": true
+      },
+      {
+        "candidates": [
+          {
+            "address": "p@example.com",
+            "display_name": "=?punycode?q?abc?="
+          }
+        ],
+        "header": "cc",
+        "occurrence": 0,
+        "raw": " =?punycode?q?abc?= <p@example.com>",
+        "reason": "invalid-encoded-word",
+        "recovered": true
+      },
+      {
+        "candidates": [
+          {
+            "address": "service@example.com",
+            "display_name": "=?utf-8?q?Pay=50al?="
+          }
+        ],
+        "header": "from",
+        "occurrence": 0,
+        "raw": "\"=?utf-8?q?Pay=50al?=\" <service@example.com>",
+        "reason": "encoded-word-in-quoted-string",
+        "recovered": true
+      },
+      {
+        "candidates": [
+          {
+            "address": "to@example.com",
+            "display_name": "=?utf-8?q?glued?=x"
+          }
+        ],
+        "header": "to",
+        "occurrence": 0,
+        "raw": "=?utf-8?q?glued?=x <to@example.com>",
+        "reason": "undelimited-encoded-word",
+        "recovered": true
+      },
+      {
+        "candidates": [
+          {
+            "address": "c@example.com",
+            "display_name": "=?utf-8?q?a b?="
+          }
+        ],
+        "header": "to",
+        "occurrence": 0,
+        "raw": " =?utf-8?q?a b?= <c@example.com>",
+        "reason": "invalid-encoded-word",
+        "recovered": true
+      }
+    ],
+    "attachments": [],
+    "bcc": [],
+    "body": "body\r\n",
+    "cc": [
+      {
+        "address": "cc@example.com",
+        "display_name": "=?utf-8?q?=0Dline?=",
+        "domain": "example.com",
+        "local": "cc"
+      },
+      {
+        "address": "p@example.com",
+        "display_name": "=?punycode?q?abc?=",
+        "domain": "example.com",
+        "local": "p"
+      }
+    ],
+    "date": "2026-11-30 18:00:00+00:00",
+    "defects": [
+      {
+        "address-headers": [
+          "AddressHeaderDefect: cc[0]: control-characters-in-encoded-word",
+          "AddressHeaderDefect: cc[0]: invalid-encoded-word",
+          "AddressHeaderDefect: from[0]: encoded-word-in-quoted-string",
+          "AddressHeaderDefect: to[0]: undelimited-encoded-word",
+          "AddressHeaderDefect: to[0]: invalid-encoded-word"
+        ]
+      },
+      {
+        "header-decoding": [
+          "HeaderDecodeDefect: part 0, subject[0]: invalid-encoded-word: ValueError; raw='Pay=?utf-8?b?==?=Pal and =?utf-8?q?ctl=07x?= done'"
+        ]
+      },
+      {
+        "header-decoding": [
+          "HeaderDecodeDefect: part 0, subject[0]: undelimited-encoded-word; raw='Pay=?utf-8?b?==?=Pal'"
+        ]
+      },
+      {
+        "header-decoding": [
+          "HeaderDecodeDefect: part 0, x-spaced[0]: invalid-encoded-word; raw='=?utf-8?q?a b?='"
+        ]
+      },
+      {
+        "header-decoding": [
+          "HeaderDecodeDefect: part 0, x-glued[0]: undelimited-encoded-word; raw='name==?utf-8?q?x?=;'"
+        ]
+      },
+      {
+        "header-decoding": [
+          "HeaderDecodeDefect: part 0, x-bad-charset[0]: invalid-encoded-word: invalid-charset-name; raw='=?utf-8é?q?x?= and =?PUNYCODE?q?x?='"
+        ]
+      },
+      {
+        "header-decoding": [
+          "HeaderDecodeDefect: part 0, x-bad-b64[0]: invalid-encoded-word: ValueError; raw='=?utf-8?b?QUJD#?= =?utf-8?b?QUJDR?='"
+        ]
+      }
+    ],
+    "defects_categories": ["AddressHeaderDefect", "HeaderDecodeDefect"],
+    "filename_safe_subject": "Pay=utf-8b===Pal and =utf-8qctl=07x= done",
+    "from": {
+      "address": "service@example.com",
+      "display_name": "=?utf-8?q?Pay=50al?=",
+      "domain": "example.com",
+      "local": "service"
+    },
+    "has_defects": true,
+    "header_decoding_defects": [
+      {
+        "header": "subject",
+        "occurrence": 0,
+        "part": 0,
+        "raw": "Pay=?utf-8?b?==?=Pal and =?utf-8?q?ctl=07x?= done",
+        "reason": "invalid-encoded-word",
+        "recovered": true
+      },
+      {
+        "header": "subject",
+        "occurrence": 0,
+        "part": 0,
+        "raw": "Pay=?utf-8?b?==?=Pal",
+        "reason": "undelimited-encoded-word",
+        "recovered": true
+      },
+      {
+        "header": "x-spaced",
+        "occurrence": 0,
+        "part": 0,
+        "raw": "=?utf-8?q?a b?=",
+        "reason": "invalid-encoded-word",
+        "recovered": true
+      },
+      {
+        "header": "x-glued",
+        "occurrence": 0,
+        "part": 0,
+        "raw": "name==?utf-8?q?x?=;",
+        "reason": "undelimited-encoded-word",
+        "recovered": true
+      },
+      {
+        "header": "x-bad-charset",
+        "occurrence": 0,
+        "part": 0,
+        "raw": "=?utf-8é?q?x?= and =?PUNYCODE?q?x?=",
+        "reason": "invalid-encoded-word",
+        "recovered": true
+      },
+      {
+        "header": "x-bad-b64",
+        "occurrence": 0,
+        "part": 0,
+        "raw": "=?utf-8?b?QUJD#?= =?utf-8?b?QUJDR?=",
+        "reason": "invalid-encoded-word",
+        "recovered": true
+      }
+    ],
+    "headers": {
+      "Cc": [
+        ["=?utf-8?q?=0Dline?=", "cc@example.com"],
+        ["=?punycode?q?abc?=", "p@example.com"]
+      ],
+      "Date": "Mon, 30 Nov 2026 19:00:00 +0100",
+      "From": [["=?utf-8?q?Pay=50al?=", "service@example.com"]],
+      "Subject": "Pay=?utf-8?b?==?=Pal and =?utf-8?q?ctl=07x?= done",
+      "To": [
+        ["=?utf-8?q?glued?=x", "to@example.com"],
+        ["=?utf-8?q?a b?=", "c@example.com"]
+      ],
+      "X-Bad-B64": "=?utf-8?b?QUJD#?= =?utf-8?b?QUJDR?=",
+      "X-Bad-Charset": "=?utf-8é?q?x?= and =?PUNYCODE?q?x?=",
+      "X-Glued": "name=x; y",
+      "X-Spaced": "=?utf-8?q?a b?= tail"
+    },
+    "reply_to": [],
+    "subject": "Pay=?utf-8?b?==?=Pal and =?utf-8?q?ctl=07x?= done",
+    "timezone": "+1.0",
+    "to": [
+      {
+        "address": "to@example.com",
+        "display_name": "=?utf-8?q?glued?=x",
+        "domain": "example.com",
+        "local": "to"
+      },
+      {
+        "address": "c@example.com",
+        "display_name": "=?utf-8?q?a b?=",
+        "domain": "example.com",
+        "local": "c"
+      }
+    ],
+    "to_domains": ["example.com"],
+    "x-bad-b64": "=?utf-8?b?QUJD#?= =?utf-8?b?QUJDR?=",
+    "x-bad-charset": "=?utf-8é?q?x?= and =?PUNYCODE?q?x?=",
+    "x-glued": "name=x; y",
+    "x-spaced": "=?utf-8?q?a b?= tail"
+  }
+}

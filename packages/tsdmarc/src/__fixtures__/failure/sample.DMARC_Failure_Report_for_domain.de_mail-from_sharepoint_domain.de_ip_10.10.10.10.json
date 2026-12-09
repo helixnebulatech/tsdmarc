@@ -21,6 +21,21 @@
     "original_mail_from": "sharepoint@domain.de",
     "original_rcpt_to": "peter.pan@domain.de",
     "parsed_sample": {
+      "address_header_defects": [
+        {
+          "candidates": [
+            {
+              "address": "sharepoint@domain.de",
+              "display_name": "=?utf-8?B?SW50ZXJha3RpdmUgV2V0dGJld2VyYmVyLcOcYmVyc2ljaHQ=?="
+            }
+          ],
+          "header": "from",
+          "occurrence": 0,
+          "raw": "\"=?utf-8?B?SW50ZXJha3RpdmUgV2V0dGJld2VyYmVyLcOcYmVyc2ljaHQ=?=\" <sharepoint@domain.de>",
+          "reason": "encoded-word-in-quoted-string",
+          "recovered": true
+        }
+      ],
       "attachments": [],
       "bcc": [],
       "body": "<html><head><base href='\nwettbewerb' /></head><body><!DOCTYPE HTML PUBLIC \"-//W3C//DTD HTML 3.2//EN\"><HTML><HEAD><META NAME=\"Generator\" CONTENT=\"MS Exchange Server version 08.01.0240.003\"></html>\n",
@@ -28,6 +43,14 @@
       "content-transfer-encoding": "quoted-printable",
       "content-type": "text/html; charset=utf-8",
       "date": "2018-10-01 09:20:27+00:00",
+      "defects": [
+        {
+          "address-headers": [
+            "AddressHeaderDefect: from[0]: encoded-word-in-quoted-string"
+          ]
+        }
+      ],
+      "defects_categories": ["AddressHeaderDefect"],
       "filename_safe_subject": "Subject",
       "from": {
         "address": "sharepoint@domain.de",
@@ -35,7 +58,7 @@
         "domain": "domain.de",
         "local": "sharepoint"
       },
-      "has_defects": false,
+      "has_defects": true,
       "headers": {
         "Content-Transfer-Encoding": "quoted-printable",
         "Content-Type": "text/html; charset=utf-8",

@@ -1,4 +1,4 @@
-// Port of mail-parser 4.9.0 (`mailparser/core.py` and the helpers of
+// Port of mail-parser 4.14.0 (`mailparser/core.py` and the helpers of
 // `mailparser/utils.py` it uses) for `parse_from_string()`.
 //
 // The output mirrors `json.loads(parser.mail_json)` and
@@ -7,27 +7,49 @@
 // datetimes as ISO strings. Python builds `mail` by iterating a `set`, so
 // its key order (and the order of `to_domains` and `defects_categories`)
 // varies between runs; here it is deterministic.
+//
+// Not ported, because parsedmarc never reads them: the MIME tree
+// (`mime_tree`, `structure.py`), `message_as_string`, the sender IP walk
+// (`get_server_ipaddress()`), `write_attachments()`, the bytes, file and
+// Outlook factories, and the flattening fallback of `as_string_safe()`
+// (the generator here never refuses a part parsed from a string).
 
 import { randomInt } from 'node:crypto';
 
 import { PyValueError } from '../../internal/py';
 import { getLogger } from '../../log';
 import { b64encode } from '../py-binascii';
-import {
-  EmbeddedNullError,
-  LookupError,
-  pyDecode,
-  UnicodeEncodeError,
-  UnicodeError,
-} from '../py-codecs';
+import { pyDecode, pyEncode, UnicodeEncodeError } from '../py-codecs';
 import { HeaderParseError, RecursionError } from '../py-email/errors';
 import { boundedAsString } from '../py-email/generator';
 import { decodeHeader } from '../py-email/header';
-import { Message } from '../py-email/message';
-import { messageFromString } from '../py-email/parser';
-import { type AddressPair, type ParamValue, unquote } from '../py-email/utils';
-import { PY_WS_CLASS, pyRepr, pyStrip } from '../py-str';
-import { type AddressDiagnostic, getAddresses } from './addresses';
+import type { Message } from '../py-email/message';
+import { type MaxNesting, messageFromString } from '../py-email/parser';
+import {
+  type AddressPair,
+  collapseRfc2231Value,
+  type ParamValue,
+  unquote,
+} from '../py-email/utils';
+import {
+  PY_WS_CLASS,
+  pyIsSpace,
+  pyLen,
+  pyRepr,
+  pyRStrip,
+  pySliceStart,
+  pyStrip,
+} from '../py-str';
+import {
+  type AddressDiagnostic,
+  type EncodedWordMatch,
+  encodedWordCharset,
+  getAddresses,
+  hasControlCharacters,
+  hasInvalidEncodedText,
+  hasSpacedEncodedText,
+  isDelimited,
+} from './addresses';
 import {
   type DateDiagnostic,
   dateDiagnostics,
@@ -35,12 +57,41 @@ import {
   type UtcDateTime,
   utcIsoformat,
 } from './dates';
-import { MailParserRecursionError } from './exceptions';
+import {
+  MailParserRecursionError,
+  MailParserUnexpectedError,
+} from './exceptions';
+import {
+  backslashReplace,
+  boundedLines,
+  type BoundedText,
+  errorClassName,
+  errorDetail,
+  hasLoneSurrogate,
+  isPassThroughError,
+  isStackOverflow,
+  literalText,
+  PARSER_ERROR_DETAIL_LIMIT,
+  PARSER_ERROR_RAW_LIMIT,
+  type ParserErrorDiagnostic,
+  runUnit,
+} from './guard';
 import {
   type ReceivedDiagnostic,
   type ReceivedHop,
   receivedsParsing,
 } from './received';
+import {
+  checkedCharset,
+  checkedParam,
+  decodedBoundary,
+  InvalidCharsetName,
+  isCharsetError,
+  paramRepr,
+  PunycodeCharset,
+  readParams,
+  RecoveringMessage,
+} from './recovering';
 import { SerializationBudget, SerializationLimitError } from './serialization';
 
 const log = getLogger('mailparser');
@@ -88,6 +139,7 @@ const RESERVED_MAIL_KEYS: ReadonlySet<string> = new Set([
   'date_header_defects',
   'header_decoding_defects',
   'resource_limit_defects',
+  'parser_error_defects',
 ]);
 
 const EPILOGUE_DEFECT = 'StartBoundaryNotFoundDefect';
@@ -97,6 +149,10 @@ const MIME_VIEW_HEADERS: ReadonlySet<string> = new Set([
   'content-disposition',
   'content-id',
   'content-transfer-encoding',
+]);
+const PARAMETER_HEADERS: ReadonlySet<string> = new Set([
+  'content-type',
+  'content-disposition',
 ]);
 
 /** One attachment as mail-parser reports it. */
@@ -138,34 +194,86 @@ const ENCODED_WORD = new RegExp(
   `=\\?([^?${PY_WS_CLASS}]+)\\?([bBqQ])\\?([^?${PY_WS_CLASS}]*)\\?=`,
   'gu',
 );
-const LONE_SURROGATE =
-  /[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/u;
-const LONE_SURROGATES =
-  /[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/gu;
+/** `_SPACED_ENCODED_WORD_RE`: white space allowed in the encoded-text. */
+const SPACED_ENCODED_WORD = new RegExp(
+  `=\\?([^?${PY_WS_CLASS}]+)\\?([bBqQ])\\?([^?]*)\\?=`,
+  'gu',
+);
+// Text kept around a glued encoded word in a diagnostic, per side.
+const GLUE_CONTEXT = 16;
 
-/** `str.encode("utf-8", "backslashreplace").decode("utf-8")`. */
-function backslashReplace(text: string): string {
-  return text.replaceAll(
-    LONE_SURROGATES,
-    char => `\\u${char.charCodeAt(0).toString(16).padStart(4, '0')}`,
+/** `HeaderDiagnostic`: evidence about the encoded words of one value. */
+export interface HeaderDiagnostic {
+  reason: string;
+  raw: string;
+  detail: string;
+  /** The value could not be decoded and stays literal. */
+  failed: boolean;
+}
+
+/**
+ * `_glued_span()`: an encoded word with the text glued to it, at most
+ * {@link GLUE_CONTEXT} code points on each side.
+ */
+function gluedSpan(source: string, start: number, end: number): string {
+  // Two code units per code point at most.
+  const before = [
+    ...source.slice(Math.max(0, start - 2 * GLUE_CONTEXT), start),
+  ];
+  let left = before.length;
+  while (left > Math.max(0, before.length - GLUE_CONTEXT)) {
+    if (pyIsSpace(before[left - 1] ?? ' ')) {
+      break;
+    }
+    left -= 1;
+  }
+  const after = [...source.slice(end, end + 2 * GLUE_CONTEXT)];
+  let right = 0;
+  while (right < Math.min(after.length, GLUE_CONTEXT)) {
+    if (pyIsSpace(after[right] ?? ' ')) {
+      break;
+    }
+    right += 1;
+  }
+  return (
+    before.slice(left).join('') +
+    source.slice(start, end) +
+    after.slice(0, right).join('')
   );
 }
 
 /**
- * Whether `error` is one of Python's `(LookupError, UnicodeError,
- * ValueError)`: an unknown or unusable charset, or undecodable text.
+ * `_encoded_word_flaws()`: encoded words that break RFC 2047 without
+ * stopping decoding, one per reason, in order of finding.
  */
-function isCharsetError(error: unknown): error is Error {
-  return (
-    error instanceof LookupError ||
-    error instanceof UnicodeError ||
-    error instanceof EmbeddedNullError ||
-    error instanceof PyValueError
-  );
+function encodedWordFlaws(source: string): Map<string, string> {
+  const flaws = new Map<string, string>();
+  for (const match of source.matchAll(SPACED_ENCODED_WORD)) {
+    const word = match as unknown as EncodedWordMatch;
+    const end = match.index + match[0].length;
+    if (hasSpacedEncodedText(word)) {
+      if (!flaws.has('invalid-encoded-word')) {
+        flaws.set('invalid-encoded-word', match[0]);
+      }
+    } else if (
+      !flaws.has('undelimited-encoded-word') &&
+      !isDelimited(source, match.index, end, true, true)
+    ) {
+      flaws.set(
+        'undelimited-encoded-word',
+        gluedSpan(source, match.index, end),
+      );
+    }
+  }
+  return flaws;
 }
 
-/** `_header_text_chunks()`: encoded words decoded, literal spans kept. */
-function headerTextChunks(source: string): string {
+/**
+ * `_header_text_chunks()`: encoded words decoded, literal spans kept.
+ * `flaws` receives the first word whose decoded text holds a control
+ * character.
+ */
+function headerTextChunks(source: string, flaws: Map<string, string>): string {
   let output = '';
   let position = 0;
   for (const match of source.matchAll(ENCODED_WORD)) {
@@ -174,47 +282,109 @@ function headerTextChunks(source: string): string {
     if (!position || pyStrip(literal, ' \t\r\n')) {
       output += literal;
     }
+    const word = match as unknown as EncodedWordMatch;
+    if (hasInvalidEncodedText(word)) {
+      throw new PyValueError('invalid base64 payload in encoded word');
+    }
+    checkedCharset(encodedWordCharset(word));
     for (const [data, charset] of decodeHeader(match[0])) {
+      let text: string;
       if (typeof data === 'string') {
-        output += data;
+        text = data;
       } else {
         // RFC 2231 language metadata is not part of the codec name.
         const encoding = (charset || 'utf-8').split('*', 1)[0] ?? '';
-        output += pyDecode(data, encoding);
+        text = pyDecode(data, encoding);
       }
+      if (
+        hasControlCharacters(text) &&
+        !flaws.has('control-characters-in-encoded-word')
+      ) {
+        flaws.set('control-characters-in-encoded-word', match[0]);
+      }
+      output += text;
     }
     position = match.index + match[0].length;
   }
   return output + source.slice(position);
 }
 
+/** `_flaw_diagnostics()`: diagnostics of a value that was decoded. */
+function flawDiagnostics(flaws: Map<string, string>): HeaderDiagnostic[] {
+  return [...flaws].map(([reason, raw]) => ({
+    reason,
+    raw: backslashReplace(raw),
+    detail: `${reason}; raw=${pyRepr(raw)}`,
+    failed: false,
+  }));
+}
+
+/** Whether `error` is one that makes `decode_header_part()` keep the value literal. */
+function isHeaderDecodeError(error: unknown): error is Error {
+  return error instanceof HeaderParseError || isCharsetError(error);
+}
+
 /**
  * mail-parser `decode_header_part()`. A header that can't be decoded
- * (malformed encoded word, unknown charset, undecodable bytes, lone
- * surrogates) is returned whole and literal, and described in `defects`.
+ * (malformed encoded word, ill-formed or unknown charset, undecodable
+ * bytes, lone surrogates) is returned whole and literal; `defects` gets a
+ * diagnostic for it and for each encoded word that breaks RFC 2047 but is
+ * still read.
  */
 export function decodeHeaderPart(
   header: string | null | undefined,
-  defects?: string[],
+  defects?: HeaderDiagnostic[],
 ): string {
   if (!header) {
     return '';
   }
+  let flaws = new Map<string, string>();
   let output: string;
+  const decodedFlaws = new Map<string, string>();
   try {
-    output = portedString(headerTextChunks(surrogateEscapedText(header)));
-    if (LONE_SURROGATE.test(output)) {
+    const source = surrogateEscapedText(header);
+    if (defects !== undefined) {
+      flaws = encodedWordFlaws(source);
+    }
+    output = portedString(headerTextChunks(source, decodedFlaws));
+    if (hasLoneSurrogate(output)) {
       throw new UnicodeEncodeError(
         "'utf-8' codec can't encode character: surrogates not allowed",
       );
     }
   } catch (error) {
-    if (!(error instanceof HeaderParseError || isCharsetError(error))) {
+    if (!isHeaderDecodeError(error)) {
       throw error;
     }
-    defects?.push(`invalid-encoded-word: ${error.name}; raw=${pyRepr(header)}`);
+    if (defects !== undefined) {
+      const reason = 'invalid-encoded-word';
+      let cause = error.name;
+      if (error instanceof PunycodeCharset) {
+        cause = 'punycode-charset';
+      } else if (error instanceof InvalidCharsetName) {
+        cause = 'invalid-charset-name';
+      }
+      // The literal value is the evidence of the failure itself.
+      flaws.delete(reason);
+      defects.push(
+        {
+          reason,
+          raw: backslashReplace(header),
+          detail: `${reason}: ${cause}; raw=${pyRepr(header)}`,
+          failed: true,
+        },
+        ...flawDiagnostics(flaws),
+      );
+    }
     // The whole literal value, never a decoded prefix plus the original.
     return pyStrip(backslashReplace(header));
+  }
+  if (defects !== undefined) {
+    const merged = new Map(flaws);
+    for (const [reason, raw] of decodedFlaws) {
+      merged.set(reason, raw);
+    }
+    defects.push(...flawDiagnostics(merged));
   }
   return pyStrip(output);
 }
@@ -228,7 +398,7 @@ const SURROGATE_ESCAPE_END = 0xdc_ff;
  * Text without lone surrogates is returned as is.
  */
 function surrogateEscapedText(text: string): string {
-  if (!LONE_SURROGATE.test(text)) {
+  if (!hasLoneSurrogate(text)) {
     return text;
   }
   const bytes: number[] = [];
@@ -250,18 +420,6 @@ function surrogateEscapedText(text: string): string {
 /** `email.utils.unquote()` of a parameter, or its RFC 2231 text. */
 function paramText(value: ParamValue): string {
   return typeof value === 'string' ? value : unquote(value[2]);
-}
-
-/** Python's `repr()` of a parameter value: a str or a 3-tuple. */
-function paramRepr(value: ParamValue | undefined): string {
-  if (value === undefined) {
-    return 'None';
-  }
-  if (typeof value === 'string') {
-    return pyRepr(value);
-  }
-  const items = value.map(item => (item === null ? 'None' : pyRepr(item)));
-  return `(${items.join(', ')})`;
 }
 
 /**
@@ -301,24 +459,92 @@ export function mimeCharset(
     if (!isCharsetError(error)) {
       throw error;
     }
-    if (defects !== undefined) {
-      defects.push(
-        `invalid-charset-parameter: raw=${paramRepr(part.getParam('charset'))}`,
-      );
-    }
+    defects?.push(
+      `invalid-charset-parameter: raw=${paramRepr(part.getParam('charset'))}`,
+    );
     return failobj;
   }
 }
 
-/** `find_between()`, including its `AttributeError` on `None`. */
-function findBetween(
-  text: string | null,
-  first: string,
-  last: string,
-): string | null {
-  if (text === null) {
-    throw new TypeError("'NoneType' object has no attribute 'index'");
+// RFC 2046 section 5.1.1: DIGIT, ALPHA, ' ( ) + _ , - . / : = ? and space.
+const BOUNDARY_NOT_BCHARS = /[^0-9A-Za-z'()+_,\-./:=? ]/u;
+const BOUNDARY_MAX_LENGTH = 70;
+const NON_ASCII = /[^\0-\u007f]/u;
+
+/** `_boundary_violations()`: how a boundary breaks RFC 2046's grammar. */
+function boundaryViolations(declared: string): string[] {
+  const violations: string[] = [];
+  if (BOUNDARY_NOT_BCHARS.test(declared)) {
+    violations.push('characters outside RFC 2046 bchars');
   }
+  if (pyLen(pyRStrip(declared)) > BOUNDARY_MAX_LENGTH) {
+    violations.push('longer than 70 characters');
+  }
+  if (declared.endsWith(' ')) {
+    violations.push('trailing space');
+  }
+  return violations;
+}
+
+/** `_declared_boundary()`: the boundary as declared, trailing space kept. */
+function declaredBoundary(part: Message, boundary: string): string {
+  const declared = part.getParam('boundary');
+  if (declared === undefined || typeof declared === 'string') {
+    return declared ?? boundary;
+  }
+  try {
+    checkedParam(declared);
+    return collapseRfc2231Value(declared);
+  } catch (error) {
+    if (!isCharsetError(error)) {
+      throw error;
+    }
+    return boundary;
+  }
+}
+
+/**
+ * `mime_boundary()`: a multipart boundary as text that is safe to
+ * serialize, with a defect for one that is missing (on a container), empty,
+ * outside RFC 2046's grammar, or decodes to lone surrogates.
+ */
+export function mimeBoundary(
+  part: Message,
+  defects?: string[],
+  container = false,
+): string | undefined {
+  const boundary = decodedBoundary(part, defects);
+  if (boundary === undefined && container) {
+    // RFC 2046 section 5.1.1: a multipart has a boundary parameter.
+    defects?.push('invalid-boundary-parameter: missing');
+  } else if (boundary === '') {
+    // RFC 2046 section 5.1.1: a boundary is 1 to 70 characters.
+    defects?.push(
+      `invalid-boundary-parameter: empty; raw=${paramRepr(part.getParam('boundary'))}`,
+    );
+  } else if (boundary && defects !== undefined) {
+    const declared = declaredBoundary(part, boundary);
+    const violations = boundaryViolations(declared);
+    if (violations.length > 0) {
+      // One defect that names every rule: the declared value is
+      // attacker-sized and is quoted once, not once per rule.
+      defects.push(
+        `invalid-boundary-parameter: ${violations.join(', ')}; raw=${pyRepr(declared)}`,
+      );
+    }
+  }
+  if (boundary === undefined || !NON_ASCII.test(boundary)) {
+    return boundary;
+  }
+  const escaped = backslashReplace(boundary);
+  if (escaped !== boundary) {
+    defects?.push(`invalid-boundary-parameter: decoded=${pyRepr(escaped)}`);
+  }
+  return escaped;
+}
+
+/** `find_between()`: the stripped text between two tokens, or `null`. */
+function findBetween(text: string, first: string, last: string): string | null {
   const firstIndex = text.indexOf(first);
   if (firstIndex === -1) {
     return null;
@@ -376,11 +602,10 @@ function splitext(filename: string): [string, string] {
 function splitAttachmentExtension(filename: string): [string, string] {
   const lower = filename.toLowerCase();
   for (const extension of COMPOUND_EXTENSIONS) {
-    if (lower.endsWith(extension) && filename.length > extension.length) {
-      return [
-        filename.slice(0, -extension.length),
-        filename.slice(-extension.length),
-      ];
+    const root = filename.slice(0, -extension.length);
+    // A root of dots is no name ("..tar.gz").
+    if (lower.endsWith(extension) && pyStrip(root, '.')) {
+      return [root, filename.slice(-extension.length)];
     }
   }
   return splitext(filename);
@@ -423,23 +648,217 @@ export function safeAttachmentFilename(filename: string): string | null {
   );
 }
 
-/** `mime_header_view()`: a header-only view of the MIME metadata. */
-function mimeHeaderView(part: Message): Message {
-  const view = new Message();
+const SURROGATE_CHARS = /[\ud800-\udfff]/gu;
+
+/**
+ * `mime_header_view()`: a header-only view of the MIME metadata, with
+ * descriptions of invalid UTF-8 values and malformed parameter lists.
+ */
+function mimeHeaderView(part: Message): [Message, string[]] {
+  const view = new RecoveringMessage();
   view.setDefaultType(part.getDefaultType());
-  for (const [name, value] of part.rawItems()) {
-    if (MIME_VIEW_HEADERS.has(name.toLowerCase())) {
-      view.set(name, value);
+  const defects: string[] = [];
+  const occurrences = new Map<string, number>();
+  for (const [name, raw] of part.rawItems()) {
+    const header = name.toLowerCase();
+    if (!MIME_VIEW_HEADERS.has(header)) {
+      continue;
+    }
+    const occurrence = occurrences.get(header) ?? 0;
+    occurrences.set(header, occurrence + 1);
+    let value = raw;
+    let evidence: string | null = null;
+    if (hasLoneSurrogate(value)) {
+      let octets: Uint8Array | null = null;
+      try {
+        octets = pyEncode(value, 'utf-8', 'surrogateescape');
+      } catch {
+        // A direct string caller can supply non-octet surrogates.
+        evidence = backslashReplace(value);
+        value = value.replace(SURROGATE_CHARS, '�');
+      }
+      if (octets !== null) {
+        try {
+          value = pyDecode(octets, 'utf-8');
+        } catch {
+          evidence = pyDecode(octets, 'ascii', 'backslashreplace');
+          value = pyDecode(octets, 'utf-8', 'replace');
+        }
+      }
+    }
+    if (evidence !== null) {
+      defects.push(
+        `${header}[${occurrence}]: invalid UTF-8; raw=${pyRepr(evidence)}`,
+      );
+    }
+    view.set(name, value);
+    if (occurrence || !PARAMETER_HEADERS.has(header)) {
+      continue;
+    }
+    if (readParams(value).malformed) {
+      defects.push(
+        `${header}[0]: invalid-parameter-continuation; raw=${pyRepr(value)}`,
+      );
     }
   }
-  return view;
+  return [view, defects];
+}
+
+/**
+ * `_walk_with_parents()`: every part with the index of its enclosing part,
+ * in `walk()` order, without recursion.
+ * @yields {[Message, number | null]} Each part and its parent's index.
+ */
+function* walkWithParents(
+  message: Message,
+): Generator<[Message, number | null]> {
+  yield [message, null];
+  let index = 0;
+  const pending: [Message[], number, number][] = [];
+  if (Array.isArray(message.payload)) {
+    pending.push([message.payload, 0, 0]);
+  }
+  for (let top = pending.at(-1); top !== undefined; top = pending.at(-1)) {
+    const child = top[0][top[1]];
+    if (child === undefined) {
+      pending.pop();
+      continue;
+    }
+    top[1] += 1;
+    index += 1;
+    yield [child, top[2]];
+    if (Array.isArray(child.payload)) {
+      pending.push([child.payload, 0, index]);
+    }
+  }
+}
+
+/**
+ * `_EnclosingBoundaries`: the boundaries of the parts that enclose the part
+ * being walked, to find a delimiter that ends an enclosing part (RFC 2046
+ * section 5.1.1).
+ */
+class EnclosingBoundaries {
+  private readonly open: [number, string | undefined][] = [];
+  private readonly byBoundary = new Map<string, number[]>();
+
+  enter(
+    index: number,
+    parent: number | null,
+    boundary: string | undefined,
+  ): number | null {
+    for (
+      let top = this.open.at(-1);
+      top !== undefined && top[0] !== parent;
+      top = this.open.at(-1)
+    ) {
+      this.open.pop();
+      this.leave(top[1]);
+    }
+    const clashes: number[] = [];
+    if (boundary !== undefined) {
+      const candidates = [boundary, `${boundary}--`];
+      if (boundary.endsWith('--')) {
+        candidates.push(boundary.slice(0, -2));
+      }
+      for (const candidate of candidates) {
+        const last = this.byBoundary.get(candidate)?.at(-1);
+        if (last !== undefined) {
+          clashes.push(last);
+        }
+      }
+    }
+    this.open.push([index, boundary]);
+    if (boundary !== undefined) {
+      const indices = this.byBoundary.get(boundary) ?? [];
+      indices.push(index);
+      this.byBoundary.set(boundary, indices);
+    }
+    return clashes.length > 0 ? Math.max(...clashes) : null;
+  }
+
+  private leave(boundary: string | undefined): void {
+    if (boundary === undefined) {
+      return;
+    }
+    const indices = this.byBoundary.get(boundary) ?? [];
+    indices.pop();
+    if (indices.length === 0) {
+      this.byBoundary.delete(boundary);
+    }
+  }
+}
+
+// A line break that no white space follows: it would end a header.
+const BARE_BREAK = /\r\n(?![ \t])|\r(?![\n \t])|\n(?![ \t])/u;
+const REGEX_SPECIAL = /[.*+?^${}()|[\]\\]/gu;
+
+/** `_declared_content_type()`: the first Content-Type as written. */
+function declaredContentType(part: Message): string {
+  return (
+    part
+      .rawItems()
+      .find(([name]) => name.toLowerCase() === 'content-type')?.[1] ?? ''
+  );
+}
+
+// Each line of `_declared_headers()`.
+const DECLARED_LINE_LIMIT = Math.floor((PARSER_ERROR_RAW_LIMIT - 1) / 2);
+
+/** `_declared_headers()`: the evidence a failed part keeps. */
+function declaredHeaders(part: Message): BoundedText {
+  const found = new Map<string, string>();
+  for (const [name, value] of part.rawItems()) {
+    const key = name.toLowerCase();
+    if (!found.has(key)) {
+      found.set(key, value);
+    }
+  }
+  const lines: string[] = [];
+  const contentType = found.get('content-type');
+  if (contentType !== undefined) {
+    lines.push(contentType);
+  }
+  const disposition = found.get('content-disposition');
+  if (disposition !== undefined) {
+    lines.push(`Content-Disposition: ${disposition}`);
+  }
+  return boundedLines(lines, DECLARED_LINE_LIMIT);
+}
+
+/** `_unexpected_error()`: the error for an unexpected exception. */
+function unexpectedError(
+  error: unknown,
+  stage: string,
+): MailParserUnexpectedError {
+  const name = errorClassName(error);
+  log.error(`Unexpected ${name} in ${stage}`, { error });
+  const detail = literalText(
+    pySliceStart(errorDetail(error), PARSER_ERROR_DETAIL_LIMIT),
+  );
+  return new MailParserUnexpectedError(
+    `Unexpected ${name} in ${stage}: ${detail}`,
+    { cause: error },
+  );
+}
+
+/** `_unexpected_errors_guarded`: keep a failure inside `MailParserError`. */
+function guarded<T>(stage: string, body: () => T): T {
+  try {
+    return body();
+  } catch (error) {
+    if (isPassThroughError(error)) {
+      throw error;
+    }
+    throw unexpectedError(error, stage);
+  }
 }
 
 type DefectEntry = Record<string, string[]>;
 
 /** One `header_decoding_defects` entry. */
 export interface HeaderDecodingDiagnostic {
-  reason: 'invalid-encoded-word';
+  reason: string;
   raw: string;
   header: string;
   occurrence: number;
@@ -455,12 +874,55 @@ export interface ResourceLimitDiagnostic {
   recovered: false;
 }
 
+/** What `parse()` keeps of one MIME part (`_PartRecord`). */
+interface PartRecord {
+  part: Message;
+  parent: number | null;
+  failed: boolean;
+}
+
 /**
- * Nesting levels `mailparser.parse_from_string()` parses when called from a
- * module's top level: its four extra frames leave 983 of CPython's default
- * recursion limit for the parser (measured with Python 3.14).
+ * The nesting `mailparser.parse_from_string()` parses when called from a
+ * module's top level, with CPython's default recursion limit: 981 levels,
+ * 979 for a multipart, whose `RecoveringMessage.get_boundary()` reads the
+ * boundary two frames deeper than `_new_message()` reads a content type
+ * (measured with Python 3.14 and mail-parser 4.14.0).
  */
-export const MAIL_PARSER_MAX_NESTING = 983;
+export const MAIL_PARSER_MAX_NESTING: MaxNesting = {
+  parts: 981,
+  multiparts: 979,
+};
+
+/**
+ * The nesting of a part `_recover_part()` parses from the root's epilogue:
+ * `parse()` → `_recover_part()` → `message_from_string()` starts six frames
+ * deeper than the parse of the message.
+ */
+export const EPILOGUE_MAX_NESTING: MaxNesting = {
+  parts: 975,
+  multiparts: 973,
+};
+
+/**
+ * The nesting of the sub-parts `_recover_close_clashes()` reads from an
+ * ancestor's epilogue, one frame deeper still.
+ */
+export const CLOSE_CLASH_MAX_NESTING: MaxNesting = {
+  parts: 974,
+  multiparts: 972,
+};
+
+const NESTING_MESSAGE =
+  'Message nesting too deep to parse (possible malicious multipart structure)';
+
+function newPart(): Message {
+  return new RecoveringMessage();
+}
+
+/** Whether `error` is Python's `RecursionError`, or the engine's. */
+function isRecursion(error: unknown): boolean {
+  return error instanceof RecursionError || isStackOverflow(error);
+}
 
 /** Port of mail-parser's `MailParser`, built with `parse_from_string()`. */
 export class MailParser {
@@ -477,89 +939,82 @@ export class MailParser {
   readonly dateHeaderDefects: DateDiagnostic[] = [];
   readonly headerDecodingDefects: HeaderDecodingDiagnostic[] = [];
   readonly resourceLimitDefects: ResourceLimitDiagnostic[] = [];
+  readonly parserErrorDefects: ParserErrorDiagnostic[] = [];
   readonly received: ReceivedHop[];
   readonly date: UtcDateTime | null = null;
   readonly timezone: string | 0 = 0;
-  private readonly headerIndex = new Map<string, string[]>();
   private readonly addressHeaders = new Map<string, AddressPair[]>();
   // `_decoded_headers`: the decoded values of the message's own headers.
   private readonly decodedHeaders = new Map<string, string[]>();
+  private readonly records: PartRecord[] = [];
+  private structuralParts = 0;
+  private readonly listedSubparts = new Set<number>();
   private readonly mailObject: Record<string, unknown>;
+  private readonly recordParserError = (
+    defect: ParserErrorDiagnostic,
+  ): void => {
+    this.parserErrorDefects.push(defect);
+    this.hasDefects = true;
+    this.defectsCategories.add('ParserErrorDefect');
+    let where: string;
+    if (defect.part === null) {
+      where = `${defect.header ?? 'None'}[${defect.occurrence ?? 'None'}]`;
+    } else {
+      where = `part ${defect.part}`;
+      if (defect.header !== null) {
+        where += `, ${defect.header}[${defect.occurrence ?? 'None'}]`;
+      }
+    }
+    this.defects.push({
+      'parser-errors': [
+        `ParserErrorDefect: ${defect.unit} ${where}: ${defect.exception}`,
+      ],
+    });
+  };
 
   /**
    * `mailparser.parse_from_string(text)`. A message nested deeper than
-   * {@link MAIL_PARSER_MAX_NESTING} levels throws
-   * {@link MailParserRecursionError}, as `_parse_guarded()` turns Python's
-   * `RecursionError` into it. Like mail-parser, it doesn't limit the
-   * message's structure: check it first (`checkMessageLimits()`), as
-   * parsedmarc does.
+   * {@link MAIL_PARSER_MAX_NESTING} allows throws
+   * {@link MailParserRecursionError}, and any other unexpected error
+   * {@link MailParserUnexpectedError}, as `_parse_guarded()` does. Like
+   * mail-parser, it doesn't limit the message's structure: check it first
+   * (`checkMessageLimits()`), as parsedmarc does.
    */
   static fromString(text: string): MailParser {
+    let message: Message;
     try {
-      return new MailParser(messageFromString(text, MAIL_PARSER_MAX_NESTING));
+      message = messageFromString(text, MAIL_PARSER_MAX_NESTING, null, newPart);
     } catch (error) {
-      if (!(error instanceof RecursionError)) {
-        throw error;
-      }
-      throw new MailParserRecursionError(
-        'Message nesting too deep to parse (possible malicious multipart structure)',
-        { cause: error },
-      );
+      throw MailParser.parseError(error, 'parsing');
     }
+    try {
+      return new MailParser(message);
+    } catch (error) {
+      throw MailParser.parseError(error, 'parsing');
+    }
+  }
+
+  private static parseError(error: unknown, stage: string): unknown {
+    if (isRecursion(error)) {
+      return new MailParserRecursionError(NESTING_MESSAGE, { cause: error });
+    }
+    if (isPassThroughError(error)) {
+      return error;
+    }
+    return unexpectedError(error, stage);
   }
 
   constructor(message: Message) {
     this.message = message;
-    for (const [name, value] of message.items()) {
-      const key = name.toLowerCase();
-      const list = this.headerIndex.get(key) ?? [];
-      list.push(value);
-      this.headerIndex.set(key, list);
+    // `parse()`: its unexpected errors become MailParserUnexpectedError
+    // ("in parse"), its recursion MailParserRecursionError.
+    try {
+      this.received = this.reset();
+      this.parse();
+      this.mailObject = this.makeMail();
+    } catch (error) {
+      throw MailParser.parseError(error, 'parse');
     }
-    this.collectAddressHeaders();
-    const occurrences = new Map<string, number>();
-    for (const [name, raw] of message.rawItems()) {
-      const header = name.toLowerCase();
-      if (header !== 'date' && header !== 'resent-date') {
-        continue;
-      }
-      const occurrence = occurrences.get(header) ?? 0;
-      occurrences.set(header, occurrence + 1);
-      const result = parseMailDate(raw);
-      if (header === 'date' && occurrence === 0) {
-        this.date = result.value;
-        this.timezone = result.timezone;
-      }
-      this.dateHeaderDefects.push(
-        ...dateDiagnostics(result, raw, header, occurrence),
-      );
-    }
-    this.received = receivedsParsing(
-      message
-        .rawItems()
-        .filter(([name]) => name.toLowerCase() === 'received')
-        .map(([, value]) => value),
-      this.receivedHeaderDefects,
-      this.dateHeaderDefects,
-    );
-    if (this.receivedHeaderDefects.length > 0) {
-      this.flagDefect('ReceivedHeaderDefect', {
-        'received-headers': this.receivedHeaderDefects.map(
-          defect =>
-            `ReceivedHeaderDefect: received[${defect.occurrence}]: ${defect.reason}`,
-        ),
-      });
-    }
-    if (this.dateHeaderDefects.length > 0) {
-      this.flagDefect('DateHeaderDefect', {
-        'date-headers': this.dateHeaderDefects.map(
-          defect =>
-            `DateHeaderDefect: ${defect.header}[${defect.occurrence}]: ${defect.reason}`,
-        ),
-      });
-    }
-    this.parseParts();
-    this.mailObject = this.makeMail();
   }
 
   private flagDefect(category: string, entry: DefectEntry): void {
@@ -568,13 +1023,34 @@ export class MailParser {
     this.defects.push(entry);
   }
 
-  private collectAddressHeaders(): void {
+  /** `_reset()`: the address, Date and Received headers of the message. */
+  private reset(): ReceivedHop[] {
+    const rawValues = new Map<string, string[]>();
+    for (const [name, raw] of this.message.rawItems()) {
+      const header = name.toLowerCase();
+      if (ADDRESS_HEADER_SET.has(header)) {
+        const list = rawValues.get(header) ?? [];
+        list.push(raw);
+        rawValues.set(header, list);
+      }
+    }
     for (const header of ADDRESSES_HEADERS) {
       for (const [occurrence, value] of (
-        this.headerIndex.get(header) ?? []
+        rawValues.get(header) ?? []
       ).entries()) {
-        const diagnostics: AddressDiagnostic[] = [];
-        const addresses = getAddresses(value, diagnostics, true);
+        let diagnostics: AddressDiagnostic[] = [];
+        let addresses: AddressPair[] = [];
+        const failed = runUnit(
+          'address-header',
+          this.recordParserError,
+          { header, occurrence, raw: value },
+          () => {
+            addresses = getAddresses(value, diagnostics, true);
+          },
+        );
+        if (failed) {
+          diagnostics = [];
+        }
         if (occurrence === 0) {
           this.addressHeaders.set(header, addresses);
         }
@@ -593,6 +1069,55 @@ export class MailParser {
         ),
       });
     }
+    const occurrences = new Map<string, number>();
+    for (const [name, raw] of this.message.rawItems()) {
+      const header = name.toLowerCase();
+      if (header !== 'date' && header !== 'resent-date') {
+        continue;
+      }
+      const occurrence = occurrences.get(header) ?? 0;
+      occurrences.set(header, occurrence + 1);
+      runUnit(
+        'date-header',
+        this.recordParserError,
+        { header, occurrence, raw },
+        () => {
+          const result = parseMailDate(raw);
+          const diagnostics = dateDiagnostics(result, raw, header, occurrence);
+          if (header === 'date' && occurrence === 0) {
+            (this as { date: UtcDateTime | null }).date = result.value;
+            (this as { timezone: string | 0 }).timezone = result.timezone;
+          }
+          this.dateHeaderDefects.push(...diagnostics);
+        },
+      );
+    }
+    const received = receivedsParsing(
+      this.message
+        .rawItems()
+        .filter(([name]) => name.toLowerCase() === 'received')
+        .map(([, value]) => value),
+      this.receivedHeaderDefects,
+      this.dateHeaderDefects,
+      this.recordParserError,
+    );
+    if (this.receivedHeaderDefects.length > 0) {
+      this.flagDefect('ReceivedHeaderDefect', {
+        'received-headers': this.receivedHeaderDefects.map(
+          defect =>
+            `ReceivedHeaderDefect: received[${defect.occurrence}]: ${defect.reason}`,
+        ),
+      });
+    }
+    if (this.dateHeaderDefects.length > 0) {
+      this.flagDefect('DateHeaderDefect', {
+        'date-headers': this.dateHeaderDefects.map(
+          defect =>
+            `DateHeaderDefect: ${defect.header}[${defect.occurrence}]: ${defect.reason}`,
+        ),
+      });
+    }
+    return received;
   }
 
   /** `_header_value()`: a header by its exact name off the wire. */
@@ -623,17 +1148,41 @@ export class MailParser {
       if (ADDRESS_HEADER_SET.has(header)) {
         continue;
       }
-      const diagnostics: string[] = [];
-      const decoded = decodeHeaderPart(value, diagnostics);
+      let diagnostics: HeaderDiagnostic[] = [];
+      let decoded = '';
+      const failed = runUnit(
+        'header-decoding',
+        this.recordParserError,
+        { header, occurrence, part: partIndex, raw: value },
+        () => {
+          let source = value;
+          if (header === 'subject') {
+            // RFC 5322 2.2.3, plus LF-only local message copies. Before
+            // decoding: encoded newlines are not wire folds.
+            source = value.replace(SUBJECT_FOLD, '');
+          }
+          decoded = decodeHeaderPart(source, diagnostics);
+          if (source !== value && diagnostics.some(d => d.failed)) {
+            // Failed decoding retains the complete original evidence.
+            diagnostics = [];
+            decoded = decodeHeaderPart(value, diagnostics);
+          }
+        },
+      );
+      if (failed) {
+        // The value as written, never a decoded prefix.
+        diagnostics = [];
+        decoded = pyStrip(literalText(value));
+      }
       if (partIndex === 0) {
         const list = this.decodedHeaders.get(header) ?? [];
         list.push(decoded);
         this.decodedHeaders.set(header, list);
       }
-      for (const detail of diagnostics) {
+      for (const diagnostic of diagnostics) {
         this.headerDecodingDefects.push({
-          reason: 'invalid-encoded-word',
-          raw: backslashReplace(value),
+          reason: diagnostic.reason,
+          raw: diagnostic.raw,
           header,
           occurrence,
           part: partIndex,
@@ -641,7 +1190,7 @@ export class MailParser {
         });
         this.flagDefect('HeaderDecodeDefect', {
           'header-decoding': [
-            `HeaderDecodeDefect: part ${partIndex}, ${header}[${occurrence}]: ${detail}`,
+            `HeaderDecodeDefect: part ${partIndex}, ${header}[${occurrence}]: ${diagnostic.detail}`,
           ],
         });
       }
@@ -671,74 +1220,402 @@ export class MailParser {
     }
     if (messages.length > 0) {
       this.hasDefects = true;
-      this.defects.push({ [contentType]: messages });
+      this.defects.push({ [literalText(contentType)]: messages });
     }
   }
 
-  private parseParts(): void {
+  /** `_record_payload_defect()`. */
+  private recordPayloadDefect(
+    contentType: string,
+    partIndex: number,
+    subject: string,
+    shown: string,
+  ): void {
+    this.flagDefect('PayloadEncodingDefect', {
+      [literalText(contentType)]: [
+        `PayloadEncodingDefect: part ${partIndex}, ${subject}; shown as ${shown}. Original bytes remain in the MIME part.`,
+      ],
+    });
+  }
+
+  /**
+   * `_check_wire_surrogates()`: a text payload the email package rewrites
+   * to decode it (`raw-unicode-escape` for every character that is not
+   * ASCII or an escaped octet) is reported.
+   */
+  private checkWireSurrogates(
+    part: Message,
+    contentType: string,
+    partIndex: number,
+  ): void {
+    const text = part.payload;
+    if (typeof text !== 'string') {
+      return;
+    }
+    let total = 0;
+    let octets = 0;
+    let refused = false;
+    for (let index = 0; index < text.length; index += 1) {
+      const code = text.charCodeAt(index);
+      if (code < 0x80) {
+        continue;
+      }
+      if (code >= 0xd8_00 && code <= 0xdb_ff) {
+        const next = text.charCodeAt(index + 1);
+        if (next >= 0xdc_00 && next <= 0xdf_ff) {
+          index += 1;
+          refused = true;
+          total += 1;
+          continue;
+        }
+      }
+      total += 1;
+      if (code <= 0xff) {
+        octets += 1;
+        refused = true;
+      } else if (code < SURROGATE_ESCAPE_START || code > SURROGATE_ESCAPE_END) {
+        refused = true;
+      }
+    }
+    if (!refused) {
+      return;
+    }
+    const kinds: [number, string][] = [
+      [octets, 'Latin-1 octet(s) (U+0080..U+00FF)'],
+      [
+        total - octets,
+        String.raw`\uXXXX or \UXXXXXXXX escape(s) (every other code point, surrogates included)`,
+      ],
+    ];
+    const shown = kinds
+      .filter(([count]) => count)
+      .map(([count, kind]) => `${count} ${kind}`)
+      .join(' and ');
+    this.recordPayloadDefect(
+      contentType,
+      partIndex,
+      `${total} non-ASCII code point(s) are not octets of the wire`,
+      `${shown}, as the email package decodes them`,
+    );
+  }
+
+  /**
+   * `_utf8_payload()`: an attachment payload that encodes as UTF-8, and
+   * whether it is base64 text.
+   */
+  private utf8Payload(
+    payload: string,
+    contentType: string,
+    partIndex: number,
+    binary: boolean,
+  ): [string, boolean] {
+    if (!hasLoneSurrogate(payload)) {
+      return [payload, binary];
+    }
+    const count = payload.match(SURROGATE_CHARS)?.length ?? 0;
+    let shown: string;
+    let output = payload;
+    let isBinary = binary;
+    if (binary) {
+      output = payload.replace(SURROGATE_CHARS, '�');
+      shown = 'U+FFFD, outside the base64 alphabet';
+    } else {
+      let octets: Uint8Array | null = null;
+      try {
+        octets = pyEncode(payload, 'utf-8', 'surrogateescape');
+      } catch {
+        output = literalText(payload);
+        shown = 'an escape or the UTF-8 text of their octets';
+      }
+      if (octets === null) {
+        shown = 'an escape or the UTF-8 text of their octets';
+      } else {
+        output = b64encode(octets);
+        isBinary = true;
+        shown = 'the base64 of their octets, as a binary attachment';
+      }
+    }
+    this.recordPayloadDefect(
+      contentType,
+      partIndex,
+      `${count} surrogate code point(s) are not UTF-8`,
+      shown,
+    );
+    return [output, isBinary];
+  }
+
+  /** `parse()`: walk the parts, recover the epilogue, read each part. */
+  private parse(): void {
     const parts: [Message, boolean][] = [];
     const serializationParts: Message[] = [];
     const attachmentDescendants = new Set<Message>();
-    for (const part of this.message.walk()) {
-      this.appendDefects(part, part.getContentType());
+    for (const [part, parent] of walkWithParents(this.message)) {
+      const index = parts.length;
+      const record: PartRecord = { part, parent, failed: false };
       const inside = attachmentDescendants.has(part);
       parts.push([part, inside]);
+      this.records.push(record);
       serializationParts.push(part);
-      if (part.isMultipart()) {
-        const disposition = part.getContentDisposition();
-        const blocksInline =
-          (disposition !== undefined && disposition !== 'inline') ||
-          (disposition !== 'inline' && Boolean(mimeFilename(part)));
-        if (inside || blocksInline) {
-          const payload = part.getPayload();
-          for (const child of Array.isArray(payload) ? payload : []) {
-            attachmentDescendants.add(child);
+      record.failed = runUnit(
+        'mime-part',
+        this.recordParserError,
+        { part: index, raw: declaredHeaders(part) },
+        () => {
+          this.appendDefects(part, part.getContentType());
+          if (part.isMultipart()) {
+            const disposition = part.getContentDisposition();
+            // RFC 2183 section 2.9 applies disposition to the entire
+            // container.
+            const blocksInline =
+              (disposition !== undefined && disposition !== 'inline') ||
+              (disposition !== 'inline' && Boolean(mimeFilename(part)));
+            if (inside || blocksInline) {
+              addChildren(attachmentDescendants, part);
+            }
           }
-        }
-      }
-    }
-    if (this.defectsCategories.has(EPILOGUE_DEFECT)) {
-      const boundary = this.message.getBoundary();
-      if (boundary === undefined) {
-        throw new TypeError('can only concatenate str (not "NoneType") to str');
-      }
-      const epilogue = findBetween(
-        this.message.epilogue,
-        `--${boundary}`,
-        `--${boundary}--`,
+        },
       );
-      if (epilogue !== null) {
-        try {
-          const part = messageFromString(epilogue, MAIL_PARSER_MAX_NESTING);
-          // Recovered epilogues lack reliable nesting context.
-          parts.push([part, true]);
-          serializationParts.push(...part.walk());
-        } catch {
-          log.error('Failed to get epilogue part. Check raw mail.');
-        }
+      if (record.failed && part.isMultipart()) {
+        // Its disposition is unknown: fail closed.
+        addChildren(attachmentDescendants, part);
       }
     }
+    this.structuralParts = parts.length;
+
+    // The walk of enclosing boundaries runs before the recovery, which
+    // needs the clashes: recovered parts are no entries of it.
+    const enclosing = new EnclosingBoundaries();
+    const clashes = parts.map(([part], index) =>
+      this.enterEnclosing(index, part, enclosing),
+    );
+
+    if (this.defectsCategories.has(EPILOGUE_DEFECT)) {
+      // Only the root's epilogue is searched; the defect may sit on a
+      // nested part while the root has no boundary or no epilogue.
+      const recovered = this.recoverCloseClashes(
+        parts,
+        clashes,
+        serializationParts,
+      );
+      const boundary = this.message.getBoundary();
+      const rootEpilogue = this.message.epilogue;
+      let epilogue: string | null = null;
+      if (
+        boundary !== undefined &&
+        rootEpilogue !== null &&
+        !recovered.has(0)
+      ) {
+        epilogue = findBetween(
+          rootEpilogue,
+          `--${boundary}`,
+          `--${boundary}--`,
+        );
+      }
+      if (epilogue !== null) {
+        // Recovered epilogues lack reliable nesting context.
+        this.recoverPart(
+          parts,
+          serializationParts,
+          epilogue,
+          [0, 0],
+          epilogue,
+          EPILOGUE_MAX_NESTING,
+        );
+      }
+    }
+
     const budget = new SerializationBudget(serializationParts);
     for (const [index, [part, inside]] of parts.entries()) {
-      this.parsePart(part, inside, index, budget);
+      const record = this.records[index] as PartRecord;
+      if (record.failed) {
+        continue;
+      }
+      const outputs = [
+        this.attachments,
+        this.textPlain,
+        this.textHtml,
+        this.textNotManaged,
+      ] as unknown[][];
+      const sizes = outputs.map(output => output.length);
+      const clash = clashes[index] ?? null;
+      const failed = runUnit(
+        'mime-part',
+        this.recordParserError,
+        { part: index, raw: declaredHeaders(part) },
+        () => {
+          this.parsePart(index, part, inside, budget, clash);
+        },
+      );
+      if (failed) {
+        // The part contributes no attachment and no text.
+        for (const [position, output] of outputs.entries()) {
+          output.length = sizes[position] ?? output.length;
+        }
+        record.failed = true;
+      }
     }
   }
 
+  /**
+   * `_recover_part()`: parse a part hidden in an epilogue and add it to the
+   * walk; a failure is a defect of the part that owns the epilogue.
+   */
+  private recoverPart(
+    parts: [Message, boolean][],
+    serializationParts: Message[],
+    text: string,
+    [owner, parent]: readonly [owner: number, parent: number],
+    raw: string,
+    nesting: MaxNesting,
+    listed = false,
+  ): void {
+    runUnit(
+      'epilogue-recovery',
+      this.recordParserError,
+      { part: owner, raw },
+      () => {
+        const part = messageFromString(text, nesting, null, newPart);
+        const nodes = [...walkWithParents(part)];
+        const first = parts.length;
+        const entries = listed ? nodes : nodes.slice(0, 1);
+        for (const [sub, above] of entries) {
+          parts.push([sub, true]);
+          this.records.push({
+            part: sub,
+            parent: above === null ? parent : first + above,
+            failed: false,
+          });
+        }
+        for (const [sub] of nodes) {
+          serializationParts.push(sub);
+        }
+        if (listed) {
+          this.listedSubparts.add(first);
+        }
+      },
+    );
+  }
+
+  /**
+   * `_recover_close_clashes()`: the sub-parts of an inner multipart whose
+   * boundary is an ancestor's boundary plus `--`, read once from that
+   * ancestor's epilogue. Returns the ancestors whose epilogue was read.
+   */
+  private recoverCloseClashes(
+    parts: [Message, boolean][],
+    clashes: readonly (number | null)[],
+    serializationParts: Message[],
+  ): Set<number> {
+    const read = new Set<number>();
+    const chosen: [number, number, string, string][] = [];
+    for (let index = clashes.length - 1; index >= 0; index -= 1) {
+      const clash = clashes[index];
+      if (clash === null || clash === undefined || read.has(clash)) {
+        continue;
+      }
+      const inner = this.records[index]?.part.getBoundary();
+      const outer = this.records[clash]?.part.getBoundary();
+      const epilogue = parts[clash]?.[0].epilogue ?? null;
+      if (
+        inner === undefined ||
+        outer === undefined ||
+        epilogue === null ||
+        inner !== `${outer}--` ||
+        inner.includes('\r') ||
+        inner.includes('\n')
+      ) {
+        continue;
+      }
+      read.add(clash);
+      chosen.push([index, clash, inner, epilogue]);
+    }
+    for (const [index, clash, inner, epilogue] of chosen.toReversed()) {
+      const close = new RegExp(
+        `(?:^|(?<=[\\r\\n]))--${inner.replace(REGEX_SPECIAL, '\\$&')}--[ \\t]*(?:\\r\\n|\\r|\\n|$)`,
+        'u',
+      ).exec(epilogue);
+      const hidden =
+        close === null
+          ? epilogue
+          : epilogue.slice(0, close.index + close[0].length);
+      const part = parts[index]?.[0] as Message;
+      const text = `Content-Type: ${containerType(part, inner)}\n\n--${inner}\n${hidden}`;
+      this.recoverPart(
+        parts,
+        serializationParts,
+        text,
+        [clash, index],
+        hidden,
+        CLOSE_CLASH_MAX_NESTING,
+        true,
+      );
+    }
+    return read;
+  }
+
+  /** `_enter_enclosing()`: open a container part in the boundary walk. */
+  private enterEnclosing(
+    index: number,
+    part: Message,
+    enclosing: EnclosingBoundaries,
+  ): number | null {
+    const record = this.records[index] as PartRecord;
+    let boundary: string | undefined;
+    if (part.getContentMaintype() === 'multipart') {
+      boundary = part.getBoundary();
+    }
+    if (
+      index >= this.structuralParts ||
+      (boundary === undefined && !part.isMultipart())
+    ) {
+      return null;
+    }
+    return enclosing.enter(index, record.parent, boundary);
+  }
+
   private parsePart(
+    index: number,
     part: Message,
     inside: boolean,
-    index: number,
     budget: SerializationBudget,
+    clash: number | null,
   ): void {
     this.decodePartHeaders(part, index);
-    const metadata = mimeHeaderView(part);
-    const metadataDefects: string[] = [];
+    const [metadata, metadataDefects] = mimeHeaderView(part);
+    const filenameDiagnostics: HeaderDiagnostic[] = [];
     let filename = decodeHeaderPart(
       mimeFilename(metadata, metadataDefects),
-      metadataDefects,
+      filenameDiagnostics,
     );
+    metadataDefects.push(...filenameDiagnostics.map(d => d.detail));
     const charset = mimeCharset(metadata, 'utf-8', metadataDefects) ?? 'utf-8';
     const charsetRaw = mimeCharset(metadata);
+    let boundary: string | undefined;
+    if (part.getContentMaintype() === 'multipart') {
+      boundary = mimeBoundary(metadata, metadataDefects, part.isMultipart());
+    }
+    if (clash !== null) {
+      metadataDefects.push(
+        `invalid-boundary-parameter: matches the delimiter of part ${clash}; raw=${boundary === undefined ? 'None' : pyRepr(boundary)}`,
+      );
+    }
+    if (index >= this.structuralParts && !this.listedSubparts.has(index)) {
+      // The sub-parts of a part rebuilt from the epilogue are no entries of
+      // the walk: they are reported on that part.
+      let number = 0;
+      for (const [sub] of walkWithParents(part)) {
+        if (number > 0) {
+          const [subMetadata, details] = mimeHeaderView(sub);
+          if (sub.getContentMaintype() === 'multipart') {
+            mimeBoundary(subMetadata, details, sub.isMultipart());
+          }
+          metadataDefects.push(
+            ...details.map(detail => `sub-part ${number}: ${detail}`),
+          );
+        }
+        number += 1;
+      }
+    }
     if (metadataDefects.length > 0) {
       this.flagDefect('MimeHeaderDefect', {
         'mime-headers': metadataDefects.map(
@@ -792,6 +1669,9 @@ export class MailParser {
       return;
     }
     if (!isAttachment || isInlineBody) {
+      if (!isAttachment) {
+        this.checkWireSurrogates(part, part.getContentType(), index);
+      }
       const payload = this.decodeBodyPayload(part, charset, index);
       if (payload) {
         const subtype = part.getContentSubtype();
@@ -809,7 +1689,7 @@ export class MailParser {
 
   /**
    * Add an attachment; `false` when a multipart attachment's copy didn't
-   * fit the serialization budget and was left out (`continue` in Python).
+   * fit the serialization budget and was left out (`return` in Python).
    */
   private addAttachment(
     part: Message,
@@ -842,10 +1722,7 @@ export class MailParser {
         }
         budget.spend(characters, 0);
       } catch (error) {
-        if (
-          error instanceof SerializationLimitError ||
-          error instanceof RecursionError
-        ) {
+        if (error instanceof SerializationLimitError || isRecursion(error)) {
           this.recordContainerLimit(index, filename);
           return false;
         }
@@ -857,7 +1734,19 @@ export class MailParser {
       binary = true;
     } else {
       // Every other encoding is re-encoded to base64 from the decoded bytes.
+      this.checkWireSurrogates(part, mailContentType, index);
       payload = b64encode(part.getDecodedPayload() ?? new Uint8Array());
+      binary = true;
+      transferEncoding = 'base64';
+    }
+    const [checked, encodable] = this.utf8Payload(
+      payload,
+      mailContentType,
+      index,
+      binary,
+    );
+    payload = checked;
+    if (encodable && !binary) {
       binary = true;
       transferEncoding = 'base64';
     }
@@ -886,7 +1775,8 @@ export class MailParser {
     ).toLowerCase();
     if (
       (!cte || cte === '7bit' || cte === '8bit') &&
-      typeof part.payload === 'string'
+      typeof part.payload === 'string' &&
+      !hasLoneSurrogate(part.payload)
     ) {
       return part.payload;
     }
@@ -898,7 +1788,7 @@ export class MailParser {
       text = pyDecode(payload, charset);
       // Some Python codecs can produce lone surrogates, which are not
       // Unicode text (`text.encode("utf-8")` fails).
-      if (LONE_SURROGATE.test(text)) {
+      if (hasLoneSurrogate(text)) {
         throw new UnicodeEncodeError(
           "'utf-8' codec can't encode character: surrogates not allowed",
         );
@@ -916,7 +1806,7 @@ export class MailParser {
         recovery = 'decoded with utf-8 replacement characters';
       }
       this.flagDefect('CharsetDecodeDefect', {
-        [part.getContentType()]: [
+        [literalText(part.getContentType())]: [
           `CharsetDecodeDefect: part ${index}, charset ${pyRepr(charset)} failed; ${recovery}. Original bytes remain in the MIME part.`,
         ],
       });
@@ -995,6 +1885,9 @@ export class MailParser {
     if (this.resourceLimitDefects.length > 0) {
       mail.resource_limit_defects = this.resourceLimitDefects;
     }
+    if (this.parserErrorDefects.length > 0) {
+      mail.parser_error_defects = this.parserErrorDefects;
+    }
     mail.has_defects = this.hasDefects;
     if (this.hasDefects) {
       mail.defects = this.defects;
@@ -1005,27 +1898,50 @@ export class MailParser {
 
   /** `json.loads(mail_json)`: a deep copy with the date as ISO text. */
   get mail(): Record<string, unknown> {
-    const copy = structuredClone(this.mailObject);
-    if (this.date !== null && copy.date) {
-      copy.date = utcIsoformat(this.date);
-    }
-    return copy;
+    return guarded('mail_json', () => {
+      const copy = structuredClone(this.mailObject);
+      if (this.date !== null && copy.date) {
+        copy.date = utcIsoformat(this.date);
+      }
+      return copy;
+    });
   }
 
   /** `json.loads(headers_json)`: every header, first spelling wins. */
   get headers(): Record<string, HeaderValue> {
-    const names = new Map<string, string>();
-    for (const key of this.message.keys()) {
-      if (!names.has(key.toLowerCase())) {
-        names.set(key.toLowerCase(), key);
+    return guarded('headers', () => {
+      const names = new Map<string, string>();
+      for (const key of this.message.keys()) {
+        if (!names.has(key.toLowerCase())) {
+          names.set(key.toLowerCase(), key);
+        }
       }
-    }
-    const headers: Record<string, HeaderValue> = {};
-    for (const name of names.values()) {
-      defineKey(headers, name, this.headerValue(name));
-    }
-    return headers;
+      const headers: Record<string, HeaderValue> = {};
+      for (const name of names.values()) {
+        defineKey(headers, name, this.headerValue(name));
+      }
+      return headers;
+    });
   }
+}
+
+const SUBJECT_FOLD = /\r?\n(?=[ \t])/gu;
+
+function addChildren(set: Set<Message>, part: Message): void {
+  const payload = part.getPayload();
+  for (const child of Array.isArray(payload) ? payload : []) {
+    set.add(child);
+  }
+}
+
+/** `_container_type()`: the Content-Type a rebuilt container is read with. */
+function containerType(part: Message, boundary: string): string {
+  const declared = declaredContentType(part);
+  if (declared && !BARE_BREAK.test(declared)) {
+    return declared;
+  }
+  const quoted = boundary.replaceAll('\\', '\\\\').replaceAll('"', '\\"');
+  return `multipart/mixed; boundary="${quoted}"`;
 }
 
 /** Set an own enumerable property, even for names like `__proto__`. */

@@ -1,4 +1,4 @@
-// Port of mail-parser 4.9.0 `mailparser/dates.py`: RFC 5322 date
+// Port of mail-parser 4.14.0 `mailparser/dates.py` (unchanged since 4.9.0): RFC 5322 date
 // interpretation with diagnostics.
 
 const MONTHS = [

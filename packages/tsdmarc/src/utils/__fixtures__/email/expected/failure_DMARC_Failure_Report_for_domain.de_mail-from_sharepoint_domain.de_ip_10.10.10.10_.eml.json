@@ -7,6 +7,19 @@
     "cc": [],
     "content-type": "multipart/report; report-type=feedback-report;\n    boundary=\"_----jqB1YyrX3TKBNru++5PX3w===_48/E7-30937-BD6E1BB5\"",
     "date": "2018-10-01 09:20:27+00:00",
+    "defects": [
+      {
+        "header-decoding": [
+          "HeaderDecodeDefect: part 0, x-notes-item[3]: undelimited-encoded-word; raw='=?UTF-8?B?MjAxOCAxMToyMDoyNyBDRURU?=;'"
+        ]
+      },
+      {
+        "header-decoding": [
+          "HeaderDecodeDefect: part 0, x-notes-item[8]: undelimited-encoded-word; raw='=?UTF-8?B?LCAwMSBPY3QgMjAxOA==?=;'"
+        ]
+      }
+    ],
+    "defects_categories": ["HeaderDecodeDefect"],
     "filename_safe_subject": "DMARC Failure Report for domain.de (mail-from=sharepoint@domain.de, ip=10.10.10.10)",
     "from": {
       "address": "dmarc-report@domain.de",
@@ -14,7 +27,25 @@
       "domain": "domain.de",
       "local": "dmarc-report"
     },
-    "has_defects": false,
+    "has_defects": true,
+    "header_decoding_defects": [
+      {
+        "header": "x-notes-item",
+        "occurrence": 3,
+        "part": 0,
+        "raw": "=?UTF-8?B?MjAxOCAxMToyMDoyNyBDRURU?=;",
+        "reason": "undelimited-encoded-word",
+        "recovered": true
+      },
+      {
+        "header": "x-notes-item",
+        "occurrence": 8,
+        "part": 0,
+        "raw": "=?UTF-8?B?LCAwMSBPY3QgMjAxOA==?=;",
+        "reason": "undelimited-encoded-word",
+        "recovered": true
+      }
+    ],
     "headers": {
       "Content-Type": "multipart/report; report-type=feedback-report;\n    boundary=\"_----jqB1YyrX3TKBNru++5PX3w===_48/E7-30937-BD6E1BB5\"",
       "Date": "Mon, 1 Oct 2018 11:20:27 +0200",

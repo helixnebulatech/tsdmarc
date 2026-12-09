@@ -1,7 +1,35 @@
 {
-  "error": {
-    "message": "can only concatenate str (not \"NoneType\") to str",
-    "type": "TypeError"
-  },
-  "input": "cases/rfc822-root-start-boundary-error.eml"
+  "input": "cases/rfc822-root-start-boundary-error.eml",
+  "result": {
+    "attachments": [],
+    "bcc": [],
+    "body": "no boundary\n",
+    "cc": [],
+    "content-type": "message/rfc822",
+    "date": null,
+    "defects": [
+      {
+        "multipart/mixed": [
+          "StartBoundaryNotFoundDefect: The claimed start boundary was never found."
+        ]
+      }
+    ],
+    "defects_categories": ["StartBoundaryNotFoundDefect"],
+    "filename_safe_subject": "message root",
+    "from": {
+      "address": "a@example.com",
+      "display_name": null,
+      "domain": "example.com",
+      "local": "a"
+    },
+    "has_defects": true,
+    "headers": {
+      "Content-Type": "message/rfc822",
+      "From": [["", "a@example.com"]],
+      "Subject": "message root"
+    },
+    "reply_to": [],
+    "subject": "message root",
+    "to": []
+  }
 }

@@ -1,9 +1,14 @@
 // The feed parser's nesting limit and boundary matching, against Python's
-// email.message_from_string() and mail-parser 4.9.0 (Python 3.14 venv).
+// email.message_from_string() and mail-parser 4.14.0 (Python 3.14 venv).
 
 import { describe, expect, it } from 'vitest';
 
-import { MAIL_PARSER_MAX_NESTING, MailParser } from '../mailparser/core';
+import {
+  CLOSE_CLASH_MAX_NESTING,
+  EPILOGUE_MAX_NESTING,
+  MAIL_PARSER_MAX_NESTING,
+  MailParser,
+} from '../mailparser/core';
 import {
   MailParserError,
   MailParserRecursionError,
@@ -35,6 +40,49 @@ function nested(
   return parts.join('');
 }
 
+/** `depth` nested multiparts whose deepest has a boundary but no parts. */
+function nestedMultipartLast(depth: number): string {
+  const parts = ['From: a@b.c\n'];
+  for (let level = 0; level < depth; level += 1) {
+    parts.push(
+      `Content-Type: multipart/mixed; boundary=B${level}\n\n--B${level}\n`,
+    );
+  }
+  parts.push('Content-Type: multipart/mixed; boundary=Z\n\nno parts\n');
+  return parts.join('');
+}
+
+/**
+ * A part for an epilogue: `depth` levels of `kind` below it (multiparts
+ * nest `depth + 1` deep, all closed) around a text part.
+ */
+function hiddenChain(depth: number, kind: 'multipart' | 'rfc822'): string {
+  if (kind === 'rfc822') {
+    return `${'Content-Type: message/rfc822\n\n'.repeat(depth)}Content-Type: text/plain\n\nhidden\n`;
+  }
+  const parts = ['Content-Type: multipart/mixed; boundary="e0"\n\n'];
+  for (let level = 0; level < depth; level += 1) {
+    parts.push(
+      `--e${level}\nContent-Type: multipart/mixed; boundary="e${level + 1}"\n\n`,
+    );
+  }
+  parts.push(`--e${depth}\nContent-Type: text/plain\n\nhidden\n`);
+  for (let level = depth; level >= 0; level -= 1) {
+    parts.push(`--e${level}--\n`);
+  }
+  return parts.join('');
+}
+
+/** A message whose root epilogue holds `hidden` after a delimiter. */
+function hiddenInEpilogue(hidden: string): string {
+  return `From: a@b.c\nContent-Type: multipart/mixed; boundary="B"\n\n--B\nContent-Type: multipart/alternative; boundary="Z"\n\nno start\n--B--\n--B\n${hidden}\n--B--\n`;
+}
+
+/** A message whose inner boundary `B--` closes the root: `hidden` stays in its epilogue. */
+function hiddenInClash(hidden: string): string {
+  return `From: a@b.c\nContent-Type: multipart/mixed; boundary="B"\n\n--B\nContent-Type: multipart/mixed; boundary="B--"\n\n--B--\n${hidden}\n--B----\n`;
+}
+
 function depthOf(text: string): number {
   let depth = 0;
   let message = messageFromString(text);
@@ -54,7 +102,10 @@ describe('nesting limit', () => {
     'message_from_string parses 987 %s levels and raises RecursionError at 988',
     kind => {
       // Python 3.14, top-level call: 987 ok, 988 RecursionError.
-      expect(MESSAGE_FROM_STRING_MAX_NESTING).toBe(987);
+      expect(MESSAGE_FROM_STRING_MAX_NESTING).toEqual({
+        parts: 987,
+        multiparts: 986,
+      });
       expect(depthOf(nested(987, kind))).toBe(987);
       expect(() => messageFromString(nested(988, kind))).toThrow(
         RecursionError,
@@ -65,15 +116,29 @@ describe('nesting limit', () => {
     },
   );
 
-  it.each(['multipart', 'rfc822'] as const)(
-    'mail-parser parses 983 %s levels and raises MailParserRecursionError at 984',
-    kind => {
-      // mailparser.parse_from_string(), top-level call: 983 ok, 984 fails.
-      expect(MAIL_PARSER_MAX_NESTING).toBe(983);
-      expect(MailParser.fromString(nested(983, kind)).message).toBeDefined();
+  it('message_from_string raises RecursionError for a multipart at level 987', () => {
+    // get_boundary() reads the boundary one frame deeper than
+    // _new_message() reads the content type.
+    expect(depthOf(nestedMultipartLast(986))).toBe(986);
+    expect(() => messageFromString(nestedMultipartLast(987))).toThrow(
+      RecursionError,
+    );
+  });
+
+  it.each([
+    // mailparser.parse_from_string() (4.14.0), top-level call: the
+    // multipart at level 980 already fails reading its boundary.
+    ['multipart', 980, (depth: number) => nested(depth, 'multipart')],
+    ['rfc822', 981, (depth: number) => nested(depth, 'rfc822')],
+    ['multipart-last', 979, nestedMultipartLast],
+  ] as const)(
+    'mail-parser parses %s nesting to level %i and raises MailParserRecursionError deeper',
+    (_kind, depth, build) => {
+      expect(MAIL_PARSER_MAX_NESTING).toEqual({ parts: 981, multiparts: 979 });
+      expect(MailParser.fromString(build(depth)).message).toBeDefined();
       let caught: unknown;
       try {
-        MailParser.fromString(nested(984, kind));
+        MailParser.fromString(build(depth + 1));
       } catch (error) {
         caught = error;
       }
@@ -83,6 +148,42 @@ describe('nesting limit', () => {
         'Message nesting too deep to parse (possible malicious multipart structure)',
       );
       expect((caught as Error).cause).toBeInstanceOf(RecursionError);
+    },
+  );
+
+  it.each([
+    // _recover_part() from the root's epilogue parses six frames deeper,
+    // _recover_close_clashes() seven: the chain is the hidden part. (A
+    // multipart chain in a clash costs seconds to recover, in Python too.)
+    ['the root epilogue', 'multipart', 973, 2, hiddenInEpilogue],
+    ['the root epilogue', 'rfc822', 975, 2, hiddenInEpilogue],
+    ['a close-delimiter clash', 'rfc822', 973, 3, hiddenInClash],
+  ] as const)(
+    'mail-parser recovers a part hidden in %s nested %s to %i levels',
+    (_where, kind, depth, part, hide) => {
+      expect(EPILOGUE_MAX_NESTING).toEqual({ parts: 975, multiparts: 973 });
+      expect(CLOSE_CLASH_MAX_NESTING).toEqual({ parts: 974, multiparts: 972 });
+      // The hidden part's own header has an encoded word that does not
+      // decode: its defect shows that the recovered part was processed.
+      const subject = 'Subject: =?utf-8?b?YWJj/2RlZg==?=\n';
+      const parsed = MailParser.fromString(
+        hide(`${subject}${hiddenChain(depth, kind)}`),
+      );
+      expect(parsed.headerDecodingDefects).toEqual([
+        {
+          reason: 'invalid-encoded-word',
+          raw: '=?utf-8?b?YWJj/2RlZg==?=',
+          header: 'subject',
+          occurrence: 0,
+          part,
+          recovered: true,
+        },
+      ]);
+      expect(() =>
+        MailParser.fromString(
+          hide(`${subject}${hiddenChain(depth + 1, kind)}`),
+        ),
+      ).toThrow(MailParserRecursionError);
     },
   );
 
@@ -181,11 +282,11 @@ describe('generator errors', () => {
 
 describe('encoded-word charsets', () => {
   it.each(['ut\0f-8', 'utf-8\0', '\0'])(
-    'keeps a header whose charset name has a NUL (%j) literal, like mail-parser 4.9',
+    'keeps a header whose charset name has a NUL (%j) literal, like mail-parser 4.14',
     charset => {
-      // Python: bytes.decode() rejects the codec name with
-      // ValueError('embedded null character'); mail-parser 4.9.0 keeps the
-      // whole value and records the defect (4.8.0 failed the parse).
+      // mail-parser 4.14.0 refuses the name before any codec lookup (RFC
+      // 2978 section 2.3), keeps the whole value and records the defect
+      // (4.9.0 named Python's ValueError, 4.8.0 failed the parse).
       const subject = `=?${charset}?q?abc?= tail`;
       const parser = MailParser.fromString(
         `From: a@b.c\nSubject: ${subject}\n\nbody\n`,
@@ -204,7 +305,7 @@ describe('encoded-word charsets', () => {
       expect(parser.mail.defects).toEqual([
         {
           'header-decoding': [
-            `HeaderDecodeDefect: part 0, subject[0]: invalid-encoded-word: ValueError; raw='${subject.replace('\0', '\\x00')}'`,
+            `HeaderDecodeDefect: part 0, subject[0]: invalid-encoded-word: invalid-charset-name; raw='${subject.replace('\0', '\\x00')}'`,
           ],
         },
       ]);

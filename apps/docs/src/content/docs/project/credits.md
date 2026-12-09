@@ -24,7 +24,7 @@ The mailbox connections and the SMTP code are a port of [mailsuite](https://gith
 ## Third-party code and data
 
 - **IPinfo Lite** (`ipinfo_lite.mmdb`, in `@tsdmarc/ipinfo-lite`, the copy parsedmarc ships as of commit `8c7e5f5b8b1057d3c0bfc5243b26b65fafdc5859`), © IPinfo, [CC BY-SA 4.0](https://creativecommons.org/licenses/by-sa/4.0/). The reverse DNS map from parsedmarc is derived in part from IPinfo Lite data, also CC BY-SA 4.0.
-- Ports of parts of Expat (MIT), xmltodict 1.1.1 (MIT), libxml2's recovery behavior (MIT), the CPython standard library (PSF License), mail-parser 4.9.0 (Apache-2.0), dnspython (ISC), python-dateutil (Apache-2.0 / BSD-3-Clause), zlib (zlib License), libbzip2 (BSD-style), liblzma (0BSD) and libzstd (BSD-3-Clause).
+- Ports of parts of Expat (MIT), xmltodict 1.1.1 (MIT), libxml2's recovery behavior (MIT), the CPython standard library (PSF License), mail-parser 4.14.0 (Apache-2.0), dnspython (ISC), python-dateutil (Apache-2.0 / BSD-3-Clause), zlib (zlib License), libbzip2 (BSD-style), liblzma (0BSD) and libzstd (BSD-3-Clause).
 
 The full list, with copyright notices, is in the repository's [`NOTICE`](https://github.com/helixnebulatech/tsdmarc/blob/main/NOTICE) file.
 

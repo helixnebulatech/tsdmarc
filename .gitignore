@@ -10,6 +10,7 @@ coverage
 tsdmarc*.ini
 upstream/
 .venv/
+__pycache__/
 .deepsec/
 .DS_Store
 .claude/

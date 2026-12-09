@@ -1,0 +1,111 @@
+{
+  "input": "cases/received-sender-ambiguity.eml",
+  "result": {
+    "attachments": [],
+    "bcc": [],
+    "body": "body\r\n",
+    "cc": [],
+    "date": "2026-11-30 18:00:05+00:00",
+    "defects": [
+      {
+        "received-headers": [
+          "ReceivedHeaderDefect: received[2]: ambiguous-sender-address",
+          "ReceivedHeaderDefect: received[3]: ambiguous-sender-address"
+        ]
+      }
+    ],
+    "defects_categories": ["ReceivedHeaderDefect"],
+    "filename_safe_subject": "received",
+    "from": {
+      "address": "a@example.com",
+      "display_name": null,
+      "domain": "example.com",
+      "local": "a"
+    },
+    "has_defects": true,
+    "headers": {
+      "Date": "Mon, 30 Nov 2026 19:00:05 +0100",
+      "From": [["", "a@example.com"]],
+      "Received": [
+        "from mail.example.com ([8.8.8.8]) by mx.example.net with ESMTP id 1;\r\n Mon, 30 Nov 2026 19:00:00 +0100",
+        "from evil (helo=[1.2.3.4]) ([9.9.9.9]) by mx.example.net; Mon, 30 Nov 2026 19:00:01 +0100",
+        "from relay (relay [10.0.0.1] [10.0.0.2]) by mx.example.net; Mon, 30 Nov 2026 19:00:02 +0100",
+        "from x (rdns [1.2.3.4]) by z (rdns [5.6.7.8]) by mx; Mon, 30 Nov 2026 19:00:03 +0100",
+        "from [8.8.4.4] (helo=x) by mx.example.net; Mon, 30 Nov 2026 19:00:04 +0100",
+        "from host by mx 2026-11-30 18:00:05.123456789 +0000 UTC m=+1.5 with ESMTP"
+      ],
+      "Subject": "received"
+    },
+    "received": [
+      {
+        "by": "mx 2026-11-30 18:00:05.123456789 +0000 UTC m=+1.5",
+        "delay": 0,
+        "from": "host",
+        "hop": 1,
+        "with": "ESMTP"
+      },
+      {
+        "by": "mx.example.net",
+        "date": "Mon, 30 Nov 2026 19:00:04 +0100",
+        "date_utc": "2026-11-30 18:00:04+00:00",
+        "delay": 0,
+        "from": "[8.8.4.4] (helo=x)",
+        "hop": 2
+      },
+      {
+        "by": "mx",
+        "date": "Mon, 30 Nov 2026 19:00:03 +0100",
+        "date_utc": "2026-11-30 18:00:03+00:00",
+        "delay": -1.0,
+        "from": "x (rdns [1.2.3.4])",
+        "hop": 3
+      },
+      {
+        "by": "mx.example.net",
+        "date": "Mon, 30 Nov 2026 19:00:02 +0100",
+        "date_utc": "2026-11-30 18:00:02+00:00",
+        "delay": -1.0,
+        "from": "relay (relay [10.0.0.1] [10.0.0.2])",
+        "hop": 4
+      },
+      {
+        "by": "mx.example.net",
+        "date": "Mon, 30 Nov 2026 19:00:01 +0100",
+        "date_utc": "2026-11-30 18:00:01+00:00",
+        "delay": -1.0,
+        "from": "evil (helo=[1.2.3.4]) ([9.9.9.9])",
+        "hop": 5
+      },
+      {
+        "by": "mx.example.net",
+        "date": "Mon, 30 Nov 2026 19:00:00 +0100",
+        "date_utc": "2026-11-30 18:00:00+00:00",
+        "delay": -1.0,
+        "from": "mail.example.com ([8.8.8.8])",
+        "hop": 6,
+        "id": "1",
+        "with": "ESMTP"
+      }
+    ],
+    "received_header_defects": [
+      {
+        "header": "received",
+        "occurrence": 2,
+        "raw": "from relay (relay [10.0.0.1] [10.0.0.2]) by mx.example.net; Mon, 30 Nov 2026 19:00:02 +0100",
+        "reason": "ambiguous-sender-address",
+        "recovered": false
+      },
+      {
+        "header": "received",
+        "occurrence": 3,
+        "raw": "from x (rdns [1.2.3.4]) by z (rdns [5.6.7.8]) by mx; Mon, 30 Nov 2026 19:00:03 +0100",
+        "reason": "ambiguous-sender-address",
+        "recovered": false
+      }
+    ],
+    "reply_to": [],
+    "subject": "received",
+    "timezone": "+1.0",
+    "to": []
+  }
+}
