@@ -20,6 +20,7 @@ import { ValueError } from '@tsdmarc/search-common/python';
 import {
   captureLogs,
   InvalidFailureReport,
+  parseAggregateReportXml,
   parseReportEmail,
   WARNING,
   type AggregateReport,
@@ -2647,5 +2648,213 @@ describe('TestSaveFailureReportEmptyAddressHeaders', () => {
     expect(query).toContain('sample.headers.subject');
     expect(query).not.toContain('sample.headers.from');
     expect(query).not.toContain('sample.headers.to');
+  });
+});
+
+describe('TestAggregateAttributesDoNotReachTheDocument', () => {
+  // GHSA-qpcg-29vr-jwm3: an XML attribute on a scalar element reached the
+  // document as an object and mapped the field as one.
+
+  it('test_document_holds_no_object_for_attributed_fields', async () => {
+    const attribute = ' a="1"';
+    const xml =
+      `<feedback><version${attribute}>1.0</version><report_metadata>` +
+      '<org_name>example.net</org_name><email>a@example.net</email>' +
+      '<report_id>r</report_id><date_range><begin>1704067200</begin>' +
+      '<end>1704153599</end></date_range></report_metadata>' +
+      '<policy_published><domain>example.com</domain>' +
+      `<p${attribute}>none</p><fo${attribute}>1</fo></policy_published>` +
+      '<record><row><source_ip>192.0.2.1</source_ip><count>1</count>' +
+      `<policy_evaluated><disposition${attribute}>none</disposition>` +
+      '<dkim>pass</dkim><spf>pass</spf></policy_evaluated></row>' +
+      '<identifiers><header_from>example.com</header_from>' +
+      `<envelope_to${attribute}>example.org</envelope_to></identifiers>` +
+      '<auth_results><spf><domain>example.com</domain><result>pass</result>' +
+      '</spf></auth_results></record></feedback>';
+    const report = await parseAggregateReportXml(xml, { offline: true });
+    await SAVE_AGGREGATE(report);
+    const document = savedDocument();
+    expect(document.xml_schema).toBe('1.0');
+    expect(document.disposition).toBe('none');
+    expect(document.envelope_to).toBe('example.org');
+    const policy = document.published_policy as Record<string, unknown>;
+    expect(policy.p).toBe('none');
+    expect(policy.fo).toBe('1');
+  });
+});
+
+// Every element of an aggregate report that the schema types as a string,
+// with its plain value; {name} placeholders take a variant.
+const SCALAR_FIELD_VALUES: Record<string, string> = {
+  version: '1.0',
+  org_name: 'reporter.example',
+  email: 'dmarc@reporter.example',
+  extra_contact_info: 'https://reporter.example/dmarc',
+  report_id: 'scalar-test',
+  generator: 'reporter/1.0',
+  domain: 'example.com',
+  adkim: 'r',
+  aspf: 's',
+  p: 'none',
+  sp: 'quarantine',
+  pct: '100',
+  fo: '1',
+  np: 'reject',
+  testing: 'n',
+  discovery_method: 'psl',
+  source_ip: '192.0.2.1',
+  count: '3',
+  disposition: 'none',
+  dkim: 'pass',
+  spf: 'fail',
+  header_from: 'example.com',
+  envelope_from: 'bounce.example.com',
+  envelope_to: 'example.org',
+  dkim_domain: 'example.com',
+  selector: 's1',
+  dkim_result: 'pass',
+  dkim_human_result: 'good signature',
+  spf_domain: 'bounce.example.com',
+  scope: 'mfrom',
+  spf_result: 'fail',
+  spf_human_result: 'not listed',
+};
+
+const SCALAR_FIELD_TEMPLATE =
+  '<feedback><version>{version}</version><report_metadata>' +
+  '<org_name>{org_name}</org_name><email>{email}</email>' +
+  '<extra_contact_info>{extra_contact_info}</extra_contact_info>' +
+  '<report_id>{report_id}</report_id><generator>{generator}</generator>' +
+  '<date_range><begin>1704067200</begin><end>1704153599</end></date_range>' +
+  '</report_metadata><policy_published><domain>{domain}</domain>' +
+  '<adkim>{adkim}</adkim><aspf>{aspf}</aspf><p>{p}</p><sp>{sp}</sp>' +
+  '<pct>{pct}</pct><fo>{fo}</fo><np>{np}</np><testing>{testing}</testing>' +
+  '<discovery_method>{discovery_method}</discovery_method></policy_published>' +
+  '<record><row><source_ip>{source_ip}</source_ip><count>{count}</count>' +
+  '<policy_evaluated><disposition>{disposition}</disposition>' +
+  '<dkim>{dkim}</dkim><spf>{spf}</spf>' +
+  '<reason><type>other</type><comment>c</comment></reason>' +
+  '</policy_evaluated></row><identifiers><header_from>{header_from}</header_from>' +
+  '<envelope_from>{envelope_from}</envelope_from>' +
+  '<envelope_to>{envelope_to}</envelope_to></identifiers><auth_results>' +
+  '<dkim><domain>{dkim_domain}</domain><selector>{selector}</selector>' +
+  '<result>{dkim_result}</result><human_result>{dkim_human_result}</human_result>' +
+  '</dkim><spf><domain>{spf_domain}</domain><scope>{scope}</scope>' +
+  '<result>{spf_result}</result><human_result>{spf_human_result}</human_result>' +
+  '</spf></auth_results></record></feedback>';
+
+const SCALAR_PLACEHOLDER = /\{(\w+)\}/gu;
+
+/** The report with each named field's value replaced by its variant. */
+function scalarFieldXml(variants: Record<string, string>): string {
+  const values = { ...SCALAR_FIELD_VALUES, ...variants };
+  return SCALAR_FIELD_TEMPLATE.replaceAll(
+    SCALAR_PLACEHOLDER,
+    (_, name: string) => values[name] ?? '',
+  );
+}
+
+// Fields whose element can hold child elements without the report being
+// rejected.
+const OPTIONAL_SCALAR_FIELDS = Object.keys(SCALAR_FIELD_VALUES).filter(
+  name =>
+    ![
+      'org_name',
+      'report_id',
+      'domain',
+      'p',
+      'source_ip',
+      'count',
+      'header_from',
+      'dkim_domain',
+      'spf_domain',
+    ].includes(name),
+);
+
+// The fields of an aggregate report document that hold objects or lists;
+// "[]" stands for a list item. Every other field must be a scalar.
+const AGGREGATE_DOC_CONTAINERS = new Set([
+  'date_range',
+  'published_policy',
+  'policy_overrides',
+  'policy_overrides[]',
+  'dkim_results',
+  'dkim_results[]',
+  'dkim_results_combined',
+  'spf_results',
+  'spf_results[]',
+  'spf_results_combined',
+  'errors',
+]);
+
+/**
+ * The path of every object and array inside `value`.
+ *
+ * @yields {string} Each path, with `[]` for a list item.
+ */
+function* containerPaths(value: unknown, at = ''): Generator<string> {
+  if (Array.isArray(value)) {
+    yield at;
+    for (const item of value) {
+      yield* containerPaths(item, `${at}[]`);
+    }
+  } else if (typeof value === 'object' && value !== null) {
+    if (at) {
+      yield at;
+    }
+    for (const [key, item] of Object.entries(value)) {
+      yield* containerPaths(item, at ? `${at}.${key}` : key);
+    }
+  }
+}
+
+// A second <policy_published> makes the field a list; the first one's <p>
+// holds a child element.
+const REPEATED_POLICY_VARIANTS: Record<string, string> = {
+  p: '<x>1</x>',
+  discovery_method:
+    'psl</discovery_method></policy_published><policy_published>' +
+    '<domain>example.com</domain><p>none</p><discovery_method>psl',
+};
+
+describe('TestAggregateScalarFieldsReachTheDocumentAsScalars', () => {
+  // GHSA-qpcg-29vr-jwm3: a child element under a field the schema types as
+  // a string reached the document as an object and mapped the field as
+  // one. The walk covers every field, so a scalar field added later is
+  // checked too.
+
+  async function documentFor(
+    variants: Record<string, string>,
+  ): Promise<Record<string, unknown>> {
+    cluster.reset();
+    const report = await parseAggregateReportXml(scalarFieldXml(variants), {
+      offline: true,
+    });
+    await SAVE_AGGREGATE(report);
+    return savedDocument();
+  }
+
+  it('test_no_object_outside_the_object_fields', async () => {
+    const mixed = Object.fromEntries(
+      Object.entries(SCALAR_FIELD_VALUES).map(([name, value]) => [
+        name,
+        `${value}<x/>`,
+      ]),
+    );
+    const child = Object.fromEntries(
+      OPTIONAL_SCALAR_FIELDS.map(name => [name, '<x>1</x>']),
+    );
+    for (const [label, variants] of [
+      ['mixed', mixed],
+      ['child', child],
+      ['repeated policy_published', REPEATED_POLICY_VARIANTS],
+    ] as const) {
+      const paths = new Set(containerPaths(await documentFor(variants)));
+      expect(paths, label).toContain('published_policy');
+      expect(
+        [...paths].filter(found => !AGGREGATE_DOC_CONTAINERS.has(found)),
+        label,
+      ).toEqual([]);
+    }
   });
 });
