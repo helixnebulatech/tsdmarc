@@ -15,7 +15,12 @@
 //   worker thread. Cache contents never cross: the worker binds its own
 //   module-default caches (Python's `__getstate__` / `__setstate__`).
 
-import { DEFAULT_DNS_MAX_RETRIES, DEFAULT_DNS_TIMEOUT } from './constants';
+import {
+  DEFAULT_DNS_MAX_RETRIES,
+  DEFAULT_DNS_TIMEOUT,
+  MAX_FAILED_REVERSE_DNS_SECONDS_PER_REPORT,
+  MAX_REVERSE_DNS_SECONDS_PER_REPORT,
+} from './constants';
 import type { IPAddressInfo, ReverseDNSMap } from './types';
 
 export interface ExpiringDictOptions {
@@ -120,9 +125,13 @@ export function newIpAddressCache(): IPAddressCache {
   return new ExpiringDict({ maxLen: 10_000, maxAgeSeconds: 14_400 });
 }
 
-/** Seen aggregate report ID cache: 100,000,000 entries, 1 hour expiry. */
+/**
+ * Seen aggregate report ID cache: 100,000 entries, 1 hour expiry
+ * (parsedmarc's `SeenReportCache`). Expired entries are removed whenever an
+ * entry is added, and `maxLen` is a hard ceiling.
+ */
 export function newSeenAggregateReportIds(): SeenAggregateReportIds {
-  return new ExpiringDict({ maxLen: 100_000_000, maxAgeSeconds: 3600 });
+  return new ExpiringDict({ maxLen: 100_000, maxAgeSeconds: 3600 });
 }
 
 /** Module-default IP address info cache. */
@@ -189,27 +198,38 @@ export interface ParserOptions {
    */
   maxExpandedEmailSize: number;
   /**
-   * Most source IPs of one aggregate report looked up over the network
-   * (reverse DNS, IPinfo API); `0` disables the check. Later IPs get no
-   * reverse DNS and only the IP database. Cached IPs don't count. Not in
+   * Most source IPs of one aggregate report looked up online (reverse DNS
+   * and the rest of the enrichment); `0` disables the check. Later IPs are
+   * enriched as past {@link ParserOptions.maxLookupTimePerReport}. An IP
+   * repeated in the report, and `offline` lookups, don't count. Not in
    * parsedmarc. Default: 100,000.
    */
   maxLookupsPerReport: number;
   /**
-   * Most reverse DNS lookups of one aggregate report that may time out or
-   * fail (an address with no PTR is an answer, not a failure); `0`
-   * disables the check. Later IPs are handled as in
-   * {@link ParserOptions.maxLookupsPerReport}. A failed lookup can take
-   * seconds, and the report's sender can choose addresses that fail. Not
-   * in parsedmarc. Default: 256.
+   * No longer used: reverse DNS failures are now bounded by the time they
+   * take ({@link ParserOptions.maxFailedLookupTimePerReport}), as in
+   * parsedmarc. Still accepted so existing configurations keep working.
+   *
+   * @deprecated Use {@link ParserOptions.maxFailedLookupTimePerReport}.
    */
   maxFailedLookupsPerReport: number;
   /**
-   * Seconds of network lookups (reverse DNS, IPinfo API) one aggregate
-   * report may use in total; `0` disables the check. Later IPs are handled
-   * as in {@link ParserOptions.maxLookupsPerReport}. An answer that is not a
-   * failure can still be slow, and a sender can make every record cost one.
-   * Not in parsedmarc. Default: 600.
+   * Seconds of reverse DNS lookups one aggregate report may spend in
+   * lookups that return no PTR or take at least `SLOW_REVERSE_DNS_SECONDS`
+   * (1 s) (parsedmarc's `MAX_FAILED_REVERSE_DNS_SECONDS_PER_REPORT`); `0`
+   * disables the check. The time of each online enrichment (reverse DNS,
+   * reverse DNS map and PSL downloads, IPinfo API) is charged once it
+   * returns. Past it, one warning is logged and the report's remaining IPs
+   * are enriched from the local IP database and reverse DNS map only,
+   * without the IP address cache (the IPinfo API is still asked).
+   * Default: 120.
+   */
+  maxFailedLookupTimePerReport: number;
+  /**
+   * Seconds of reverse DNS lookups of any kind one aggregate report may
+   * spend (parsedmarc's `MAX_REVERSE_DNS_SECONDS_PER_REPORT`); `0` disables
+   * the check. Past it, the report's remaining IPs are enriched as past
+   * {@link ParserOptions.maxFailedLookupTimePerReport}. Default: 600.
    */
   maxLookupTimePerReport: number;
   /**
@@ -280,10 +300,18 @@ export const DEFAULT_JOB_TIMEOUT = 3600;
 export const DEFAULT_MAX_WORKER_HEAP_MB = 2048;
 /** Default {@link ParserOptions.maxLookupsPerReport}. */
 export const DEFAULT_MAX_LOOKUPS_PER_REPORT = 100_000;
-/** Default {@link ParserOptions.maxFailedLookupsPerReport}. */
+/**
+ * Default {@link ParserOptions.maxFailedLookupsPerReport} (no longer used).
+ *
+ * @deprecated See {@link ParserOptions.maxFailedLookupsPerReport}.
+ */
 export const DEFAULT_MAX_FAILED_LOOKUPS_PER_REPORT = 256;
+/** Default {@link ParserOptions.maxFailedLookupTimePerReport}, in seconds. */
+export const DEFAULT_MAX_FAILED_LOOKUP_TIME_PER_REPORT: number =
+  MAX_FAILED_REVERSE_DNS_SECONDS_PER_REPORT;
 /** Default {@link ParserOptions.maxLookupTimePerReport}, in seconds. */
-export const DEFAULT_MAX_LOOKUP_TIME_PER_REPORT = 600;
+export const DEFAULT_MAX_LOOKUP_TIME_PER_REPORT: number =
+  MAX_REVERSE_DNS_SECONDS_PER_REPORT;
 
 /** The limits on an email's structure, applied while parsing it. */
 export type EmailLimits = Pick<
@@ -327,6 +355,7 @@ export const DEFAULT_PARSER_OPTIONS: Readonly<ParserOptions> = Object.freeze({
   maxExpandedEmailSize: DEFAULT_MAX_EXPANDED_EMAIL_SIZE,
   maxLookupsPerReport: DEFAULT_MAX_LOOKUPS_PER_REPORT,
   maxFailedLookupsPerReport: DEFAULT_MAX_FAILED_LOOKUPS_PER_REPORT,
+  maxFailedLookupTimePerReport: DEFAULT_MAX_FAILED_LOOKUP_TIME_PER_REPORT,
   maxLookupTimePerReport: DEFAULT_MAX_LOOKUP_TIME_PER_REPORT,
   maxNormalizedRecords: DEFAULT_MAX_NORMALIZED_RECORDS,
   maxXmlDepth: DEFAULT_MAX_XML_DEPTH,

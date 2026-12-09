@@ -90,7 +90,15 @@ function runCli(args: string[]): {
 } {
   const result = spawnSync(process.execPath, [binPath, ...args], {
     cwd: repoDir,
-    env: { ...process.env, TZ: 'UTC' },
+    // A cache directory of its own, so an IP database an earlier online
+    // run downloaded to ~/.cache/tsdmarc doesn't replace the bundled one
+    // the fixtures were made with (offline runs use a cached copy first).
+    env: {
+      ...process.env,
+      TZ: 'UTC',
+      XDG_CACHE_HOME: path.join(outputRoot, 'cache'),
+      LOCALAPPDATA: path.join(outputRoot, 'cache'),
+    },
     encoding: 'utf8',
     timeout: CLI_TIMEOUT_MS,
   });

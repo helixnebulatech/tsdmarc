@@ -26,6 +26,7 @@ export {
   DEFAULT_JOB_TIMEOUT,
   DEFAULT_MAX_EMAIL_SIZE,
   DEFAULT_MAX_EXPANDED_EMAIL_SIZE,
+  DEFAULT_MAX_FAILED_LOOKUP_TIME_PER_REPORT,
   DEFAULT_MAX_FAILED_LOOKUPS_PER_REPORT,
   DEFAULT_MAX_LOOKUP_TIME_PER_REPORT,
   DEFAULT_MAX_HEADER_LINES,
@@ -320,6 +321,7 @@ export {
   ipInfoState,
   loadIpDb,
   loadReverseDnsMap,
+  ReverseDnsBudget,
 } from './utils/ip-info';
 export type {
   GetIpAddressInfoOptions,
@@ -328,6 +330,7 @@ export type {
   IpInfoState,
   LoadIpDbOptions,
   LoadReverseDnsMapOptions,
+  ReverseDnsBudgetLimits,
 } from './utils/ip-info';
 export {
   CalledProcessError,

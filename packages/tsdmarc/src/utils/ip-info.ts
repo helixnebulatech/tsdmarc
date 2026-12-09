@@ -6,17 +6,14 @@
 // `get_ip_address_info`.
 
 import { randomUUID } from 'node:crypto';
-import { existsSync, statSync } from 'node:fs';
 import {
-  chmod,
-  lstat,
-  mkdir,
-  readFile,
-  rename,
-  rm,
-  stat,
-  writeFile,
-} from 'node:fs/promises';
+  constants as fsConstants,
+  existsSync,
+  rmSync,
+  statSync,
+  type Stats,
+} from 'node:fs';
+import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 
@@ -26,6 +23,9 @@ import type { IPAddressCache, ParserConfig } from '../config';
 import {
   DEFAULT_DNS_MAX_RETRIES,
   DEFAULT_DNS_TIMEOUT,
+  MAX_FAILED_REVERSE_DNS_SECONDS_PER_REPORT,
+  MAX_REVERSE_DNS_SECONDS_PER_REPORT,
+  SLOW_REVERSE_DNS_SECONDS,
   USER_AGENT,
 } from '../constants';
 import { InvalidIPinfoAPIKey, IPDatabaseError } from '../errors';
@@ -33,7 +33,6 @@ import { getLogger, logger } from '../log';
 import type { IPAddressInfo, ReverseDNSMap, ReverseDNSService } from '../types';
 import { readCsvDicts, type CsvDictRow } from './csv-reader';
 import { getReverseDns } from './dns';
-import { NoAnswer, NXDOMAIN, type DNSException } from './dns-errors';
 import { getBaseDomain, loadPslOverrides } from './domains';
 import {
   describeHttpError,
@@ -113,103 +112,287 @@ function isFile(filePath: string): boolean {
 }
 
 /**
- * The per-user directory downloads are cached in: `$XDG_CACHE_HOME/tsdmarc`
- * or `~/.cache/tsdmarc` (`%LOCALAPPDATA%\tsdmarc` on Windows), falling back
- * to `<tmpdir>/tsdmarc-<uid>`. parsedmarc uses a shared
- * `<tmpdir>/parsedmarc`, where another local user could plant the file or a
- * symlink.
+ * The directory `ipDbCacheDir()` chose, keyed by the candidate it checked
+ * (parsedmarc's `_IP_DB_CACHE_DIR`), so a rejected candidate is warned about
+ * once per process and the temporary directory that replaces it is reused.
+ * Exported for tests.
  */
-function cacheDirectory(): string {
+export const ipDbCacheState: {
+  chosen: { candidate: string; directory: string } | null;
+} = { chosen: null };
+
+/** `os.homedir()`, or `~` (a relative path) when there is none. */
+function homeDirectory(): string {
+  try {
+    return os.homedir() || '~';
+  } catch {
+    // Python's expanduser() returns "~" unchanged without HOME or a
+    // passwd entry; the relative result is refused below.
+    return '~';
+  }
+}
+
+/**
+ * The per-user directory the IP database download is cached in
+ * (parsedmarc's `_ip_db_cache_dir_candidate`):
+ * `%LOCALAPPDATA%\tsdmarc\cache` on Windows, otherwise
+ * `$XDG_CACHE_HOME/tsdmarc` when `XDG_CACHE_HOME` is absolute (the XDG Base
+ * Directory specification says a relative one is invalid), else
+ * `~/.cache/tsdmarc`.
+ */
+export function ipDbCacheDirCandidate(
+  platform: NodeJS.Platform = process.platform,
+): string {
+  const join = platform === 'win32' ? path.win32.join : path.join;
+  if (platform === 'win32') {
+    const base =
+      process.env.LOCALAPPDATA || join(homeDirectory(), 'AppData', 'Local');
+    return join(base, CACHE_DIRECTORY_NAME, 'cache');
+  }
   const xdgCacheHome = process.env.XDG_CACHE_HOME;
   if (xdgCacheHome && path.isAbsolute(xdgCacheHome)) {
     return path.join(xdgCacheHome, CACHE_DIRECTORY_NAME);
   }
-  if (process.platform === 'win32' && process.env.LOCALAPPDATA) {
-    return path.join(process.env.LOCALAPPDATA, CACHE_DIRECTORY_NAME);
-  }
-  let home = '';
-  try {
-    home = os.homedir();
-  } catch {
-    // No home directory (some service accounts): use the temp fallback.
-  }
-  if (home) {
-    return path.join(home, '.cache', CACHE_DIRECTORY_NAME);
-  }
-  const uid = process.getuid?.() ?? 'user';
-  return path.join(os.tmpdir(), `${CACHE_DIRECTORY_NAME}-${uid}`);
+  return path.join(homeDirectory(), '.cache', CACHE_DIRECTORY_NAME);
 }
 
 const PRIVATE_DIRECTORY_MODE = 0o700;
-const GROUP_OTHER_BITS = 0o077;
+const GROUP_OTHER_WRITE_BITS = 0o022;
 
-/**
- * Throws unless `directory` is a real directory (not a symlink) owned by
- * this user and closed to group/others. Fixes the mode of our own
- * directory when it is too open.
- */
-async function checkCacheDirectory(directory: string): Promise<void> {
-  const info = await lstat(directory);
-  if (!info.isDirectory()) {
-    throw new Error(`Cache path is not a directory: ${directory}`);
+// Python's OSError subclass and strerror for the errors creating or
+// reading a directory raises.
+const OS_ERRORS: Readonly<Record<string, readonly [string, string]>> = {
+  EACCES: ['PermissionError', 'Permission denied'],
+  EEXIST: ['FileExistsError', 'File exists'],
+  ELOOP: ['OSError', 'Too many levels of symbolic links'],
+  ENAMETOOLONG: ['OSError', 'File name too long'],
+  ENOENT: ['FileNotFoundError', 'No such file or directory'],
+  ENOSPC: ['OSError', 'No space left on device'],
+  ENOTDIR: ['NotADirectoryError', 'Not a directory'],
+  EPERM: ['PermissionError', 'Operation not permitted'],
+  EROFS: ['OSError', 'Read-only file system'],
+};
+
+/** `ClassName: strerror`, as parsedmarc prints an `OSError`. */
+function describeOsError(error: unknown): string {
+  const code = (error as NodeJS.ErrnoException | null)?.code;
+  const known = code === undefined ? undefined : OS_ERRORS[code];
+  if (known !== undefined) {
+    return `${known[0]}: ${known[1]}`;
   }
-  const uid = process.getuid?.();
-  if (uid === undefined) {
-    return; // Windows: no POSIX owner/mode to check.
-  }
-  if (info.uid !== uid) {
-    throw new Error(`Cache directory is owned by another user: ${directory}`);
-  }
-  if ((info.mode & GROUP_OTHER_BITS) !== 0) {
-    await chmod(directory, PRIVATE_DIRECTORY_MODE);
-  }
+  return `OSError: ${error instanceof Error ? error.message : String(error)}`;
 }
 
-/** The cache directory, created private and checked. */
-async function ensureCacheDirectory(): Promise<string> {
-  const directory = cacheDirectory();
-  await mkdir(directory, { recursive: true, mode: PRIVATE_DIRECTORY_MODE });
-  await checkCacheDirectory(directory);
+/** The effective uid, or `undefined` where there is none (Windows). */
+function effectiveUid(): number | undefined {
+  return process.geteuid?.();
+}
+
+/**
+ * Creates `directory` (mode 0700) if it does not exist and `create` is
+ * true, and returns why it is unsafe to cache the IP database in, or `null`
+ * if it is safe (parsedmarc's `_ip_db_cache_dir_problem`): it must be an
+ * absolute path, a directory and not a symlink, writable, and on POSIX
+ * owned by the current user and not writable by its group or by others. An
+ * existing directory's mode is never changed, since it may belong to
+ * someone else.
+ */
+export async function ipDbCacheDirProblem(
+  directory: string,
+  options: { create?: boolean } = {},
+): Promise<string | null> {
+  const create = options.create ?? true;
+  if (!path.isAbsolute(directory)) {
+    return 'it is not an absolute path';
+  }
+  let info: Stats;
+  try {
+    if (create) {
+      // The mode applies only to the directories this call creates.
+      await fs.mkdir(directory, {
+        recursive: true,
+        mode: PRIVATE_DIRECTORY_MODE,
+      });
+    }
+    info = await fs.lstat(directory);
+  } catch (error) {
+    return create
+      ? `it cannot be created (${describeOsError(error)})`
+      : `it cannot be read (${describeOsError(error)})`;
+  }
+  if (!info.isDirectory()) {
+    return 'it is not a directory (a symlink, or another kind of file)';
+  }
+  const uid = effectiveUid();
+  if (uid !== undefined) {
+    if (info.uid !== uid) {
+      return 'it is owned by another user';
+    }
+    if ((info.mode & GROUP_OTHER_WRITE_BITS) !== 0) {
+      return 'it is writable by its group or by others';
+    }
+  }
+  try {
+    await fs.access(directory, fsConstants.W_OK);
+  } catch {
+    return 'it is not writable';
+  }
+  return null;
+}
+
+/**
+ * The directory to cache the downloaded IP database in (parsedmarc's
+ * `_ip_db_cache_dir`): the per-user directory when
+ * {@link ipDbCacheDirProblem} finds nothing wrong with it, otherwise a new
+ * private temporary directory (mode 0700, unpredictable name) removed when
+ * the process exits, so the database is downloaded again on every run. The
+ * choice is remembered for the process. Throws when the temporary directory
+ * can't be created.
+ */
+async function ipDbCacheDir(): Promise<string> {
+  const candidate = ipDbCacheDirCandidate();
+  const remembered = ipDbCacheState.chosen;
+  if (remembered !== null && remembered.candidate === candidate) {
+    return remembered.directory;
+  }
+  let directory = candidate;
+  const problem = await ipDbCacheDirProblem(candidate);
+  if (problem !== null) {
+    directory = await fs.mkdtemp(
+      path.join(os.tmpdir(), `${CACHE_DIRECTORY_NAME}-`),
+    );
+    const temporary = directory;
+    process.once('exit', () => {
+      try {
+        rmSync(temporary, { recursive: true, force: true });
+      } catch {
+        // Like shutil.rmtree(ignore_errors=True).
+      }
+    });
+    logger.warning(
+      `Not using ${candidate} for the IP database cache: ${problem}; ` +
+        'using a temporary directory for this run, so the IP database ' +
+        'will be downloaded again on every run',
+    );
+  }
+  ipDbCacheState.chosen = { candidate, directory };
   return directory;
 }
 
-/** A cached file, only from a directory that passes the checks. */
-async function existingCachedFile(fileName: string): Promise<string | null> {
-  const directory = cacheDirectory();
-  try {
-    await checkCacheDirectory(directory);
-  } catch {
+/**
+ * The directory to look for a cached IP database in when no download will
+ * happen, or `null` if there is none (parsedmarc's
+ * `_existing_ip_db_cache_dir`): the one {@link ipDbCacheDir} already chose
+ * for the current candidate, else the candidate if it exists and passes the
+ * checks. Nothing is created and nothing is warned about.
+ */
+async function existingIpDbCacheDir(): Promise<string | null> {
+  const candidate = ipDbCacheDirCandidate();
+  const remembered = ipDbCacheState.chosen;
+  if (remembered !== null && remembered.candidate === candidate) {
+    return remembered.directory;
+  }
+  const problem = await ipDbCacheDirProblem(candidate, { create: false });
+  if (problem !== null) {
+    logger.debug(
+      `Not looking for a cached IP database in ${candidate}: ${problem}`,
+    );
     return null;
   }
-  const filePath = path.join(directory, fileName);
-  return isFile(filePath) ? filePath : null;
+  return candidate;
 }
 
-/** Write `data` to `filePath` through a fresh, uniquely named temp file. */
+/**
+ * Why the cached IP database whose `lstat()` is `info` must not be used, or
+ * `null` if it may (parsedmarc's `_cached_ip_db_problem`): it must be a
+ * regular file (not a symlink) and, on POSIX, owned by the current user.
+ */
+function cachedIpDbProblem(info: Stats): string | null {
+  if (info.isSymbolicLink()) {
+    return 'it is a symlink';
+  }
+  if (!info.isFile()) {
+    return 'it is not a regular file';
+  }
+  const uid = effectiveUid();
+  if (uid !== undefined && info.uid !== uid) {
+    return 'it is owned by another user';
+  }
+  return null;
+}
+
+/**
+ * The cached download in `directory`, if it passes
+ * {@link cachedIpDbProblem}; otherwise `null`, with a warning unless
+ * `quiet`.
+ */
+async function usableCachedIpDb(
+  directory: string,
+  quiet = false,
+): Promise<string | null> {
+  const cachedPath = path.join(directory, IP_DB_FILE_NAME);
+  let info: Stats;
+  try {
+    info = await fs.lstat(cachedPath);
+  } catch {
+    return null; // No cached copy
+  }
+  const problem = cachedIpDbProblem(info);
+  if (problem === null) {
+    return cachedPath;
+  }
+  if (!quiet) {
+    logger.warning(
+      `Ignoring the cached IP database at ${cachedPath}: ${problem}`,
+    );
+  }
+  return null;
+}
+
+/** Whether `body` opens as a MMDB database. */
+function isValidIpDb(body: Uint8Array): boolean {
+  try {
+    const buffer = Buffer.from(body.buffer, body.byteOffset, body.byteLength);
+    new Reader<MmdbResponse>(buffer);
+    return true;
+  } catch {
+    // maxmind throws for a file that is not a MMDB; anything it throws
+    // means the same here, so the body never becomes the cached copy.
+    return false;
+  }
+}
+
+/**
+ * Writes `data` to a new, uniquely named file created exclusively in the
+ * directory of `filePath` (mode 0600; never an existing file or a symlink),
+ * then renames it over `filePath`: an atomic rename replaces a symlink at
+ * `filePath` as a directory entry instead of following it.
+ */
 async function writeFileAtomically(
   filePath: string,
   data: Uint8Array,
 ): Promise<void> {
   const tmpPath = `${filePath}.${process.pid}.${randomUUID()}.tmp`;
   try {
-    await writeFile(tmpPath, data, { flag: 'wx', mode: 0o600 });
-    await rename(tmpPath, filePath);
+    await fs.writeFile(tmpPath, data, { flag: 'wx', mode: 0o600 });
+    await fs.rename(tmpPath, filePath);
   } catch (error) {
-    await rm(tmpPath, { force: true });
+    await fs.rm(tmpPath, { force: true });
     throw error;
   }
 }
 
-/** Throws unless `body` opens as a MMDB database. */
-function assertValidIpDb(body: Uint8Array): void {
-  try {
-    const buffer = Buffer.from(body.buffer, body.byteOffset, body.byteLength);
-    new Reader<MmdbResponse>(buffer);
-  } catch (error) {
-    throw new Error(
-      `Downloaded file is not a valid MMDB database: ${(error as Error).message}`,
+/** Uses the bundled copy, or warns that there is none. */
+async function useBundledIpDb(): Promise<void> {
+  const bundledPath = await getBundledIpDbPath();
+  if (bundledPath === null) {
+    logger.warning(
+      'No bundled IP database found; install @tsdmarc/ipinfo-lite or set ip_db_path',
     );
+    return;
   }
+  ipInfoState.ipDbPath = bundledPath;
+  logger.info('Using bundled IP database');
 }
 
 /**
@@ -217,8 +400,19 @@ function assertValidIpDb(body: Uint8Array): void {
  * locally. An existing `localFilePath` is used as-is, with no download. On
  * download failure (or when offline), a previously cached download is used
  * if available, falling back to the bundled copy from `@tsdmarc/ipinfo-lite`.
- * A download that isn't a MMDB database counts as a failure: parsedmarc
- * saves it over the cached copy, and every lookup fails from then on.
+ *
+ * The download is cached as `ipinfo_lite.mmdb` in a per-user directory
+ * (`$XDG_CACHE_HOME/tsdmarc` or `~/.cache/tsdmarc`;
+ * `%LOCALAPPDATA%\tsdmarc\cache` on Windows), which must be a real
+ * directory, not a symlink, writable, and on POSIX owned by the current
+ * user and not group- or world-writable; otherwise a private temporary
+ * directory is used for this process only. With `offline` or
+ * `alwaysUseLocalFile` nothing is downloaded, so no directory is created: a
+ * cached copy is looked for only in the directory an earlier download in
+ * this process used, else in the per-user directory if it already exists
+ * and passes the same checks. A download that isn't a MMDB database is
+ * discarded, and the cached copy is used only if it is a regular file (not
+ * a symlink) owned by the current user.
  */
 export async function loadIpDb(options: LoadIpDbOptions = {}): Promise<void> {
   const url = options.url ?? DEFAULT_IP_DB_URL;
@@ -230,7 +424,30 @@ export async function loadIpDb(options: LoadIpDbOptions = {}): Promise<void> {
     return;
   }
 
-  if (!(options.offline || options.alwaysUseLocalFile)) {
+  const download = !(options.offline || options.alwaysUseLocalFile);
+  let cacheDir: string | null;
+  if (download) {
+    try {
+      cacheDir = await ipDbCacheDir();
+    } catch (error) {
+      // Only the temporary-directory fallback can throw.
+      logger.warning(
+        `Failed to create a temporary IP database cache: ${(error as Error).message}`,
+      );
+      cacheDir = null;
+    }
+  } else {
+    // No download, so nothing to cache: look for an earlier download
+    // without creating a directory or warning about one.
+    cacheDir = await existingIpDbCacheDir();
+  }
+  if (cacheDir === null) {
+    await useBundledIpDb();
+    return;
+  }
+  const cachedPath = path.join(cacheDir, IP_DB_FILE_NAME);
+
+  if (download) {
     try {
       logger.debug(`Trying to fetch IP database from ${redactUrl(url)}...`);
       const response = await httpGet(url, {
@@ -239,15 +456,13 @@ export async function loadIpDb(options: LoadIpDbOptions = {}): Promise<void> {
         maxBytes: MAX_IP_DB_BYTES,
       });
       response.raiseForStatus();
-      assertValidIpDb(response.body);
-      const cachedPath = path.join(
-        await ensureCacheDirectory(),
-        IP_DB_FILE_NAME,
-      );
-      await writeFileAtomically(cachedPath, response.body);
-      ipInfoState.ipDbPath = cachedPath;
-      logger.info('IP database updated successfully');
-      return;
+      if (isValidIpDb(response.body)) {
+        await writeFileAtomically(cachedPath, response.body);
+        ipInfoState.ipDbPath = cachedPath;
+        logger.info('IP database updated successfully');
+        return;
+      }
+      logger.warning('Downloaded IP database is not a valid MMDB file');
     } catch (error) {
       if (error instanceof HTTPError || error instanceof InvalidURL) {
         logger.warning(
@@ -262,23 +477,15 @@ export async function loadIpDb(options: LoadIpDbOptions = {}): Promise<void> {
   }
 
   // Fall back to a previously cached copy if available
-  const cachedPath = await existingCachedFile(IP_DB_FILE_NAME);
-  if (cachedPath !== null) {
-    ipInfoState.ipDbPath = cachedPath;
+  const cached = await usableCachedIpDb(cacheDir);
+  if (cached !== null) {
+    ipInfoState.ipDbPath = cached;
     logger.info('Using cached IP database');
     return;
   }
 
   // Final fallback: bundled copy
-  const bundledPath = await getBundledIpDbPath();
-  if (bundledPath === null) {
-    logger.warning(
-      'No bundled IP database found; install @tsdmarc/ipinfo-lite or set ip_db_path',
-    );
-    return;
-  }
-  ipInfoState.ipDbPath = bundledPath;
-  logger.info('Using bundled IP database');
+  await useBundledIpDb();
 }
 
 /**
@@ -509,7 +716,7 @@ export async function getIpDatabasePath(
     ipInfoState.lastLoggedIpDbPath = selected;
   }
 
-  const { mtimeMs } = await stat(selected);
+  const { mtimeMs } = await fs.stat(selected);
   if (Date.now() - mtimeMs > IP_DB_MAX_AGE_MS) {
     logger.warning('IP database is more than a month old');
   }
@@ -535,7 +742,7 @@ let unreadableDb: Omit<OpenReader, 'reader'> | null = null;
 
 /** The reader of a database file, or `null` when it can't be opened. */
 async function getReader(dbPath: string): Promise<Reader<MmdbResponse> | null> {
-  const { mtimeMs, size } = await stat(dbPath);
+  const { mtimeMs, size } = await fs.stat(dbPath);
   if (
     openReader !== null &&
     openReader.path === dbPath &&
@@ -553,7 +760,7 @@ async function getReader(dbPath: string): Promise<Reader<MmdbResponse> | null> {
     return null;
   }
   try {
-    const reader = new Reader<MmdbResponse>(await readFile(dbPath));
+    const reader = new Reader<MmdbResponse>(await fs.readFile(dbPath));
     openReader = { path: dbPath, mtimeMs, size, reader };
     return reader;
   } catch (error) {
@@ -586,8 +793,9 @@ async function openIpDatabase(
   if (reader !== null) {
     return reader;
   }
+  const cacheDir = await existingIpDbCacheDir();
   const fallbacks = [
-    await existingCachedFile(IP_DB_FILE_NAME),
+    cacheDir === null ? null : await usableCachedIpDb(cacheDir, true),
     await getBundledIpDbPath(),
   ];
   for (const fallback of fallbacks) {
@@ -762,7 +970,7 @@ async function fetchReverseDnsMap(
         options.localFilePath ?? getResourcePath('base_reverse_dns_map.csv');
       // Python's text-mode open() translates \r\n and \r to \n (universal
       // newlines); the downloaded text goes to csv untranslated.
-      const text = await readFile(filePath, 'utf8');
+      const text = await fs.readFile(filePath, 'utf8');
       loadCsv(loaded, text.replaceAll(UNIVERSAL_NEWLINE, '\n'));
     }
   } finally {
@@ -806,77 +1014,6 @@ export async function getServiceFromReverseDnsBaseDomain(
   return reverseDnsMap.get(key) ?? { name: key, type: null };
 }
 
-/**
- * The network lookups one aggregate report may still make. parsedmarc has no
- * such limit: records are resolved one at a time, a failed lookup takes
- * seconds, and a sender choosing addresses that fail can hold a small
- * report for days. Past a limit the report keeps all its records, without
- * reverse DNS.
- */
-export class ReportLookupBudget {
-  private readonly maxLookups: number;
-  private readonly maxFailures: number;
-  private readonly maxTimeMs: number;
-  private lookups = 0;
-  private failures = 0;
-  private spentMs = 0;
-  private warned = false;
-  /**
-   * What this report's lookups found for IPs the shared cache doesn't keep
-   * (no PTR record, ASN not in the map): a repeated address costs one
-   * lookup per report, not one per record.
-   */
-  private readonly uncached = new Map<string, IPAddressInfo>();
-
-  constructor(config: ParserConfig) {
-    this.maxLookups = config.maxLookupsPerReport;
-    this.maxFailures = config.maxFailedLookupsPerReport;
-    this.maxTimeMs = config.maxLookupTimePerReport * 1000;
-  }
-
-  /** Whether one more IP may use the network; counts it if so. */
-  take(): boolean {
-    const exhausted =
-      (this.maxLookups > 0 && this.lookups >= this.maxLookups) ||
-      (this.maxFailures > 0 && this.failures >= this.maxFailures) ||
-      (this.maxTimeMs > 0 && this.spentMs >= this.maxTimeMs);
-    if (!exhausted) {
-      this.lookups += 1;
-      return true;
-    }
-    if (!this.warned) {
-      this.warned = true;
-      logger.warning(
-        `Report reached its limit of network lookups (${this.lookups} made, ${this.failures} failed, ${Math.round(this.spentMs / 1000)} s): ` +
-          'the remaining source IPs get no reverse DNS',
-      );
-    }
-    return false;
-  }
-
-  /** Count the time of a lookup against the report. */
-  charge(elapsedMs: number): void {
-    this.spentMs += elapsedMs;
-  }
-
-  /** What an earlier record of this report found for `ipAddress`. */
-  recall(ipAddress: string): IPAddressInfo | undefined {
-    return this.uncached.get(ipAddress);
-  }
-
-  /** Keep what was found for an IP the shared cache doesn't keep. */
-  remember(info: IPAddressInfo): void {
-    this.uncached.set(info.ipAddress, info);
-  }
-
-  /** Count a DNS error, unless it is a real answer that there is no PTR. */
-  recordError(error: DNSException): void {
-    if (!(error instanceof NXDOMAIN || error instanceof NoAnswer)) {
-      this.failures += 1;
-    }
-  }
-}
-
 export interface GetIpAddressInfoOptions {
   /**
    * Take every option below from this config (its IP address cache,
@@ -884,8 +1021,6 @@ export interface GetIpAddressInfoOptions {
    * `get_ip_address_info()`. Options given alongside it are ignored.
    */
   config?: ParserConfig | null;
-  /** Limits on the network lookups of the report this IP comes from. */
-  lookupBudget?: ReportLookupBudget | null;
   /** Path to a MMDB file from IPinfo, MaxMind, or DBIP. */
   ipDbPath?: string | null;
   /** Path to a reverse DNS map file. */
@@ -962,29 +1097,17 @@ export async function getIpAddressInfo(
     asName: null,
     asDomain: null,
   };
-  const lookupBudget = input.lookupBudget ?? null;
-  const recalled = lookupBudget?.recall(ipAddress);
-  if (recalled !== undefined) {
-    return { ...recalled };
-  }
-  const useNetwork = lookupBudget?.take() ?? true;
-  const lookupStart = performance.now();
   let reverseDns: string | null = null;
-  if (!offline && useNetwork) {
+  if (!offline) {
     reverseDns = await getReverseDns(ipAddress, {
       nameservers: options.nameservers ?? null,
       timeout: options.timeout ?? DEFAULT_DNS_TIMEOUT,
       retries: options.retries ?? DEFAULT_DNS_MAX_RETRIES,
-      onError: error => lookupBudget?.recordError(error),
     });
   }
   const dbRecord = await getIpAddressDbRecord(ipAddress, {
     dbPath: options.ipDbPath ?? null,
-    skipApi: !useNetwork,
   });
-  if (useNetwork) {
-    lookupBudget?.charge(performance.now() - lookupStart);
-  }
   info.country = dbRecord.country;
   info.asn = dbRecord.asn;
   info.asName = dbRecord.asName;
@@ -1042,12 +1165,168 @@ export async function getIpAddressInfo(
     info.type === null &&
     info.name !== null &&
     info.name === info.asName;
-  if (cache !== null && !weakFallback && useNetwork) {
+  if (cache !== null && !weakFallback) {
     cache.set(ipAddress, info);
     logger.debug(`IP address ${ipAddress} added to cache`);
-  } else if (useNetwork) {
-    lookupBudget?.remember({ ...info });
   }
 
   return info;
+}
+
+/**
+ * The clock the reverse DNS budget reads, in seconds (parsedmarc's
+ * `time.monotonic`). Exported so tests can replace it.
+ */
+export const reverseDnsClock: { monotonic: () => number } = {
+  monotonic: (): number => performance.now() / 1000,
+};
+
+/** The budget options of a {@link ParserConfig}. */
+export type ReverseDnsBudgetLimits = Pick<
+  ParserConfig,
+  | 'maxFailedLookupTimePerReport'
+  | 'maxLookupTimePerReport'
+  | 'maxLookupsPerReport'
+>;
+
+/**
+ * Per-report state that bounds the time an aggregate report spends in
+ * reverse DNS lookups (parsedmarc's `_ReverseDNSBudget`,
+ * GHSA-rwfh-ww9c-jm9m). A limit of `0` is no limit.
+ */
+export class ReverseDnsBudget {
+  /**
+   * Seconds of failed or slow lookups the report may still spend
+   * (`maxFailedLookupTimePerReport`, parsedmarc's
+   * `MAX_FAILED_REVERSE_DNS_SECONDS_PER_REPORT`).
+   */
+  secondsLeft: number;
+  /**
+   * Seconds of lookups of any kind the report may still spend
+   * (`maxLookupTimePerReport`, parsedmarc's
+   * `MAX_REVERSE_DNS_SECONDS_PER_REPORT`).
+   */
+  totalSecondsLeft: number;
+  /** Online lookups the report may still make (`maxLookupsPerReport`; not in parsedmarc). */
+  lookupsLeft: number;
+  /**
+   * Source information already produced in this report, by lowercase IP
+   * address, so each distinct IP is looked up at most once per report.
+   */
+  readonly memo: Map<string, IPAddressInfo> = new Map();
+  /**
+   * Whether a budget is spent; the report's remaining IPs are then enriched
+   * from the local IP database and reverse DNS map only.
+   */
+  exhausted = false;
+  /** The limits, for the warnings. */
+  readonly limits: Readonly<ReverseDnsBudgetLimits>;
+
+  constructor(
+    limits: ReverseDnsBudgetLimits = {
+      maxFailedLookupTimePerReport: MAX_FAILED_REVERSE_DNS_SECONDS_PER_REPORT,
+      maxLookupTimePerReport: MAX_REVERSE_DNS_SECONDS_PER_REPORT,
+      maxLookupsPerReport: 0,
+    },
+  ) {
+    this.limits = {
+      maxFailedLookupTimePerReport: limits.maxFailedLookupTimePerReport,
+      maxLookupTimePerReport: limits.maxLookupTimePerReport,
+      maxLookupsPerReport: limits.maxLookupsPerReport,
+    };
+    this.secondsLeft = limitOrInfinity(limits.maxFailedLookupTimePerReport);
+    this.totalSecondsLeft = limitOrInfinity(limits.maxLookupTimePerReport);
+    this.lookupsLeft = limitOrInfinity(limits.maxLookupsPerReport);
+  }
+}
+
+function limitOrInfinity(limit: number): number {
+  return limit > 0 ? limit : Number.POSITIVE_INFINITY;
+}
+
+const REVERSE_DNS_BUDGET_FALLBACK =
+  '; the remaining records are enriched from the local IP database and ' +
+  'reverse DNS map only';
+
+/** Python's `f"{seconds:.0f}"`: round half to even. */
+function formatSeconds(seconds: number): string {
+  const floor = Math.floor(seconds);
+  const fraction = seconds - floor;
+  let rounded = Math.round(seconds);
+  if (fraction === 0.5) {
+    rounded = floor % 2 === 0 ? floor : floor + 1;
+  }
+  return String(rounded);
+}
+
+/**
+ * The source information of one record's `source_ip` (parsedmarc's
+ * `_enrich_record_source`).
+ *
+ * A record's source IP is chosen by the report's sender, and a reverse zone
+ * that never answers costs the whole DNS lifetime, so the time of every
+ * online lookup (reverse DNS map and PSL downloads and the IPinfo API
+ * included) is charged to `budget` once it returns. A lookup that returns
+ * no PTR, or takes at least `SLOW_REVERSE_DNS_SECONDS` even though it found
+ * one, is charged to the failed-or-slow budget; every lookup is charged to
+ * the total budget. Once either is spent (or the report made
+ * `maxLookupsPerReport` online lookups), one warning names the limit
+ * reached, and the remaining IPs are looked up `offline` without the IP
+ * address cache (neither read nor written, because the IP may well have a
+ * PTR); the IPinfo API is still asked. An IP already seen in this report is
+ * answered from `budget.memo` and not charged. `offline` lookups are never
+ * charged or counted.
+ */
+export async function enrichRecordSource(
+  sourceIp: string,
+  config: ParserConfig,
+  budget: ReverseDnsBudget,
+): Promise<IPAddressInfo> {
+  const ip = sourceIp.toLowerCase();
+  const known = budget.memo.get(ip);
+  if (known !== undefined) {
+    return { ...known };
+  }
+  const common = optionsFromConfig(config);
+  let result: IPAddressInfo;
+  if (budget.exhausted || config.offline) {
+    result = await getIpAddressInfo(ip, {
+      ...common,
+      offline: true,
+      cache: budget.exhausted ? null : common.cache,
+    });
+  } else {
+    const start = reverseDnsClock.monotonic();
+    result = await getIpAddressInfo(ip, { ...common, offline: false });
+    const elapsed = reverseDnsClock.monotonic() - start;
+    budget.totalSecondsLeft -= elapsed;
+    budget.lookupsLeft -= 1;
+    if (result.reverseDns === null || elapsed >= SLOW_REVERSE_DNS_SECONDS) {
+      budget.secondsLeft -= elapsed;
+    }
+    const { limits } = budget;
+    if (budget.secondsLeft <= 0) {
+      budget.exhausted = true;
+      logger.warning(
+        'Reverse DNS lookups for this report failed or were slow for ' +
+          `${formatSeconds(limits.maxFailedLookupTimePerReport)} seconds` +
+          REVERSE_DNS_BUDGET_FALLBACK,
+      );
+    } else if (budget.totalSecondsLeft <= 0) {
+      budget.exhausted = true;
+      logger.warning(
+        'Reverse DNS lookups for this report took more than ' +
+          `${formatSeconds(limits.maxLookupTimePerReport)} seconds` +
+          REVERSE_DNS_BUDGET_FALLBACK,
+      );
+    } else if (budget.lookupsLeft <= 0) {
+      budget.exhausted = true;
+      logger.warning(
+        `Reverse DNS lookups for this report reached ${limits.maxLookupsPerReport} source IPs` +
+          REVERSE_DNS_BUDGET_FALLBACK,
+      );
+    }
+  }
+  budget.memo.set(ip, { ...result });
+  return result;
 }

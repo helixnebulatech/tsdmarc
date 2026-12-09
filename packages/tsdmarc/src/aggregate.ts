@@ -64,7 +64,7 @@ import type {
 } from './types';
 import type { PyDateTime } from './utils/datetime';
 import { getBaseDomain } from './utils/domains';
-import { getIpAddressInfo, ReportLookupBudget } from './utils/ip-info';
+import { enrichRecordSource, ReverseDnsBudget } from './utils/ip-info';
 import { PY_WS_CLASS } from './utils/py-str';
 import { pyRepr, pyStr } from './utils/python';
 import { sanitizeForLog } from './utils/sanitize';
@@ -592,7 +592,7 @@ export async function parseReportRecord(
   record: unknown,
   config: ParserConfig,
   isRfc9990 = false,
-  lookupBudget: ReportLookupBudget | null = null,
+  dnsBudget: ReverseDnsBudget | null = null,
 ): Promise<RecordWithoutInterval> {
   // Python starts with `record = record.copy()`, so a record that is not a
   // dict (`<record>text</record>`, `<record/>`) fails with AttributeError.
@@ -604,7 +604,11 @@ export async function parseReportRecord(
   if (typeof sourceIp !== 'string') {
     throw noAttribute(sourceIp, 'lower');
   }
-  const source = await getIpAddressInfo(sourceIp, { config, lookupBudget });
+  const source = await enrichRecordSource(
+    sourceIp,
+    config,
+    dnsBudget ?? new ReverseDnsBudget(config),
+  );
   const count = pyIntExact(getItem(row, 'count'));
 
   const policyEvaluated = dictCopy(getItem(row, 'policy_evaluated'));
@@ -959,8 +963,8 @@ async function buildReport(
 
   const records: AggregateRecord[] = [];
   const reportRecords = getItem(report, 'record');
+  const dnsBudget = new ReverseDnsBudget(config);
   if (Array.isArray(reportRecords)) {
-    const lookupBudget = new ReportLookupBudget(config);
     for (let index = 0; index < reportRecords.length; index += 1) {
       if (keepAlive !== null && index > 0 && index % 20 === 0) {
         logger.debug('Sending keepalive cmd');
@@ -972,7 +976,7 @@ async function buildReport(
           reportRecords[index],
           config,
           isRfc9990,
-          lookupBudget,
+          dnsBudget,
         );
         appendParsedRecord(
           parsed,
@@ -999,7 +1003,12 @@ async function buildReport(
       }
     }
   } else {
-    const parsed = await parseReportRecord(reportRecords, config, isRfc9990);
+    const parsed = await parseReportRecord(
+      reportRecords,
+      config,
+      isRfc9990,
+      dnsBudget,
+    );
     appendParsedRecord(
       parsed,
       records,

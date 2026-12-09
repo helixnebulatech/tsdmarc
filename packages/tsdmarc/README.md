@@ -89,7 +89,8 @@ Every parsing function (`parseReportFile`, `parseReportEmail`, `parseAggregateRe
 | `maxNormalizedRecords` | `250000` | Most records of an aggregate report once split into daily buckets (`0`: no limit). Not in parsedmarc. |
 | `maxXmlDepth` / `maxXmlNodes` | `100000` / `5000000` | Deepest nesting, and most elements and attributes, in an aggregate report's XML (`0`: no limit). Not in parsedmarc. |
 | `maxSmtpTlsReportSize` | 10 MiB | Largest SMTP TLS report JSON (`0`: no limit). Not in parsedmarc. |
-| `maxLookupsPerReport` / `maxFailedLookupsPerReport` / `maxLookupTimePerReport` | `100000` / `256` / `600` | Network lookups, failed reverse DNS lookups, and seconds of lookups, per aggregate report; past any of them, the remaining IPs only get the IP database (`0`: no limit). Not in parsedmarc. |
+| `maxFailedLookupTimePerReport` / `maxLookupTimePerReport` | `120` / `600` | Seconds one aggregate report may spend in reverse DNS lookups that find no PTR or take at least 1 s, and in all lookups (parsedmarc's fixed limits); past either, the remaining IPs are enriched from the local IP database and reverse DNS map only, without the IP cache (`0`: no limit). |
+| `maxLookupsPerReport` | `100000` | Online lookups per aggregate report, handled like the time limits (`0`: no limit). Not in parsedmarc. `maxFailedLookupsPerReport` is deprecated and no longer used. |
 | `jobTimeout` | `3600` | Seconds one email or file may take to parse (`0`: no limit). Not in parsedmarc. |
 | `maxWorkerHeapMb` | `2048` | Heap limit of each parsing worker, in MiB (`0`: the runtime's). Not in parsedmarc. |
 

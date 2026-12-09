@@ -583,6 +583,7 @@ describe('TestParseConfigGeneral', () => {
     ['job_timeout', 'jobTimeout', 3600],
     ['max_lookups_per_report', 'maxLookupsPerReport', 100_000],
     ['max_failed_lookups_per_report', 'maxFailedLookupsPerReport', 256],
+    ['max_failed_lookup_time_per_report', 'maxFailedLookupTimePerReport', 120],
     ['max_lookup_time_per_report', 'maxLookupTimePerReport', 600],
     ['max_worker_heap_mb', 'maxWorkerHeapMb', 2048],
   ] as const)(
@@ -603,6 +604,20 @@ describe('TestParseConfigGeneral', () => {
       );
     },
   );
+
+  it('warns that max_failed_lookups_per_report is no longer used', async () => {
+    const logs = captureLogs();
+    try {
+      await parsed(
+        configWith('general', { max_failed_lookups_per_report: '10' }),
+      );
+    } finally {
+      logs.restore();
+    }
+    expect(logs.output).toContain(
+      'WARNING:tsdmarc:[general] max_failed_lookups_per_report is deprecated and no longer used; reverse DNS failures are limited by max_failed_lookup_time_per_report (seconds)',
+    );
+  });
 
   it.each([
     ['elasticsearch', 'elasticsearchMaxIndexesPerReport'],

@@ -262,6 +262,17 @@ async function parseGeneral(
       general,
       'max_failed_lookups_per_report',
     );
+    logger.warning(
+      '[general] max_failed_lookups_per_report is deprecated and no longer ' +
+        'used; reverse DNS failures are limited by ' +
+        'max_failed_lookup_time_per_report (seconds)',
+    );
+  }
+  if (general.has('max_failed_lookup_time_per_report')) {
+    opts.maxFailedLookupTimePerReport = nonNegativeInt(
+      general,
+      'max_failed_lookup_time_per_report',
+    );
   }
   if (general.has('max_lookup_time_per_report')) {
     opts.maxLookupTimePerReport = nonNegativeInt(

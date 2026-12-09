@@ -475,6 +475,11 @@ describe('the limits added by tsdmarc', () => {
       'max_failed_lookups_per_report',
     ],
     [
+      'GENERAL_MAX_FAILED_LOOKUP_TIME_PER_REPORT',
+      'general',
+      'max_failed_lookup_time_per_report',
+    ],
+    [
       'GENERAL_MAX_LOOKUP_TIME_PER_REPORT',
       'general',
       'max_lookup_time_per_report',

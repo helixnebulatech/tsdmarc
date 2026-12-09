@@ -6,6 +6,7 @@ import {
   DEFAULT_MAX_WORKER_HEAP_MB,
   ExpiringDict,
   IP_ADDRESS_CACHE,
+  newSeenAggregateReportIds,
   parserConfigFromState,
   parserConfigToState,
   replaceParserConfig,
@@ -226,5 +227,59 @@ describe('ExpiringDict', () => {
     expect(() => new ExpiringDict({ maxLen: 1, maxAgeSeconds: -1 })).toThrow(
       RangeError,
     );
+  });
+});
+
+describe('TestSeenReportCache', () => {
+  // parsedmarc's SeenReportCache drops expired entries on insert
+  // (GHSA-9fw6-mwqr-p43m); tsdmarc's ExpiringDict always does. Storage is
+  // read directly, since get()/has() would expire a stale entry on read.
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  const stored = (cache: ExpiringDict<string, boolean>): string[] => [
+    ...(cache as unknown as { entries: Map<string, unknown> }).entries.keys(),
+  ];
+
+  it('test_expired_entry_is_removed_when_another_is_added', () => {
+    vi.useFakeTimers();
+    const cache = newSeenAggregateReportIds();
+    cache.set('old', true);
+    vi.advanceTimersByTime(7_200_000);
+    cache.set('new', true);
+    expect(stored(cache)).toEqual(['new']);
+  });
+
+  it('test_unexpired_entry_survives_the_next_insert', () => {
+    vi.useFakeTimers();
+    const cache = newSeenAggregateReportIds();
+    cache.set('recent', true);
+    vi.advanceTimersByTime(60_000);
+    cache.set('new', true);
+    expect(stored(cache)).toEqual(['recent', 'new']);
+    expect(cache.has('recent')).toBe(true);
+  });
+
+  it('test_re_added_key_moves_to_the_tail', () => {
+    vi.useFakeTimers();
+    const cache = newSeenAggregateReportIds();
+    cache.set('A', true);
+    vi.advanceTimersByTime(1000);
+    cache.set('B', true);
+    vi.advanceTimersByTime(1_800_000);
+    cache.set('A', true);
+    vi.advanceTimersByTime(1_900_000);
+    cache.set('C', true);
+    expect(stored(cache)).toEqual(['A', 'C']);
+    expect(cache.has('A')).toBe(true);
+  });
+
+  it('test_default_seen_report_cache_is_bounded', () => {
+    const cache = newSeenAggregateReportIds();
+    expect(cache.maxLen).toBe(100_000);
+    expect(cache.maxAgeSeconds).toBe(3600);
+    expect(SEEN_AGGREGATE_REPORT_IDS.maxLen).toBe(100_000);
+    expect(SEEN_AGGREGATE_REPORT_IDS.maxAgeSeconds).toBe(3600);
   });
 });
