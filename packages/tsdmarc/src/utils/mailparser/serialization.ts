@@ -2,9 +2,19 @@
 // budget on the text generated for multipart attachments, which copy their
 // whole subtree once per nesting level.
 
+import { RecursionError } from '../py-email/errors';
 import type { WriteBudget } from '../py-email/generator';
 import type { Message } from '../py-email/message';
 import { pyLen } from '../py-str';
+
+/**
+ * Frames, `bounded_flatten()` being the first, that the generator can stack
+ * when mail-parser copies an attached container: with Python 3.14's
+ * default recursion limit, a top-level `parse_from_string()` call leaves
+ * 987 below `_parse_part()` → `as_string_safe()`. Each nesting level costs
+ * five (see `WriteBudget.reach`), so a copy fails from about 196 levels.
+ */
+export const FLATTEN_MAX_FRAMES = 987;
 
 /** mail-parser's `SerializationLimitError`. */
 export class SerializationLimitError extends Error {
@@ -75,6 +85,17 @@ export class SerializationBudget implements WriteBudget {
     const [, nodes, work] = this.weights.get(part) as Weight;
     if (nodes > this.nodes || work > this.characters) {
       throw new SerializationLimitError('container preflight budget');
+    }
+  }
+
+  /**
+   * Python's stack: the generator recurses once per nesting level, so
+   * copying a deeply nested container raises `RecursionError`, which
+   * mail-parser handles like a spent budget.
+   */
+  reach(frames: number): void {
+    if (frames > FLATTEN_MAX_FRAMES) {
+      throw new RecursionError();
     }
   }
 

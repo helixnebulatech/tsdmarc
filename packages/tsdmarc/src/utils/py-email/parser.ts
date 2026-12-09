@@ -27,11 +27,29 @@ const NL_END = /(?:\r\n|\r|\n)$/u;
 const BOUNDARY_END = /(--)?[ \t]*(\r\n|\r|\n)?$/uy;
 
 /**
- * Nesting levels `email.message_from_string()` parses when called from a
- * module's top level: CPython's default recursion limit (1000) leaves room
- * for 987 nested `_parsegen` generators before it raises `RecursionError`.
+ * How deep a parse nests before CPython runs out of recursion depth, in
+ * levels below the message (which is level 0): every level is one more
+ * `_parsegen` generator, and a part's parser reads its parent's content
+ * type (`_new_message()`) a few frames further down, a multipart its
+ * boundary (`get_boundary()`) a few more.
  */
-export const MESSAGE_FROM_STRING_MAX_NESTING = 987;
+export interface MaxNesting {
+  /** Deepest level of any part. */
+  readonly parts: number;
+  /** Deepest level of a multipart, whose `get_boundary()` goes deeper. */
+  readonly multiparts: number;
+}
+
+/**
+ * The nesting `email.message_from_string()` parses when called from a
+ * module's top level, with CPython's default recursion limit (1000):
+ * 987 levels, a multipart at level 987 raising `RecursionError` already
+ * (measured with Python 3.14).
+ */
+export const MESSAGE_FROM_STRING_MAX_NESTING: MaxNesting = {
+  parts: 987,
+  multiparts: 986,
+};
 
 /**
  * Limits on the work of one parse, as mailsuite's `_BoundedFeedParser`
@@ -340,7 +358,7 @@ class FeedParser {
   // Headers are complete before the first child exists, so the answer is
   // kept instead.
   private readonly digests = new Set<Message>();
-  private readonly maxNesting: number;
+  private readonly maxNesting: MaxNesting;
   private readonly limits: ParseLimits | null;
   private parts = 0;
   private headerLines = 0;
@@ -348,7 +366,7 @@ class FeedParser {
 
   constructor(
     text: string,
-    maxNesting: number,
+    maxNesting: MaxNesting,
     limits: ParseLimits | null,
     factory: () => Message = () => new Message(),
   ) {
@@ -416,7 +434,7 @@ class FeedParser {
     // Each nesting level is one more `_parsegen` generator in Python, which
     // raises RecursionError past the interpreter's recursion limit. The
     // ancestors on the stack are this message's nesting level.
-    if (this.msgstack.length > this.maxNesting) {
+    if (this.msgstack.length > this.maxNesting.parts) {
       throw new RecursionError();
     }
     this.newMessage();
@@ -481,6 +499,10 @@ class FeedParser {
   }
 
   private parseMultipart(cur: Message): void {
+    // `get_boundary()` runs deeper than the part's own generator.
+    if (this.msgstack.length - 1 > this.maxNesting.multiparts) {
+      throw new RecursionError();
+    }
     const boundary = cur.getBoundary();
     if (boundary === undefined) {
       cur.defects.push(new NoBoundaryInMultipartDefect());
@@ -619,7 +641,7 @@ class FeedParser {
  * `email.message_from_string(text)` with the compat32 policy.
  *
  * Throws {@link RecursionError} for a message nested deeper than
- * `maxNesting` levels (multipart or message/* parts), where CPython runs
+ * `maxNesting` allows (a number applies to every part), where CPython runs
  * out of recursion depth; the default is what a top-level call allows.
  * With `limits`, it is mailsuite's bounded parser instead: it throws
  * {@link MessageLimitExceeded} as soon as a count goes past its limit (see
@@ -627,9 +649,13 @@ class FeedParser {
  */
 export function messageFromString(
   text: string,
-  maxNesting: number = MESSAGE_FROM_STRING_MAX_NESTING,
+  maxNesting: MaxNesting | number = MESSAGE_FROM_STRING_MAX_NESTING,
   limits: ParseLimits | null = null,
   factory?: () => Message,
 ): Message {
-  return new FeedParser(text, maxNesting, limits, factory).parse();
+  const nesting =
+    typeof maxNesting === 'number'
+      ? { parts: maxNesting, multiparts: maxNesting }
+      : maxNesting;
+  return new FeedParser(text, nesting, limits, factory).parse();
 }

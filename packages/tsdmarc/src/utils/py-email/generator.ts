@@ -43,6 +43,75 @@ const NEWLINE_WITHOUT_FWSP = /\r\n[^ \t]|\r[^ \n\t]|\n[^ \t]/u;
  */
 export interface WriteBudget {
   spend: (characters: number, nodes: number) => void;
+  /**
+   * Called with the depth of Python's stack, in frames counted from
+   * `bounded_flatten()` (1), before the generator goes that deep (see
+   * {@link entryFrames}); throws `RecursionError` past the interpreter's
+   * limit.
+   */
+  reach?: (frames: number) => void;
+}
+
+// Python's frames, counted from `bounded_flatten()` = 1, while mail-parser's
+// `_BudgetGenerator` writes a `RecoveringMessage`; measured with Python 3.14.
+// `_BudgetGenerator.flatten()`, `Generator.flatten()`, then the `_write()`
+// of the message `bounded_flatten()` was given.
+const FIRST_WRITE_FRAME = 4;
+// A sub-part's `_write()` is five frames below its container's: `_dispatch`,
+// the handler, `_BudgetGenerator.flatten()`, `Generator.flatten()`, `_write`.
+// `multipart/signed` adds `_handle_multipart_signed()`.
+const SUBPART_FRAMES = 5;
+// From a multipart's `_write()`: `_dispatch`, `_handle_multipart`, then
+// `get_boundary()` → `_decoded_boundary()` → `get_param()` →
+// `_get_params_preserve()` → `get()` → `header_fetch_parse()` twice →
+// `_sanitize_header()` → `_has_surrogates()`, after the sub-parts.
+const BOUNDARY_FRAMES = 11;
+const NON_ASCII = /[^\0-\x7f]/u;
+
+/**
+ * The deepest frame, relative to its `_write()`, that writing `message`
+ * reaches before its sub-parts are written (its headers never go deeper):
+ *
+ * - 2: `_new_buffer()` → `_TextBuffer.__init__()`;
+ * - 8 when it has a Content-Type, else 4: `_dispatch()` →
+ *   `get_content_maintype()` → `get_content_type()` → `get()` →
+ *   `header_fetch_parse()` twice → `_sanitize_header()` → `_has_surrogates()`;
+ * - a container's `get_payload()` → `get_payload()` → `is_multipart()`: 5;
+ * - a text part's `get_payload()`: 5, 9 with a Content-Transfer-Encoding
+ *   (read through `get()`), and for a non-ASCII payload 12 with a
+ *   Content-Type (`_ill_formed_charset()` → `get_content_charset()` →
+ *   `get_param()` → `_get_params_preserve()` → `get()` → ...), else 7;
+ * - writing a text body: `_write_lines()` → `write()` → `write()` →
+ *   `spend()`, 6.
+ *
+ * Checked against the frames Python reaches for every part of mail-parser's
+ * test corpus. Not modelled: the copy `_handle_text()` makes of a payload
+ * with surrogates (only a hand-built string has one).
+ */
+function entryFrames(message: Message, signed: number): number {
+  const hasType = message.get('content-type') !== undefined;
+  const dispatch = hasType ? 8 : 4;
+  const { payload } = message;
+  const main = message.getContentMaintype();
+  if (main === 'message') {
+    return Math.max(dispatch, Array.isArray(payload) ? 5 : 4);
+  }
+  if (main === 'multipart' && Array.isArray(payload)) {
+    return Math.max(dispatch, 5 + signed);
+  }
+  let read = 5;
+  if (typeof payload === 'string' && NON_ASCII.test(payload)) {
+    read = hasType ? 12 : 7;
+  }
+  if (message.get('content-transfer-encoding') !== undefined) {
+    read = Math.max(read, 9);
+  }
+  const write = main !== 'multipart' && payload ? 6 : 0;
+  return Math.max(dispatch, read + signed, write);
+}
+
+function signedFrames(message: Message): number {
+  return message.getContentType() === 'multipart/signed' ? 1 : 0;
 }
 
 /**
@@ -156,15 +225,18 @@ function handleMultipart(
   output: Output,
   message: Message,
   policy: Policy,
+  frame: number,
 ): void {
   const subparts = message.getPayload();
   if (typeof subparts === 'string') {
     output.write(subparts);
     return;
   }
+  const signed = signedFrames(message);
   const texts = (subparts ?? []).map(part =>
-    flattenSized(part, output.budget, policy),
+    flattenSized(part, output.budget, policy, frame + SUBPART_FRAMES + signed),
   );
+  output.budget?.reach?.(frame + BOUNDARY_FRAMES + signed);
   let boundary = message.getBoundary();
   if (boundary === undefined || (!boundary && !policy.keepsEmptyBoundary)) {
     // Only `boundary=""` gets here: Python makes up a random boundary and
@@ -221,25 +293,38 @@ function handleDeliveryStatus(
   output: Output,
   message: Message,
   policy: Policy,
+  frame: number,
 ): void {
   const blocks: string[] = [];
   const payload = message.getPayload();
   for (const part of Array.isArray(payload) ? payload : []) {
-    const [text] = flattenSized(part, output.budget, policy);
+    const [text] = flattenSized(
+      part,
+      output.budget,
+      policy,
+      frame + SUBPART_FRAMES,
+    );
     const lines = text.split(NL);
     blocks.push(lines.at(-1) === '' ? lines.slice(0, -1).join(NL) : text);
   }
   output.write(blocks.join(NL));
 }
 
-function handleMessage(output: Output, message: Message, policy: Policy): void {
+function handleMessage(
+  output: Output,
+  message: Message,
+  policy: Policy,
+  frame: number,
+): void {
   const { payload } = message;
   if (Array.isArray(payload)) {
     const first = payload[0];
     if (first === undefined) {
       throw new RangeError('list index out of range');
     }
-    output.write(...flattenSized(first, output.budget, policy));
+    output.write(
+      ...flattenSized(first, output.budget, policy, frame + SUBPART_FRAMES),
+    );
   } else if (payload !== null) {
     output.write(payload);
   }
@@ -249,15 +334,16 @@ function dispatch(
   output: Output,
   message: Message,
   policy: Policy,
+  frame: number,
 ): Munge | null {
   const main = message.getContentMaintype();
   const sub = message.getContentSubtype();
   if (main === 'multipart') {
-    handleMultipart(output, message, policy);
+    handleMultipart(output, message, policy, frame);
   } else if (main === 'message' && sub === 'delivery-status') {
-    handleDeliveryStatus(output, message, policy);
+    handleDeliveryStatus(output, message, policy, frame);
   } else if (main === 'message') {
-    handleMessage(output, message, policy);
+    handleMessage(output, message, policy, frame);
   } else {
     return handleText(output, message);
   }
@@ -268,17 +354,22 @@ function dispatch(
  * Flatten one message: headers, blank line, body. With a budget, also its
  * length in code points; Python writes the body to a buffer of its own,
  * then the headers and that buffer to the output, every write counted.
+ * `frame` is the depth of the message's `_write()` (see `WriteBudget.reach`).
  */
 function flattenSized(
   message: Message,
   budget: WriteBudget | null,
   policy: Policy,
+  frame: number = FIRST_WRITE_FRAME,
 ): [text: string, length: number] {
   if (budget !== null) {
+    // `_BudgetGenerator.flatten()` and its `spend()` frame.
+    budget.reach?.(frame - 1);
     budget.spend(0, 1);
+    budget.reach?.(frame + entryFrames(message, signedFrames(message)));
   }
   const body = new Output(budget);
-  const munge = dispatch(body, message, policy);
+  const munge = dispatch(body, message, policy, frame);
   let headers = message;
   if (munge !== null) {
     headers = message.copy();

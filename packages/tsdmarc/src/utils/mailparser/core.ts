@@ -24,7 +24,7 @@ import { HeaderParseError, RecursionError } from '../py-email/errors';
 import { boundedAsString } from '../py-email/generator';
 import { decodeHeader } from '../py-email/header';
 import type { Message } from '../py-email/message';
-import { messageFromString } from '../py-email/parser';
+import { type MaxNesting, messageFromString } from '../py-email/parser';
 import {
   type AddressPair,
   collapseRfc2231Value,
@@ -881,11 +881,35 @@ interface PartRecord {
 }
 
 /**
- * Nesting levels `mailparser.parse_from_string()` parses when called from a
- * module's top level: its four extra frames leave 983 of CPython's default
- * recursion limit for the parser (measured with Python 3.14).
+ * The nesting `mailparser.parse_from_string()` parses when called from a
+ * module's top level, with CPython's default recursion limit: 981 levels,
+ * 979 for a multipart, whose `RecoveringMessage.get_boundary()` reads the
+ * boundary two frames deeper than `_new_message()` reads a content type
+ * (measured with Python 3.14 and mail-parser 4.14.0).
  */
-export const MAIL_PARSER_MAX_NESTING = 983;
+export const MAIL_PARSER_MAX_NESTING: MaxNesting = {
+  parts: 981,
+  multiparts: 979,
+};
+
+/**
+ * The nesting of a part `_recover_part()` parses from the root's epilogue:
+ * `parse()` → `_recover_part()` → `message_from_string()` starts six frames
+ * deeper than the parse of the message.
+ */
+export const EPILOGUE_MAX_NESTING: MaxNesting = {
+  parts: 975,
+  multiparts: 973,
+};
+
+/**
+ * The nesting of the sub-parts `_recover_close_clashes()` reads from an
+ * ancestor's epilogue, one frame deeper still.
+ */
+export const CLOSE_CLASH_MAX_NESTING: MaxNesting = {
+  parts: 974,
+  multiparts: 972,
+};
 
 const NESTING_MESSAGE =
   'Message nesting too deep to parse (possible malicious multipart structure)';
@@ -953,7 +977,7 @@ export class MailParser {
 
   /**
    * `mailparser.parse_from_string(text)`. A message nested deeper than
-   * {@link MAIL_PARSER_MAX_NESTING} levels throws
+   * {@link MAIL_PARSER_MAX_NESTING} allows throws
    * {@link MailParserRecursionError}, and any other unexpected error
    * {@link MailParserUnexpectedError}, as `_parse_guarded()` does. Like
    * mail-parser, it doesn't limit the message's structure: check it first
@@ -1392,7 +1416,14 @@ export class MailParser {
       }
       if (epilogue !== null) {
         // Recovered epilogues lack reliable nesting context.
-        this.recoverPart(parts, serializationParts, epilogue, 0, 0, epilogue);
+        this.recoverPart(
+          parts,
+          serializationParts,
+          epilogue,
+          [0, 0],
+          epilogue,
+          EPILOGUE_MAX_NESTING,
+        );
       }
     }
 
@@ -1436,9 +1467,9 @@ export class MailParser {
     parts: [Message, boolean][],
     serializationParts: Message[],
     text: string,
-    owner: number,
-    parent: number,
+    [owner, parent]: readonly [owner: number, parent: number],
     raw: string,
+    nesting: MaxNesting,
     listed = false,
   ): void {
     runUnit(
@@ -1446,12 +1477,7 @@ export class MailParser {
       this.recordParserError,
       { part: owner, raw },
       () => {
-        const part = messageFromString(
-          text,
-          MAIL_PARSER_MAX_NESTING,
-          null,
-          newPart,
-        );
+        const part = messageFromString(text, nesting, null, newPart);
         const nodes = [...walkWithParents(part)];
         const first = parts.length;
         const entries = listed ? nodes : nodes.slice(0, 1);
@@ -1521,9 +1547,9 @@ export class MailParser {
         parts,
         serializationParts,
         text,
-        clash,
-        index,
+        [clash, index],
         hidden,
+        CLOSE_CLASH_MAX_NESTING,
         true,
       );
     }

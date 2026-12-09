@@ -149,6 +149,46 @@ describe('header decoding (mail-parser 4.14.0)', () => {
   });
 });
 
+describe('address headers with lone surrogates (mail-parser 4.14.0)', () => {
+  // Only a string handed to the parser can hold one (parsedmarc decodes
+  // with replacement). Python's _escape_surrogates() shows it as \uXXXX in
+  // the display name and in the evidence; outputs from Python 3.14.
+  it('escapes a surrogate in the display name and the raw item', () => {
+    const parsed = parse(
+      'From: a@b.c\nTo: \ud800 <c@d.e>, x@y\ud801.z\nReply-To: =?utf-8?q?a?= \udcff <q@r.s>\n\nbody\n',
+    );
+    expect(parsed.mail.to).toEqual([[String.raw`\ud800`, 'c@d.e']]);
+    expect(parsed.mail['reply-to']).toEqual([[String.raw`a \udcff`, 'q@r.s']]);
+    expect(parsed.headers.To).toEqual([[String.raw`\ud800`, 'c@d.e']]);
+    expect(parsed.mail.address_header_defects).toEqual([
+      {
+        reason: 'invalid-utf8',
+        raw: String.raw`=?utf-8?q?a?= \udcff <q@r.s>`,
+        recovered: true,
+        candidates: [{ display_name: String.raw`a \udcff`, address: 'q@r.s' }],
+        header: 'reply-to',
+        occurrence: 0,
+      },
+      {
+        reason: 'invalid-utf8',
+        raw: String.raw`\ud800 <c@d.e>`,
+        recovered: true,
+        candidates: [{ display_name: String.raw`\ud800`, address: 'c@d.e' }],
+        header: 'to',
+        occurrence: 0,
+      },
+      {
+        reason: 'invalid-utf8',
+        raw: String.raw` x@y\ud801.z`,
+        recovered: false,
+        candidates: [],
+        header: 'to',
+        occurrence: 0,
+      },
+    ]);
+  });
+});
+
 describe('MIME metadata (mail-parser 4.14.0)', () => {
   it.each([
     'Content-Type: text/plain; charset="utf\0-8"',
@@ -278,4 +318,84 @@ describe('serialization budget (mail-parser 4.14.0)', () => {
     expect(budget.characters).toBeGreaterThanOrEqual(0);
     expect(budget.characters).toBeLessThanOrEqual(10);
   });
+});
+
+/**
+ * A 1 MB text part, so that the serialization budget allows a deep copy,
+ * then an attached container (`c.eml`) holding `depth - 1` more levels of
+ * `kind` down to `leaf`: the copy writes `depth` nested messages.
+ */
+function deepContainer(
+  depth: number,
+  kind: 'multipart' | 'rfc822' | 'signed',
+  leaf = 'Content-Type: text/plain\n\nx\n',
+): string {
+  let text =
+    'From: a@b.c\nContent-Type: multipart/mixed; boundary="R"\n\n' +
+    `--R\nContent-Type: text/plain\n\n${`${'y'.repeat(999)}\n`.repeat(1000)}\n--R\n`;
+  const closes: string[] = [];
+  for (let level = 0; level < depth; level += 1) {
+    const disposition =
+      level === 0 ? 'Content-Disposition: attachment; filename=c.eml\n' : '';
+    if (kind === 'rfc822') {
+      text += `Content-Type: message/rfc822\n${disposition}\n`;
+      closes.push('');
+    } else {
+      const subtype = kind === 'signed' ? 'signed' : 'mixed';
+      text += `Content-Type: multipart/${subtype}; boundary="b${level}"\n${disposition}\n--b${level}\n`;
+      closes.push(`\n--b${level}--\n`);
+    }
+  }
+  return `${text}${leaf}${closes.toReversed().join('')}\n--R--\n`;
+}
+
+describe('container copies past the recursion limit (mail-parser 4.14.0)', () => {
+  // Python's generator recurses five frames per level (six through
+  // multipart/signed), so as_string_safe() of a deep container raises
+  // RecursionError, which _parse_part() handles like a spent budget.
+  // Thresholds measured with Python 3.14 from a top-level
+  // parse_from_string() call.
+  it.each([
+    ['multipart', 196, 'Content-Type: text/plain\n\nx\n'],
+    ['rfc822', 196, 'Content-Type: text/plain\n\nx\n'],
+    ['rfc822', 196, '\nx\n'],
+    // Reading the Content-Transfer-Encoding goes one frame deeper.
+    [
+      'multipart',
+      195,
+      'Content-Type: text/plain\nContent-Transfer-Encoding: 7bit\n\nx\n',
+    ],
+    ['rfc822', 195, 'Content-Type: text/plain; charset=utf-8\n\né\n'],
+    ['signed', 163, 'Content-Type: text/plain\n\nx\n'],
+  ] as const)(
+    'copies %s containers %i levels deep and leaves out a deeper one (leaf %j)',
+    (kind, depth, leaf) => {
+      const kept = parse(deepContainer(depth, kind, leaf));
+      expect(kept.attachments.map(({ filename }) => filename)).toEqual([
+        'c.eml',
+      ]);
+      expect(kept.resourceLimitDefects).toEqual([]);
+      expect(kept.defectsCategories.has('ResourceLimitDefect')).toBe(false);
+
+      const omitted = parse(deepContainer(depth + 1, kind, leaf));
+      expect(omitted.attachments).toEqual([]);
+      expect(omitted.resourceLimitDefects).toEqual([
+        {
+          reason: 'container-serialization-limit',
+          part: 2,
+          filename: 'c.eml',
+          recovered: false,
+        },
+      ]);
+      expect(omitted.defects).toContainEqual({
+        'mime-resources': [
+          'ResourceLimitDefect: part 2; container representation omitted; original MIME part and child recovery retained',
+        ],
+      });
+      expect(omitted.defects).toHaveLength(kept.defects.length + 1);
+      expect(omitted.hasDefects).toBe(true);
+      expect(omitted.defectsCategories.has('ResourceLimitDefect')).toBe(true);
+      expect(omitted.body).toBe(kept.body);
+    },
+  );
 });

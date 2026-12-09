@@ -369,9 +369,20 @@ describe('sender addresses of the from clause (mail-parser 4.14.0)', () => {
   });
 
   it('reads the from clause in linear time', () => {
+    // The comments are closed, so that the clause is split and every HELO
+    // marker is scanned (an unclosed comment ends the split at once).
     const start = process.cpuUsage();
     senderIpCandidates(`from ${'ffff:'.repeat(50_000)} by mx; ${DATE}`);
-    senderIpCandidates(`from (${'(helo=x '.repeat(20_000)} by mx; ${DATE}`);
-    expect(cpuMsSince(start)).toBeLessThan(3000);
+    expect(
+      senderIpCandidates(
+        `from x ${'(helo=x) '.repeat(20_000)}([1.2.3.4]) by mx; ${DATE}`,
+      ),
+    ).toEqual({ addresses: ['1.2.3.4'], ambiguous: false });
+    expect(
+      senderIpCandidates(
+        `from x (${'helo=x '.repeat(20_000)}[1.2.3.4]) by mx; ${DATE}`,
+      ),
+    ).toEqual({ addresses: [], ambiguous: true });
+    expect(cpuMsSince(start)).toBeLessThan(4000);
   });
 });
