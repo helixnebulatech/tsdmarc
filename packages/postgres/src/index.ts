@@ -497,8 +497,9 @@ export class PostgreSQLClient {
     } catch (error) {
       // pg leaves the socket open after some failures (a rejected TLS
       // handshake, an authentication error); the connect error is the one
-      // to report.
-      await connection.end().catch(() => undefined);
+      // to report. Not awaited: when the socket never opened (an invalid
+      // port), pg's end() waits for an 'end' event that never comes.
+      connection.end().catch(() => undefined);
       throw error;
     }
     this.#connection = connection;

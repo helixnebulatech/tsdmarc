@@ -429,7 +429,10 @@ describe('PostgreSQL client construction', () => {
       new Error('The server does not support SSL connections'),
       new Error('password authentication failed for user "test"'),
     ];
-    await expect(PostgreSQLClient.create({ host: 'db' })).rejects.toThrow(
+    // `prefer` retries without TLS after the refusal: two pg clients.
+    await expect(
+      PostgreSQLClient.create({ host: 'db', sslmode: 'prefer' }),
+    ).rejects.toThrow(
       new PostgreSQLError('password authentication failed for user "test"'),
     );
     expect(pg.state.clients).toHaveLength(2);

@@ -2,13 +2,13 @@
 // parsedmarc/__init__.py (`parse_failure_report` and the CSV helpers).
 
 import { resolveParserConfig, type ParserConfigInput } from './config';
-import { MAX_REPORT_FUTURE_DAYS } from './constants';
 import { csvSafe, rowsToCsv, type CsvOptions, type CsvRow } from './csv';
 import { InvalidFailureReport, MessageLimitExceeded } from './errors';
-import { errorText, excOrigin, KeyError } from './internal/py';
+import { errorText, excOrigin, KeyError, PyValueError } from './internal/py';
 import { setOwn } from './internal/set-own';
 import { isValueOrOverflowError } from './internal/value-error';
 import { logger } from './log';
+import { checkNotFuture } from './report-limits';
 import { camelToSnake, snakeToCamel } from './serialize';
 import type { FailureReport, ParsedEmail } from './types';
 import type { PyDateTime } from './utils/datetime';
@@ -198,22 +198,6 @@ function sampleFromDomain(parsedSample: ParsedEmail): string | null {
   return typeof domain === 'string' && domain !== '' ? domain : null;
 }
 
-const SECONDS_PER_DAY = 86_400;
-
-/**
- * parsedmarc's `_check_not_future()`: a date more than
- * {@link MAX_REPORT_FUTURE_DAYS} days ahead would name a dated index far
- * in the future (parsedmarc #947). `moment` is aware.
- */
-function checkNotFuture(moment: PyDateTime, what: string): void {
-  const limit = Date.now() / 1000 + MAX_REPORT_FUTURE_DAYS * SECONDS_PER_DAY;
-  if (moment.timestamp() > limit) {
-    throw new InvalidFailureReport(
-      `${what} ${moment.isoformat()} is more than ${MAX_REPORT_FUTURE_DAYS} days in the future`,
-    );
-  }
-}
-
 async function buildFailureReport(
   feedbackReport: string,
   sample: string,
@@ -257,7 +241,14 @@ async function buildFailureReport(
       { cause: error },
     );
   }
-  checkNotFuture(arrivalUtc, 'Arrival-Date');
+  try {
+    checkNotFuture(arrivalUtc, 'Arrival-Date');
+  } catch (error) {
+    if (error instanceof PyValueError) {
+      throw new InvalidFailureReport(error.message, { cause: error });
+    }
+    throw error;
+  }
   parsed.set('arrival_date_utc', arrivalUtc.strftime('%Y-%m-%d %H:%M:%S'));
 
   const sourceIp = String(required(parsed, 'source_ip'));
