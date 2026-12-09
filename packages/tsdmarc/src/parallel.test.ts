@@ -995,3 +995,17 @@ describe.skipIf(process.platform === 'win32')('child processes', () => {
     expect(await exited).toBe('SIGKILL');
   });
 });
+
+describe('TestPlainPoolEarlyExit', () => {
+  it('test_closing_the_iterator_kills_the_workers', async () => {
+    const results = parallelMap<number, number>(
+      jobTask('busyJob'),
+      [0, SLOW, SLOW],
+      2,
+    );
+    expect((await results.next()).value).toBe(0);
+    const start = performance.now();
+    await results.return(undefined);
+    expect((performance.now() - start) / 1000).toBeLessThan(3);
+  });
+});

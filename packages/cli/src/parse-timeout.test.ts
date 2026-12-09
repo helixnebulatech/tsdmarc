@@ -408,3 +408,47 @@ describe('TestOutputDestinationExceptionsMarkTheBatchUnsaved (standard output)',
     expect(stdout.write).not.toHaveBeenCalled();
   });
 });
+
+// parsedmarc's TestWorkerDeathEndsTheRun, adapted to tsdmarc's model
+// (difference 48): a worker that dies fails only its own file, which stays
+// in place to be retried (parsedmarc doesn't archive it either); the run goes
+// on, saves the other reports and exits 0.
+describe('TestWorkerDeathEndsTheRun (adapted: only the file fails)', () => {
+  it('logs the file, leaves it in place and saves the others', async () => {
+    const dead = path.join(tmpDir, 'dead.xml');
+    const good = path.join(tmpDir, 'good.xml');
+    writeFileSync(dead, readFileSync(SAMPLE));
+    writeFileSync(good, readFileSync(SAMPLE));
+    const outputDir = path.join(tmpDir, 'output');
+    const archive = path.join(tmpDir, 'archive');
+    const real = await tsdmarc.parseReportFile(SAMPLE, { offline: true });
+    vi.mocked(core.parseReportFiles).mockImplementation(async function* () {
+      yield [
+        dead,
+        new tsdmarc.WorkerCrashedError(
+          'A worker thread terminated abruptly while running this job',
+        ),
+      ];
+      yield [good, real];
+    });
+    const cfgPath = writeConfig(
+      `[general]\noffline = True\nsilent = True\noutput = ${outputDir}\narchive_directory = ${archive}\n`,
+    );
+    logger.disabled = false;
+    const capture = captureLogs(undefined, tsdmarc.ERROR);
+    try {
+      await main(['-c', cfgPath, dead, good]);
+    } finally {
+      capture.restore();
+    }
+    expect(capture.output).toContain(
+      `ERROR:tsdmarc:Failed to parse ${dead} - A worker thread terminated abruptly while running this job`,
+    );
+    expect(existsSync(dead)).toBe(true);
+    expect(existsSync(good)).toBe(false);
+    const aggregate = JSON.parse(
+      readFileSync(path.join(outputDir, 'aggregate.json'), 'utf8'),
+    ) as unknown[];
+    expect(aggregate).toHaveLength(1);
+  });
+});
