@@ -80,7 +80,8 @@ export function boundedLines(
     if (pyLen(text) > limit) {
       text = head(text, limit);
       const start = text.lastIndexOf('\\');
-      if (start > limit - 6) {
+      // Python's `rfind()` counts code points; `slice()` needs the offset.
+      if (start !== -1 && pyLen(text.slice(0, start)) > limit - 6) {
         text = text.slice(0, start);
       }
     }
@@ -114,11 +115,27 @@ export interface UnitInfo {
   raw?: string | BoundedText;
 }
 
+/**
+ * An error's `message` or `name` when it is a string: anything can be
+ * thrown, and reporting it must not throw in turn.
+ */
+function stringProperty(error: Error, key: 'message' | 'name'): string | null {
+  try {
+    const value: unknown = error[key];
+    return typeof value === 'string' ? value : null;
+  } catch {
+    return null;
+  }
+}
+
 /** The engine running out of stack: Python's `RecursionError`. */
-function isStackOverflow(error: unknown): boolean {
+export function isStackOverflow(error: unknown): boolean {
   return (
     error instanceof RangeError &&
-    error.message.includes('Maximum call stack size exceeded')
+    (stringProperty(error, 'message')?.includes(
+      'Maximum call stack size exceeded',
+    ) ??
+      false)
   );
 }
 
@@ -137,12 +154,22 @@ export function isPassThroughError(error: unknown): boolean {
 
 /** The class name Python would print for `error`. */
 export function errorClassName(error: unknown): string {
-  return error instanceof Error ? error.name : typeof error;
+  if (!(error instanceof Error)) {
+    return typeof error;
+  }
+  return stringProperty(error, 'name') ?? error.constructor.name;
 }
 
-/** `str(exc)`. */
+/** `str(exc)`: empty for an error without a string message. */
 export function errorDetail(error: unknown): string {
-  return error instanceof Error ? error.message : String(error);
+  if (error instanceof Error) {
+    return stringProperty(error, 'message') ?? '';
+  }
+  try {
+    return String(error);
+  } catch {
+    return '';
+  }
 }
 
 /**

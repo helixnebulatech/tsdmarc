@@ -6,6 +6,8 @@
 import { describe, expect, it } from 'vitest';
 
 import { boundedAsString } from '../py-email/generator';
+import type { Message } from '../py-email/message';
+import { messageFromString } from '../py-email/parser';
 import { MailParser } from './core';
 import { SerializationBudget, SerializationLimitError } from './serialization';
 
@@ -398,4 +400,69 @@ describe('container copies past the recursion limit (mail-parser 4.14.0)', () =>
       expect(omitted.body).toBe(kept.body);
     },
   );
+});
+
+describe('RFC 2231 sections (Python 3.14 decode_params)', () => {
+  const withParams = (params: string): string =>
+    [
+      'Content-Type: multipart/mixed; boundary="B"',
+      '',
+      '--B',
+      'Content-Type: text/plain',
+      '',
+      'hi',
+      '--B',
+      'Content-Type: application/octet-stream',
+      `Content-Disposition: attachment; ${params}`,
+      '',
+      'data',
+      '--B--',
+      '',
+    ].join('\n');
+
+  it.each([
+    // Section numbers past 2^53 keep their order, as Python's int() does.
+    [
+      'filename*9007199254740993=.txt; filename*9007199254740992=report',
+      'report.txt',
+    ],
+    ['filename*0002=c; filename*1=b; filename*00=a', 'abc'],
+    ['filename*10=b; filename*9=a', 'ab'],
+  ])('orders %s numerically', (params, expected) => {
+    const text = withParams(params);
+    expect(parse(text).attachments.map(({ filename }) => filename)).toEqual([
+      expected,
+    ]);
+    const attachment = messageFromString(text).getPayload() as Message[];
+    expect(attachment[1]?.getFilename()).toBe(expected);
+  });
+});
+
+describe('re-encoding an attached 8-bit part (RecoveringMessage.set_payload)', () => {
+  it('resolves an RFC 2231 charset to the codec it names', () => {
+    // A str given to the parser can carry surrogate escapes, as bytes
+    // decoded with surrogateescape do (parseEmail() never passes them).
+    const inner =
+      "From: x@y\nSubject: in\nContent-Type: text/plain; charset*=us-ascii''utf-8\nContent-Transfer-Encoding: 8bit\n\ncaf\udcc3\udca9\n";
+    const parsed = parse(
+      `From: a@b\nSubject: x\nMIME-Version: 1.0\nContent-Type: multipart/mixed; boundary="B"\n\n--B\nContent-Type: text/plain\n\nhi\n--B\nContent-Type: message/rfc822\nContent-Disposition: attachment; filename=m.eml\n\n${inner}--B--\n`,
+    );
+    // mailparser.parse_from_string() 4.14.0 on Python 3.14.
+    expect(parsed.attachments).toEqual([
+      {
+        filename: 'm.eml',
+        safe_filename: 'm.eml',
+        payload:
+          'From: x@y\nSubject: in\nContent-Type: text/plain; charset="utf-8"\nContent-Transfer-Encoding: base64\n\nY2Fmw6k=\n',
+        binary: false,
+        mail_content_type: 'message/rfc822',
+        'content-id': '',
+        'content-disposition': 'attachment; filename=m.eml',
+        charset: null,
+        content_transfer_encoding: '',
+      },
+    ]);
+    expect(parsed.parserErrorDefects).toEqual([]);
+    expect(parsed.hasDefects).toBe(false);
+  });
 });

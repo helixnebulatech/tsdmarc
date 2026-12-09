@@ -5,7 +5,7 @@
 import { randomBytes } from 'node:crypto';
 
 import { pyLen, pyRepr } from '../py-str';
-import { charsetName, hasSurrogates } from './charset';
+import { hasSurrogates } from './charset';
 import { HeaderWriteError } from './errors';
 import type { Message } from './message';
 
@@ -210,7 +210,7 @@ function handleText(output: Output, message: Message): Munge | null {
   if (charset !== undefined) {
     const reencoded = message.copy();
     reencoded.delete('content-transfer-encoding');
-    reencoded.setPayload(raw, charsetName(charset));
+    reencoded.setPayloadForParam(raw, charset);
     payload = reencoded.getPayload() as string;
     munge = [
       reencoded.get('content-transfer-encoding') ?? '',

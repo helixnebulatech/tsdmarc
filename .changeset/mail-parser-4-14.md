@@ -12,4 +12,5 @@ Port mail-parser 4.14.0, the version a fresh parsedmarc 11.3.0 install uses. Par
 - Received headers whose `from` clause names the sender's IP ambiguously get an `ambiguous-sender-address` entry in `received_header_defects`.
 - A message whose root has no boundary or no epilogue (a `StartBoundaryNotFoundDefect` on a nested part) now parses instead of failing, and the parts an inner `B--` boundary hid in the epilogue of the enclosing `B` are recovered.
 - An attached `message/rfc822` part is serialized with its headers as written (non-ASCII text is no longer turned into encoded words), and an empty boundary is kept instead of being replaced by a random one.
-- A header, Received hop or MIME part that fails unexpectedly is left out and reported in `parser_error_defects` (`ParserErrorDefect`); any other unexpected failure is `MailParserUnexpectedError`.
+- A header, Received hop or MIME part that fails unexpectedly is left out and reported in `parser_error_defects` (`parserErrorDefects` in `parseEmail()`'s result; `ParserErrorDefect`); any other unexpected failure is `MailParserUnexpectedError`.
+- RFC 2231 parameter sections numbered beyond 2^53 keep their order, as Python's `int()` keeps it.

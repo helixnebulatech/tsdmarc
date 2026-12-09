@@ -83,9 +83,26 @@ function percentUnquoteLatin1(text: string): string {
 }
 
 interface Continuation {
-  num: number | null;
+  /** The section number's digits without leading zeros (`int(num)`). */
+  num: string | null;
   value: string;
   encoded: boolean;
+}
+
+const LEADING_ZEROS = /^0+(?=.)/u;
+
+/**
+ * Python's `int()` comparison of two section numbers, exact at any size:
+ * the digits carry no leading zeros, so the longer is the larger.
+ */
+function compareSections(left: string, right: string): number {
+  if (left.length !== right.length) {
+    return left.length - right.length;
+  }
+  if (left === right) {
+    return 0;
+  }
+  return left < right ? -1 : 1;
 }
 
 /** `email.utils.decode_params()`. */
@@ -105,20 +122,20 @@ export function decodeParams(
       continue;
     }
     const name = match.groups.name ?? '';
-    const num =
-      match.groups.num === undefined ? null : Number(match.groups.num);
+    const digits = match.groups.num;
+    const num = digits === undefined ? null : digits.replace(LEADING_ZEROS, '');
     const list = rfc2231.get(name) ?? [];
     list.push({ num, value, encoded });
     rfc2231.set(name, list);
   }
   for (const [name, list] of rfc2231) {
-    const hasZero = list.some(item => item.num === 0);
+    const hasZero = list.some(item => item.num === '0');
     let continuations = hasZero
       ? list.filter(item => item.num !== null)
-      : list.map(item => ({ ...item, num: item.num ?? 0 }));
+      : list.map(item => ({ ...item, num: item.num ?? '0' }));
     // Python's sort is stable, like Array.prototype.sort.
-    continuations = continuations.toSorted(
-      (a, b) => (a.num ?? 0) - (b.num ?? 0),
+    continuations = continuations.toSorted((a, b) =>
+      compareSections(a.num ?? '0', b.num ?? '0'),
     );
     let extended = false;
     const pieces: string[] = [];

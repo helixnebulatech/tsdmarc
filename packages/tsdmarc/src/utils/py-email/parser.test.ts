@@ -155,19 +155,34 @@ describe('nesting limit', () => {
     // _recover_part() from the root's epilogue parses six frames deeper,
     // _recover_close_clashes() seven: the chain is the hidden part. (A
     // multipart chain in a clash costs seconds to recover, in Python too.)
-    ['the root epilogue', 'multipart', 973, hiddenInEpilogue],
-    ['the root epilogue', 'rfc822', 975, hiddenInEpilogue],
-    ['a close-delimiter clash', 'rfc822', 973, hiddenInClash],
+    ['the root epilogue', 'multipart', 973, 2, hiddenInEpilogue],
+    ['the root epilogue', 'rfc822', 975, 2, hiddenInEpilogue],
+    ['a close-delimiter clash', 'rfc822', 973, 3, hiddenInClash],
   ] as const)(
     'mail-parser recovers a part hidden in %s nested %s to %i levels',
-    (_where, kind, depth, hide) => {
+    (_where, kind, depth, part, hide) => {
       expect(EPILOGUE_MAX_NESTING).toEqual({ parts: 975, multiparts: 973 });
       expect(CLOSE_CLASH_MAX_NESTING).toEqual({ parts: 974, multiparts: 972 });
+      // The hidden part's own header has an encoded word that does not
+      // decode: its defect shows that the recovered part was processed.
+      const subject = 'Subject: =?utf-8?b?YWJj/2RlZg==?=\n';
+      const parsed = MailParser.fromString(
+        hide(`${subject}${hiddenChain(depth, kind)}`),
+      );
+      expect(parsed.headerDecodingDefects).toEqual([
+        {
+          reason: 'invalid-encoded-word',
+          raw: '=?utf-8?b?YWJj/2RlZg==?=',
+          header: 'subject',
+          occurrence: 0,
+          part,
+          recovered: true,
+        },
+      ]);
       expect(() =>
-        MailParser.fromString(hide(hiddenChain(depth, kind))),
-      ).not.toThrow();
-      expect(() =>
-        MailParser.fromString(hide(hiddenChain(depth + 1, kind))),
+        MailParser.fromString(
+          hide(`${subject}${hiddenChain(depth + 1, kind)}`),
+        ),
       ).toThrow(MailParserRecursionError);
     },
   );

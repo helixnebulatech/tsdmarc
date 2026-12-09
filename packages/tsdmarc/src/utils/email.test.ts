@@ -25,6 +25,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { EmailParserError, EmailTooLargeError } from '../errors';
 import { captureLogs, type LogCapture } from '../log';
 import { toSnakeCaseKeys } from '../serialize';
+import { RecoveringMessage } from './mailparser/recovering';
 
 const spawnMock = vi.hoisted(() => ({
   /** A fake child for the next spawn; `null` runs the real command. */
@@ -750,5 +751,54 @@ describe('parseEmail: JavaScript-specific behavior', () => {
     const snake = toSnakeCaseKeys(parsed) as Record<string, unknown>;
     expect(snake).toHaveProperty('filename_safe_subject');
     expect(snake).not.toHaveProperty('filenameSafeSubject');
+  });
+
+  it('returns parser error defects as parserErrorDefects', async () => {
+    // No known input makes a unit fail (each one found was fixed), so the
+    // failure is injected into the parser, as guard.test.ts does.
+    const getFilename = RecoveringMessage.prototype.getFilename;
+    const spy = vi
+      .spyOn(RecoveringMessage.prototype, 'getFilename')
+      .mockImplementation(function (this: RecoveringMessage) {
+        if (this.get('content-type')?.includes('poison')) {
+          throw new TypeError('boom');
+        }
+        return getFilename.call(this);
+      });
+    try {
+      const parsed = await parseEmail(
+        [
+          'From: a@b.com',
+          'Subject: x',
+          'Content-Type: multipart/mixed; boundary="B"',
+          '',
+          '--B',
+          'Content-Type: text/plain',
+          '',
+          'text',
+          '--B',
+          'Content-Type: application/octet-stream; name=poison.bin',
+          '',
+          'data',
+          '--B--',
+          '',
+        ].join('\n'),
+      );
+      expect(parsed).not.toHaveProperty('parser_error_defects');
+      expect(parsed.parserErrorDefects).toEqual([
+        expect.objectContaining({
+          reason: 'unexpected-parser-error',
+          unit: 'mime-part',
+          part: 2,
+          exception: 'TypeError',
+          detail: 'boom',
+        }),
+      ]);
+      const snake = toSnakeCaseKeys(parsed) as Record<string, unknown>;
+      expect(snake.parser_error_defects).toEqual(parsed.parserErrorDefects);
+      expect(snake).not.toHaveProperty('parserErrorDefects');
+    } finally {
+      spy.mockRestore();
+    }
   });
 });

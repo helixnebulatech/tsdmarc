@@ -7,6 +7,7 @@ import { LookupError, pyDecode, pyEncode, UnicodeError } from '../py-codecs';
 import { pyLStrip, pyRepr, pyRStrip, pyStrip } from '../py-str';
 import {
   Charset,
+  charsetName,
   encodeEscapedText,
   formatParam,
   hasSurrogates,
@@ -452,6 +453,15 @@ export class Message {
       'surrogateescape',
     );
     this.setCharset(cs);
+  }
+
+  /**
+   * `set_payload(payload, charset)` with the charset `get_param()` returned,
+   * as the generator re-encodes an 8-bit copy. An RFC 2231 tuple is no
+   * charset to `Message`.
+   */
+  setPayloadForParam(payload: string, charset: ParamValue): void {
+    this.setPayload(payload, charsetName(charset));
   }
 
   /** `set_charset(charset)` (the non-`None` case). */

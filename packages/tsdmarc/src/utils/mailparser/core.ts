@@ -69,6 +69,7 @@ import {
   errorDetail,
   hasLoneSurrogate,
   isPassThroughError,
+  isStackOverflow,
   literalText,
   PARSER_ERROR_DETAIL_LIMIT,
   PARSER_ERROR_RAW_LIMIT,
@@ -920,11 +921,7 @@ function newPart(): Message {
 
 /** Whether `error` is Python's `RecursionError`, or the engine's. */
 function isRecursion(error: unknown): boolean {
-  return (
-    error instanceof RecursionError ||
-    (error instanceof RangeError &&
-      error.message.includes('Maximum call stack size exceeded'))
-  );
+  return error instanceof RecursionError || isStackOverflow(error);
 }
 
 /** Port of mail-parser's `MailParser`, built with `parse_from_string()`. */

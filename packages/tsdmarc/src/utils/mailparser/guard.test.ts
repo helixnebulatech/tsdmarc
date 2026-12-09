@@ -4,6 +4,11 @@
 // `ParserErrorDefect`, and an outer one that keeps every other failure
 // inside `MailParserError`. Python monkeypatches module helpers; here the
 // failures are injected through prototype methods.
+//
+// A deliberate exception to "mock only at SDK/network boundaries": the
+// nets exist for failures nobody has found yet, and every input known to
+// reach one was fixed, so no real message can exercise them. The spies are
+// restored after each test, and the assertions are on the parser's output.
 
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
@@ -16,6 +21,7 @@ import {
   MailParserUnexpectedError,
 } from './exceptions';
 import {
+  boundedLines,
   PARSER_ERROR_DETAIL_LIMIT,
   PARSER_ERROR_RAW_LIMIT,
   type ParserErrorDiagnostic,
@@ -49,6 +55,29 @@ const MULTIPART = [
 
 afterEach(() => {
   vi.restoreAllMocks();
+});
+
+describe('boundedLines (bounded_lines)', () => {
+  it.each([
+    ['😀', 505],
+    ['a', 505],
+  ])(
+    'keeps an escape that fits after %j x %i, counting code points',
+    (char, count) => {
+      // Python: bounded_lines(["😀" * 505 + "\ud800z"], 511) ends in the
+      // whole escape `\ud800`, as after 505 ASCII characters.
+      const shown = boundedLines([`${char.repeat(count)}\ud800z`], 511);
+      expect(shown).toEqual({
+        text: `${char.repeat(count)}\\ud800`,
+        truncated: true,
+      });
+    },
+  );
+
+  it('drops an escape the cut would split', () => {
+    const shown = boundedLines([`${'😀'.repeat(507)}\ud800z`], 511);
+    expect(shown).toEqual({ text: '😀'.repeat(507), truncated: true });
+  });
 });
 
 describe('runUnit', () => {
@@ -108,6 +137,39 @@ describe('runUnit', () => {
         },
       ),
     ).toThrow(error);
+  });
+
+  it.each([
+    ['undefined', () => undefined],
+    ['a number', () => 42],
+    [
+      'a throwing getter',
+      () => {
+        throw new Error('getter');
+      },
+    ],
+  ])('reports an error whose message is %s without throwing', (_kind, get) => {
+    for (const ErrorClass of [TypeError, RangeError]) {
+      const error = new ErrorClass('x');
+      Object.defineProperty(error, 'message', { get });
+      const defects: ParserErrorDiagnostic[] = [];
+      expect(
+        runUnit(
+          'mime-part',
+          defect => defects.push(defect),
+          { part: 1 },
+          () => {
+            throw error;
+          },
+        ),
+      ).toBe(true);
+      expect(defects).toEqual([
+        expect.objectContaining({
+          exception: ErrorClass.name,
+          detail: '',
+        }),
+      ]);
+    }
   });
 
   it('propagates every error without a sink', () => {

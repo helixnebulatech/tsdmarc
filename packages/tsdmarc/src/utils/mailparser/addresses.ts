@@ -19,7 +19,7 @@ import {
 import { HeaderParseError } from '../py-email/errors';
 import { decodeHeader } from '../py-email/header';
 import { type AddressPair, getaddresses } from '../py-email/utils';
-import { PY_WS_CLASS, pyLen, pyStrip } from '../py-str';
+import { PY_WS_CLASS, pyLen, pySliceStart, pyStrip } from '../py-str';
 import { backslashReplace } from './guard';
 
 const FOLD = /\r?\n[ \t]+/gu;
@@ -60,7 +60,7 @@ export function isPunycode(name: string): boolean {
 
 /** `encoded_word_charset()`: the charset of an encoded word, bounded. */
 export function encodedWordCharset(word: EncodedWordMatch): string {
-  const token = [...word[1]].slice(0, MAX_CHARSET_TOKEN).join('');
+  const token = pySliceStart(word[1], MAX_CHARSET_TOKEN);
   return token.split('*', 1)[0] ?? '';
 }
 

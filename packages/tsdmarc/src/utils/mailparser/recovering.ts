@@ -26,7 +26,7 @@ import {
   rawUnicodeEscape,
   unquote,
 } from '../py-email/utils';
-import { pyIsSpace, pyRepr, pyRStrip, pyStrip } from '../py-str';
+import { pyIsSpace, pyRepr, pyRStrip, pySliceStart, pyStrip } from '../py-str';
 import { isCharsetName, isPunycode } from './addresses';
 
 /**
@@ -43,11 +43,14 @@ export class PunycodeCharset extends InvalidCharsetName {
   override name = 'PunycodeCharset';
 }
 
+/** How much of an ill-formed charset name its error quotes. */
+const MAX_SHOWN_CHARSET = 41;
+
 /** `checked_charset()`: the name, when it is safe to look up. */
 export function checkedCharset(name: string): string {
   if (!isCharsetName(name)) {
     throw new InvalidCharsetName(
-      `ill-formed charset name: ${pyRepr([...name].slice(0, 41).join(''))}`,
+      `ill-formed charset name: ${pyRepr(pySliceStart(name, MAX_SHOWN_CHARSET))}`,
     );
   }
   if (isPunycode(name)) {
@@ -300,6 +303,31 @@ export class RecoveringMessage extends Message {
       }
     }
     return checkedCharset(charset).toLowerCase();
+  }
+
+  /**
+   * `set_payload()` for the generator's copy of an 8-bit part: an RFC 2231
+   * charset is the codec it names (`get_content_charset()`, which refuses
+   * a name outside RFC 2978 or punycode).
+   *
+   * mail-parser also checks a plain charset name here, and its
+   * `as_string_safe()` then writes the octets as they are; that fallback is
+   * not ported (see architecture item 19), so a plain name keeps
+   * `Message`'s path. Only lone surrogates reach this, which
+   * `parseEmail()` never passes.
+   */
+  override setPayloadForParam(payload: string, charset: ParamValue): void {
+    if (typeof charset === 'string') {
+      super.setPayloadForParam(payload, charset);
+      return;
+    }
+    const name = this.getContentCharset();
+    if (name === undefined) {
+      // Without a charset the payload would be stored as it is, and
+      // written with an empty transfer encoding.
+      throw new LookupError('RFC 2231 charset is not a codec name');
+    }
+    this.setPayload(payload, name);
   }
 
   /** `get_filename()`, refusing an ill-formed RFC 2231 charset. */
