@@ -6,7 +6,7 @@ Regenerate them after porting a new parsedmarc version:
 
 ```bash
 uv venv .venv -p python3.14
-uv pip install -p .venv/bin/python "./upstream/parsedmarc[all,postgresql]" ./upstream/mailsuite "mail-parser==4.9.0"
+uv pip install -p .venv/bin/python "./upstream/parsedmarc[all,postgresql]" ./upstream/mailsuite "mail-parser==4.14.0"
 pnpm fixtures
 ```
 

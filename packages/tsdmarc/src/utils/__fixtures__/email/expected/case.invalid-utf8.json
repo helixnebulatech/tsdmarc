@@ -6,6 +6,14 @@
     "body": "body �( here\n",
     "cc": [],
     "date": null,
+    "defects": [
+      {
+        "text/plain": [
+          "PayloadEncodingDefect: part 0, 1 non-ASCII code point(s) are not octets of the wire; shown as 1 \\uXXXX or \\UXXXXXXXX escape(s) (every other code point, surrogates included), as the email package decodes them. Original bytes remain in the MIME part."
+        ]
+      }
+    ],
+    "defects_categories": ["PayloadEncodingDefect"],
     "filename_safe_subject": "caf� �� bytes",
     "from": {
       "address": "a@example.com",
@@ -13,7 +21,7 @@
       "domain": "example.com",
       "local": "a"
     },
-    "has_defects": false,
+    "has_defects": true,
     "headers": {
       "From": [["ok", "a@example.com"]],
       "Subject": "caf� �� bytes",

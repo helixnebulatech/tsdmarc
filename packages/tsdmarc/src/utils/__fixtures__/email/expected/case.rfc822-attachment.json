@@ -10,9 +10,9 @@
         "content_transfer_encoding": "",
         "filename": "fwd.eml",
         "mail_content_type": "message/rfc822",
-        "payload": "From: =?utf-8?b?SsO8cmdlbiA8aW5uZXJAZXhhbXBsZS5jb20+?=\nTo: rcpt@example.com\nSubject: =?utf-8?q?Inner_subject_with_=C3=BCn=C3=AFcode?=\nContent-Type: multipart/alternative; boundary=\"IN\"\n\n--IN\nContent-Type: text/plain\n\ninner text\n--IN\nContent-Type: text/html\n\n<p>inner</p>\n--IN--\n",
+        "payload": "From: Jürgen <inner@example.com>\nTo: rcpt@example.com\nSubject: Inner subject with ünïcode\nContent-Type: multipart/alternative; boundary=\"IN\"\n\n--IN\nContent-Type: text/plain\n\ninner text\n--IN\nContent-Type: text/html\n\n<p>inner</p>\n--IN--\n",
         "safe_filename": "fwd.eml",
-        "sha256": "70228d2fd67aaa5503d21f7eabd370d328677bfee0cd4d9650b30ed74e86dbbe"
+        "sha256": "1dff4f9022e1b1815ec1c0549c26ae1708a0b03fcc6f68f9261fc19dcea88468"
       }
     ],
     "bcc": [],

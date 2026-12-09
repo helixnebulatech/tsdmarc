@@ -50,7 +50,7 @@
       ],
       "Received-SPF": "Pass (protection.outlook.com: domain of au-1.mimecastreport.com\r\n designates 103.13.69.22 as permitted sender) receiver=protection.outlook.com;\r\n client-ip=103.13.69.22; helo=au-mta-51.au.mimecast.lan; pr=C",
       "Return-Path": "no-reply@au-1.mimecastreport.com",
-      "Subject": "Report domain: ab.id.au Submitter: mimecast.org Report-ID:\r\n 157a5fe30ec76f4bc0d8bccfc96c118a167a1280fee7c7465af5115e73082e5e",
+      "Subject": "Report domain: ab.id.au Submitter: mimecast.org Report-ID: 157a5fe30ec76f4bc0d8bccfc96c118a167a1280fee7c7465af5115e73082e5e",
       "To": [["", "dmarc_rua@ab.id.au"]],
       "X-EOPAttributedMessage": "0",
       "X-EOPTenantAttributedMessage": "6a84b1de-1f34-4ef7-833c-a5017802acbb:0",
@@ -129,7 +129,7 @@
     "received-spf": "Pass (protection.outlook.com: domain of au-1.mimecastreport.com\r\n designates 103.13.69.22 as permitted sender) receiver=protection.outlook.com;\r\n client-ip=103.13.69.22; helo=au-mta-51.au.mimecast.lan; pr=C",
     "reply_to": [],
     "return-path": "no-reply@au-1.mimecastreport.com",
-    "subject": "Report domain: ab.id.au Submitter: mimecast.org Report-ID:\r\n 157a5fe30ec76f4bc0d8bccfc96c118a167a1280fee7c7465af5115e73082e5e",
+    "subject": "Report domain: ab.id.au Submitter: mimecast.org Report-ID: 157a5fe30ec76f4bc0d8bccfc96c118a167a1280fee7c7465af5115e73082e5e",
     "timezone": "+10.0",
     "to": [
       {

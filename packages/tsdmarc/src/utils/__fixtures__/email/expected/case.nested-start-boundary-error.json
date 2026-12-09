@@ -1,7 +1,43 @@
 {
-  "error": {
-    "message": "'NoneType' object has no attribute 'index'",
-    "type": "AttributeError"
-  },
-  "input": "cases/nested-start-boundary-error.eml"
+  "input": "cases/nested-start-boundary-error.eml",
+  "result": {
+    "attachments": [],
+    "bcc": [],
+    "body": "inner part has no boundary lines\n",
+    "cc": [],
+    "content-type": "multipart/mixed; boundary=\"OUT\"",
+    "date": null,
+    "defects": [
+      {
+        "multipart/mixed": [
+          "CloseBoundaryNotFoundDefect: A start boundary was found, but not the corresponding close boundary."
+        ]
+      },
+      {
+        "multipart/alternative": [
+          "StartBoundaryNotFoundDefect: The claimed start boundary was never found."
+        ]
+      }
+    ],
+    "defects_categories": [
+      "CloseBoundaryNotFoundDefect",
+      "StartBoundaryNotFoundDefect"
+    ],
+    "filename_safe_subject": "nested start boundary missing, no close boundary",
+    "from": {
+      "address": "a@example.com",
+      "display_name": null,
+      "domain": "example.com",
+      "local": "a"
+    },
+    "has_defects": true,
+    "headers": {
+      "Content-Type": "multipart/mixed; boundary=\"OUT\"",
+      "From": [["", "a@example.com"]],
+      "Subject": "nested start boundary missing, no close boundary"
+    },
+    "reply_to": [],
+    "subject": "nested start boundary missing, no close boundary",
+    "to": []
+  }
 }
