@@ -37,7 +37,9 @@ import {
   InvalidIPinfoAPIKey,
   InvalidSMTPTLSReport,
   IPDatabaseError,
+  MessageLimitExceeded,
   ParserError,
+  ParseTimeoutError,
 } from './errors';
 import { configureLogging, FileHandler, logger } from './log';
 import { getRawMarks, type RawMarks, restoreRawMarks } from './serialize';
@@ -216,7 +218,9 @@ const ERROR_CLASSES: Readonly<Record<string, new (message: string) => Error>> =
     InvalidIPinfoAPIKey,
     InvalidSMTPTLSReport,
     IPDatabaseError,
+    MessageLimitExceeded,
     ParserError,
+    ParseTimeoutError,
     RangeError,
     TypeError,
     ValueError,

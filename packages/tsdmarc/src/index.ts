@@ -62,8 +62,19 @@ export type { CsvOptions, CsvRow } from './csv';
 export {
   DEFAULT_DNS_MAX_RETRIES,
   DEFAULT_DNS_TIMEOUT,
+  MAX_FAILED_REVERSE_DNS_SECONDS_PER_REPORT,
+  MAX_INDEXES_PER_REPORT,
+  MAX_MESSAGE_COUNT,
+  MAX_NORMALIZED_RECORDS,
+  MAX_REPORT_FUTURE_DAYS,
+  MAX_REPORT_SPAN_DAYS,
+  MAX_REVERSE_DNS_SECONDS_PER_REPORT,
+  MAX_XML_DEPTH,
+  MAX_XML_NODES,
+  MAX_XML_TAG_LENGTH,
   PARSEDMARC_COMPAT_VERSION,
   RECOMMENDED_DNS_NAMESERVERS,
+  SLOW_REVERSE_DNS_SECONDS,
   USER_AGENT,
   VERSION,
 } from './constants';
@@ -81,7 +92,9 @@ export {
   InvalidIPinfoAPIKey,
   InvalidSMTPTLSReport,
   IPDatabaseError,
+  MessageLimitExceeded,
   ParserError,
+  ParseTimeoutError,
 } from './errors';
 export {
   basicFormat,

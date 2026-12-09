@@ -1,6 +1,6 @@
 {
   "csv": "feedback_type,user_agent,version,original_envelope_id,original_mail_from,original_rcpt_to,arrival_date,arrival_date_utc,subject,message_id,authentication_results,dkim_domain,source_ip_address,source_country,source_reverse_dns,source_base_domain,source_name,source_type,source_asn,source_as_name,source_as_domain,delivery_result,auth_failure,reported_domain,authentication_mechanisms,sample_headers_only\r\nauth-failure,,,,,,\"Mon, 07 Apr 2025 23:16:09 +0200\",2025-04-07 21:16:09,Payment from your account.,,,,203.0.113.68,,,,,,,,,other,dmarc,example.com,,True\r\n",
-  "parsedmarc": "11.2.1",
+  "parsedmarc": "11.3.0",
   "result": {
     "report": {
       "arrival_date": "Mon, 07 Apr 2025 23:16:09 +0200",

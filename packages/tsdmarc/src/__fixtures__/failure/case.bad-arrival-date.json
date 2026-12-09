@@ -1,6 +1,6 @@
 {
   "error": {
-    "message": "Unexpected error: Unknown string format: not a date",
+    "message": "Invalid Arrival-Date: Unknown string format: not a date",
     "type": "InvalidFailureReport"
   },
   "feedback_report": "Feedback-Type: auth-failure\nUser-Agent: test/1.0\nVersion: 1\nOriginal-Mail-From: sender@example.com\nArrival-Date: not a date\nSource-IP: 203.0.113.1\nReported-Domain: example.com\nAuth-Failure: dmarc",

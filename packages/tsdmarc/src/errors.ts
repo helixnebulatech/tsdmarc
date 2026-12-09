@@ -3,7 +3,8 @@
 //   ParserError
 //   ├─ InvalidDMARCReport
 //   │  ├─ InvalidAggregateReport
-//   │  └─ InvalidFailureReport (alias: InvalidForensicReport)
+//   │  ├─ InvalidFailureReport (alias: InvalidForensicReport)
+//   │  └─ ParseTimeoutError
 //   ├─ InvalidSMTPTLSReport
 //   └─ EmailTooLargeError
 //
@@ -32,6 +33,25 @@ export class InvalidAggregateReport extends InvalidDMARCReport {
 /** Raised when an invalid DMARC failure report is encountered. */
 export class InvalidFailureReport extends InvalidDMARCReport {
   override name = 'InvalidFailureReport';
+}
+
+/**
+ * Returned in place of a report whose parsing exceeded `parseTimeout`. An
+ * {@link InvalidDMARCReport}, so a timed-out message is handled like any other
+ * message that cannot be parsed: the mbox loop warns and continues, and the
+ * mailbox loop moves it to the Invalid archive folder.
+ */
+export class ParseTimeoutError extends InvalidDMARCReport {
+  override name = 'ParseTimeoutError';
+}
+
+/**
+ * Raised when an email exceeds a structure limit checked before parsing
+ * (port of `mailsuite.utils.MessageLimitExceeded`, a `ValueError`). The
+ * message is `Message exceeds <limit> (<value>)`.
+ */
+export class MessageLimitExceeded extends Error {
+  override name = 'MessageLimitExceeded';
 }
 
 /** Backward-compatible alias of {@link InvalidFailureReport}. */

@@ -6,6 +6,19 @@
     "body": "body\n",
     "cc": [],
     "date": "2019-04-30 02:09:09+00:00",
+    "defects": [
+      {
+        "header-decoding": [
+          "HeaderDecodeDefect: part 0, x-unknown-charset[0]: invalid-encoded-word: LookupError; raw='=?x-unknown?q?caf=E9?='"
+        ]
+      },
+      {
+        "header-decoding": [
+          "HeaderDecodeDefect: part 0, x-bad-b64[0]: invalid-encoded-word: HeaderParseError; raw='=?utf-8?b?A===?='"
+        ]
+      }
+    ],
+    "defects_categories": ["HeaderDecodeDefect"],
     "filename_safe_subject": "Élènve déjà vu et encore € 100 tail",
     "from": {
       "address": "juergen@example.de",
@@ -13,7 +26,25 @@
       "domain": "example.de",
       "local": "juergen"
     },
-    "has_defects": false,
+    "has_defects": true,
+    "header_decoding_defects": [
+      {
+        "header": "x-unknown-charset",
+        "occurrence": 0,
+        "part": 0,
+        "raw": "=?x-unknown?q?caf=E9?=",
+        "reason": "invalid-encoded-word",
+        "recovered": true
+      },
+      {
+        "header": "x-bad-b64",
+        "occurrence": 0,
+        "part": 0,
+        "raw": "=?utf-8?b?A===?=",
+        "reason": "invalid-encoded-word",
+        "recovered": true
+      }
+    ],
     "headers": {
       "Date": "Tue, 30 Apr 2019 04:09:09 +0200",
       "From": [["Jürgen Müller", "juergen@example.de"]],
@@ -27,8 +58,8 @@
       "X-Bad-B64": "=?utf-8?b?A===?=",
       "X-Lang": "hello",
       "X-Latin1": "café",
-      "X-Mixed": "Caf café \\u65e5\\u672c",
-      "X-Unknown-Charset": "caf"
+      "X-Mixed": "Café café 日本",
+      "X-Unknown-Charset": "=?x-unknown?q?caf=E9?="
     },
     "message-id": "<abc@example.com>",
     "reply_to": [],
@@ -53,7 +84,7 @@
     "x-bad-b64": "=?utf-8?b?A===?=",
     "x-lang": "hello",
     "x-latin1": "café",
-    "x-mixed": "Caf café \\u65e5\\u672c",
-    "x-unknown-charset": "caf"
+    "x-mixed": "Café café 日本",
+    "x-unknown-charset": "=?x-unknown?q?caf=E9?="
   }
 }

@@ -1,6 +1,6 @@
 {
   "csv": "organization_name,begin_date,end_date,report_id,result_type,successful_session_count,failed_session_count,policy_domain,policy_type,policy_strings,mx_host_patterns,sending_mta_ip,receiving_ip,receiving_mx_hostname,receiving_mx_helo,additional_info_uri,failure_reason_code\r\nMail.ru,2024-02-22T00:00:00Z,2024-02-23T00:00:00Z,b28254de-7b2e-be36-bb5c-4c3b92da8b25@mail.ru,,0,1,example.com,sts,,,,,,,,\r\nMail.ru,2024-02-22T00:00:00Z,2024-02-23T00:00:00Z,b28254de-7b2e-be36-bb5c-4c3b92da8b25@mail.ru,sts-policy-fetch-error,,1,,,,,,,,,,bad https response code: 404\r\nMail.ru,2024-02-22T00:00:00Z,2024-02-23T00:00:00Z,b28254de-7b2e-be36-bb5c-4c3b92da8b25@mail.ru,sts-policy-fetch-error,,1,,,,,,,,,,bad https response code: 500\r\n",
-  "parsedmarc": "11.2.1",
+  "parsedmarc": "11.3.0",
   "result": {
     "report": {
       "begin_date": "2024-02-22T00:00:00Z",

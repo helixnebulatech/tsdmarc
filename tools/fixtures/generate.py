@@ -1,6 +1,6 @@
 """Generate reference fixtures from parsedmarc (Python) for tsdmarc's tests.
 
-Runs parsedmarc 11.2.1 over every file in samples/ and writes, per sample,
+Runs parsedmarc 11.3.0 over every file in samples/ and writes, per sample,
 fixtures/<relative sample path>.json with:
 
 - "result": the parsed report ({"report_type", "report"}) as parsedmarc's
