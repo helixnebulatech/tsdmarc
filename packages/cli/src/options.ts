@@ -6,6 +6,7 @@ import {
   DEFAULT_JOB_TIMEOUT,
   DEFAULT_MAX_EMAIL_SIZE,
   DEFAULT_MAX_EXPANDED_EMAIL_SIZE,
+  DEFAULT_MAX_FAILED_LOOKUP_TIME_PER_REPORT,
   DEFAULT_MAX_FAILED_LOOKUPS_PER_REPORT,
   DEFAULT_MAX_LOOKUP_TIME_PER_REPORT,
   DEFAULT_MAX_HEADER_LINES,
@@ -262,9 +263,21 @@ export interface CliOptions {
   maxSmtpTlsReportSize: number;
   /** `[general] max_lookups_per_report` (0: no limit; not in parsedmarc). */
   maxLookupsPerReport: number;
-  /** `[general] max_failed_lookups_per_report` (0: no limit; not in parsedmarc). */
+  /**
+   * `[general] max_failed_lookups_per_report` (no longer used).
+   *
+   * @deprecated See `ParserOptions.maxFailedLookupsPerReport`.
+   */
   maxFailedLookupsPerReport: number;
-  /** `[general] max_lookup_time_per_report` in seconds (0: no limit; not in parsedmarc). */
+  /**
+   * `[general] max_failed_lookup_time_per_report` in seconds (0: no limit;
+   * parsedmarc's fixed `MAX_FAILED_REVERSE_DNS_SECONDS_PER_REPORT`).
+   */
+  maxFailedLookupTimePerReport: number;
+  /**
+   * `[general] max_lookup_time_per_report` in seconds (0: no limit;
+   * parsedmarc's fixed `MAX_REVERSE_DNS_SECONDS_PER_REPORT`).
+   */
   maxLookupTimePerReport: number;
   /** `[general] job_timeout` in seconds (0: no limit; not in parsedmarc). */
   jobTimeout: number;
@@ -514,6 +527,7 @@ export function createOptions(args: Partial<CliArgs> = {}): CliOptions {
     maxSmtpTlsReportSize: DEFAULT_MAX_SMTP_TLS_REPORT_SIZE,
     maxLookupsPerReport: DEFAULT_MAX_LOOKUPS_PER_REPORT,
     maxFailedLookupsPerReport: DEFAULT_MAX_FAILED_LOOKUPS_PER_REPORT,
+    maxFailedLookupTimePerReport: DEFAULT_MAX_FAILED_LOOKUP_TIME_PER_REPORT,
     maxLookupTimePerReport: DEFAULT_MAX_LOOKUP_TIME_PER_REPORT,
     jobTimeout: DEFAULT_JOB_TIMEOUT,
     maxWorkerHeapMb: DEFAULT_MAX_WORKER_HEAP_MB,

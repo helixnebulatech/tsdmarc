@@ -718,6 +718,7 @@ export function buildParserConfig(opts: CliOptions): ParserConfig {
     maxSmtpTlsReportSize: opts.maxSmtpTlsReportSize,
     maxLookupsPerReport: opts.maxLookupsPerReport,
     maxFailedLookupsPerReport: opts.maxFailedLookupsPerReport,
+    maxFailedLookupTimePerReport: opts.maxFailedLookupTimePerReport,
     maxLookupTimePerReport: opts.maxLookupTimePerReport,
     jobTimeout: opts.jobTimeout,
     maxWorkerHeapMb: opts.maxWorkerHeapMb,
