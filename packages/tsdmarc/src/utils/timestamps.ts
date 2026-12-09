@@ -9,7 +9,10 @@
 // a minute of CPU and 2.5 GB for a 37 MB token, so `parseDate` rejects text
 // that can't be a date before looking at it (dateutil has no such limit).
 
+import { PY_INT_MAX_STR_DIGITS } from '../internal/int-max-str-digits';
+import { PyValueError } from '../internal/py';
 import { PyDateTime } from './datetime';
+import { pyLen, pyStrip } from './py-str';
 
 /** Raised when a date string cannot be parsed (dateutil's `ParserError`). */
 export class DateParseError extends Error {
@@ -115,8 +118,7 @@ function pyInt(value: string): number {
   return Number(asciiDigits(chars));
 }
 
-/** `sys.get_int_max_str_digits()`: longer strings make `int()` raise ValueError. */
-export const PY_INT_MAX_STR_DIGITS = 4300;
+export { PY_INT_MAX_STR_DIGITS } from '../internal/int-max-str-digits';
 
 /** A finite `Decimal` made from a token: integer part and fraction digits. */
 interface DecimalValue {
@@ -1338,12 +1340,34 @@ export interface HumanTimestampOptions {
   assumeUtc?: boolean;
 }
 
-/** Parse a human-readable timestamp (Python's `human_timestamp_to_datetime`). */
+/**
+ * Longest timestamp {@link humanTimestampToDatetime} parses, in code points,
+ * once `-0000`, comments and surrounding whitespace are removed (parsedmarc's
+ * `MAX_TIMESTAMP_LENGTH`): longer than any RFC 5322 date, and dateutil's time
+ * grows with the length of a digit run.
+ */
+export const MAX_TIMESTAMP_LENGTH = 128;
+
+/**
+ * Parse a human-readable timestamp (Python's `human_timestamp_to_datetime`).
+ * Throws `ValueError` (`Timestamp is longer than 128 characters`) for a
+ * longer one, before parsing it.
+ */
 export function humanTimestampToDatetime(
   humanTimestamp: string,
   options: HumanTimestampOptions = {},
 ): PyDateTime {
-  const cleaned = stripComments(humanTimestamp.replaceAll('-0000', '')).trim();
+  const cleaned = pyStrip(
+    stripComments(humanTimestamp.replaceAll('-0000', '')),
+  );
+  if (
+    cleaned.length > MAX_TIMESTAMP_LENGTH &&
+    pyLen(cleaned) > MAX_TIMESTAMP_LENGTH
+  ) {
+    throw new PyValueError(
+      `Timestamp is longer than ${MAX_TIMESTAMP_LENGTH} characters`,
+    );
+  }
   let datetime = parseDate(cleaned);
   if (options.assumeUtc && datetime.isNaive) {
     datetime = datetime.withOffset(0);
