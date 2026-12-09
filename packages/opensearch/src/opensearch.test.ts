@@ -8,15 +8,22 @@
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
+import { inspect } from 'node:util';
 
 import { fromNodeProviderChain } from '@aws-sdk/credential-providers';
 import type * as OpenSearch from '@opensearch-project/opensearch';
 import { errors, Transport } from '@opensearch-project/opensearch';
 import { AwsSigv4Signer } from '@opensearch-project/opensearch/aws';
+import {
+  AGGREGATE_REPORT_DOC,
+  DOCUMENT_MAPPINGS,
+} from '@tsdmarc/search-common/documents';
+import { serializeDocument } from '@tsdmarc/search-common/dsl';
 import { ValueError } from '@tsdmarc/search-common/python';
 import {
   captureLogs,
   InvalidFailureReport,
+  parseReportEmail,
   WARNING,
   type AggregateReport,
   type FailureReport,
@@ -1374,12 +1381,20 @@ describe('saveSmtpTlsReportToOpenSearch', () => {
 });
 
 describe('setHosts: secrets in error messages', () => {
-  it.each(['https://user:pa/ss@es:9200', 'https://user:pa#ss@es:9200'])(
+  it.each([
+    ['https://user:s3cr/et@es:9200', "'https://***@es:9200'"],
+    ['https://user:s3cr#et@es:9200', "'https://***@es:9200'"],
+    ['user:s3cr/et@es:9200', "'***@es:9200'"],
+  ])(
     'does not repeat the password of an unparseable URL: %s',
-    async url => {
+    async (url, masked) => {
       const error = await setHosts(url).catch((caught: unknown) => caught);
-      expect(error).toBeInstanceOf(Error);
-      expect(String(error)).not.toContain('pa');
+      expect(error).toBeInstanceOf(ValueError);
+      expect((error as Error).message).toBe(`Could not parse URL ${masked}`);
+      // The runtime's TypeError quotes the whole URL (Bun, Deno) or keeps it
+      // in `input` (Node), so it must not travel along as the cause.
+      expect((error as Error).cause).toBeUndefined();
+      expect(inspect(error, { depth: null })).not.toContain('s3cr');
     },
   );
 });
@@ -1406,6 +1421,17 @@ describe('report data the cluster must not choke on', () => {
       );
     },
   );
+
+  it('leaves out a header without a name, which the cluster rejects', async () => {
+    const report = failureReport();
+    const headers = report.parsedSample.headers as Record<string, unknown>;
+    headers[''] = 'no name';
+    await saveFailureReportToOpenSearch(report);
+    const sample = savedDocument().sample as Record<string, unknown>;
+    expect(Object.keys(sample.headers as object)).not.toContain('');
+    expect(Object.values(sample.headers as object)).not.toContain('no name');
+    expect(Object.keys(sample.headers as object).length).toBeGreaterThan(0);
+  });
 
   it('keeps header names free of dots, which would become objects', async () => {
     const report = failureReport();
@@ -2283,5 +2309,391 @@ describe('migrateIndexes with a data stream', () => {
     expect(callsTo('bulk')).toEqual([]);
     expect(callsTo('indices.create')).toEqual([]);
     expect(callsTo('indices.delete')).toEqual([]);
+  });
+});
+
+const SAVE_AGGREGATE = saveAggregateReportToOpenSearch;
+const SAVE_FAILURE = saveFailureReportToOpenSearch;
+const SAVE_SMTP_TLS = saveSmtpTlsReportToOpenSearch;
+const STREAMS: SaveOptions = { useDataStreams: true };
+
+// ---------------------------------------------------------------------------
+// parsedmarc 11.2.2 / 11.3.0
+// ---------------------------------------------------------------------------
+
+describe('TestAggregateDocCountFields', () => {
+  // message_count and original_timespan_seconds were declared `= Integer`
+  // (the class, not a field) in parsedmarc; they are Long() now.
+
+  it('test_count_fields_are_mapped_as_long', () => {
+    const { properties } = DOCUMENT_MAPPINGS.aggregate;
+    for (const name of ['message_count', 'original_timespan_seconds']) {
+      expect(properties[name]).toEqual({ type: 'long' });
+    }
+  });
+
+  it('test_count_fields_read_back_as_values', () => {
+    const body = serializeDocument(AGGREGATE_REPORT_DOC, {
+      message_count: 3,
+      original_timespan_seconds: 86_400,
+    });
+    expect(body).toEqual({
+      message_count: 3,
+      original_timespan_seconds: 86_400,
+    });
+  });
+
+  it('keeps a count beyond 2^53 exact', () => {
+    const count = 2n ** 60n;
+    expect(
+      serializeDocument(AGGREGATE_REPORT_DOC, { message_count: count }),
+    ).toEqual({ message_count: count });
+  });
+});
+
+describe('saving a failure report (parsedmarc 11.2.2)', () => {
+  it('test_overlong_sample_date_is_invalid_failure_report', async () => {
+    const report = failureReport();
+    (report.parsedSample as { date: unknown }).date = '1'.repeat(200);
+    await expect(SAVE_FAILURE(report)).rejects.toThrow(InvalidFailureReport);
+    // Raised before the duplicate search.
+    expect(cluster.calls).toEqual([]);
+  });
+
+  it('names an unparseable sample Date in the error', async () => {
+    const report = failureReport();
+    (report.parsedSample as { date: unknown }).date = 'not a date\r\nforged';
+    const error = await SAVE_FAILURE(report).catch((caught: unknown) => caught);
+    expect(error).toBeInstanceOf(InvalidFailureReport);
+    expect((error as Error).message).toBe(
+      'Invalid sample Date: Unknown string format: not a date\\r\\nforged',
+    );
+  });
+
+  it('test_header_with_empty_name_is_left_out', async () => {
+    const report = failureReport();
+    (report.parsedSample.headers as Record<string, unknown>)[''] =
+      'orphan value';
+    await SAVE_FAILURE(report);
+    const { headers } = savedDocument().sample as {
+      headers: Record<string, unknown>;
+    };
+    expect(Object.hasOwn(headers, '')).toBe(false);
+    expect(headers.subject).toBe('Test');
+  });
+});
+
+describe('TestMappingGuards', () => {
+  const STRING_FIELD = {
+    type: 'text',
+    fields: { keyword: { type: 'keyword', ignore_above: 256 } },
+  };
+
+  function templateMappings(): Record<string, unknown> {
+    const [put] = callsTo('indices.putIndexTemplate');
+    const { template } = templateBody(put) as {
+      template: { mappings: Record<string, unknown> };
+    };
+    return template.mappings;
+  }
+
+  it('test_aggregate_index_turns_date_detection_off', async () => {
+    await SAVE_AGGREGATE(aggregateReport());
+    const mappings = createdMappings(callsTo('indices.create')[0]) as {
+      date_detection: boolean;
+      properties: Record<string, unknown>;
+    };
+    expect(mappings.date_detection).toBe(false);
+    for (const name of ['@timestamp', 'date_range', 'date_begin', 'date_end']) {
+      expect(mappings.properties[name]).toEqual(DATE);
+    }
+    expect(mappings.properties).not.toHaveProperty('sample');
+    // report_id stays dynamic: with date detection off a date-shaped value
+    // maps it as a string.
+    expect(mappings.properties).not.toHaveProperty('report_id');
+  });
+
+  it('test_smtp_tls_index_turns_date_detection_off', async () => {
+    await SAVE_SMTP_TLS(smtpTlsReport());
+    const mappings = createdMappings(callsTo('indices.create')[0]) as {
+      date_detection: boolean;
+      properties: Record<string, unknown>;
+    };
+    expect(mappings.date_detection).toBe(false);
+    for (const name of ['@timestamp', 'date_range', 'date_begin', 'date_end']) {
+      expect(mappings.properties[name]).toEqual(DATE);
+    }
+    expect(mappings.properties).not.toHaveProperty('sample');
+  });
+
+  it('test_failure_index_maps_sample_headers_without_dynamic_fields', async () => {
+    await SAVE_FAILURE(failureReport());
+    const mappings = createdMappings(callsTo('indices.create')[0]) as {
+      date_detection: boolean;
+      properties: Record<string, Record<string, unknown>>;
+    };
+    expect(mappings.date_detection).toBe(false);
+    expect(mappings.properties['@timestamp']).toEqual(DATE);
+    expect(mappings.properties.arrival_date).toEqual(DATE);
+    const sample = mappings.properties.sample?.properties as Record<
+      string,
+      Record<string, unknown>
+    >;
+    expect(sample.date).toEqual(DATE);
+    const headers = sample.headers as {
+      type: string;
+      dynamic: boolean;
+      properties: Record<string, unknown>;
+    };
+    expect(headers.type).toBe('object');
+    expect(headers.dynamic).toBe(false);
+    for (const name of ['from', 'to', 'subject', 'date', 'message-id', 'cc']) {
+      expect(headers.properties[name]).toEqual(STRING_FIELD);
+    }
+    for (const name of Object.keys(headers.properties)) {
+      // Stored names are lower-cased with "." replaced, so a declared name
+      // must be in that form or no stored header can match it.
+      expect(name).toBe(name.toLowerCase().replaceAll('.', '_'));
+    }
+  });
+
+  it('test_data_stream_templates_carry_the_mappings', async () => {
+    const cases = [
+      [async () => SAVE_AGGREGATE(aggregateReport(), STREAMS), false],
+      [async () => SAVE_FAILURE(failureReport(), STREAMS), true],
+      [async () => SAVE_SMTP_TLS(smtpTlsReport(), STREAMS), false],
+    ] as const;
+    for (const [save, hasSample] of cases) {
+      // A new client: streams set up by the previous case are forgotten.
+      // oxlint-disable-next-line no-await-in-loop -- cases run in turn
+      await setHosts('http://localhost:9200');
+      cluster.reset();
+      // oxlint-disable-next-line no-await-in-loop -- cases run in turn
+      await save();
+      const mappings = templateMappings() as {
+        date_detection: boolean;
+        properties: Record<string, { properties?: Record<string, unknown> }>;
+      };
+      expect(mappings.date_detection).toBe(false);
+      expect(mappings.properties['@timestamp']).toEqual(DATE);
+      expect('sample' in mappings.properties).toBe(hasSample);
+      if (hasSample) {
+        const headers = mappings.properties.sample?.properties?.headers as {
+          dynamic: boolean;
+          properties: Record<string, unknown>;
+        };
+        expect(headers.dynamic).toBe(false);
+        expect(headers.properties).toHaveProperty('subject');
+      }
+    }
+  });
+
+  it('test_data_stream_template_adds_timestamp_without_changing_the_argument', async () => {
+    const mappings = {
+      date_detection: false,
+      properties: { x: { type: 'long' } },
+    };
+    await createDataStreams(['s'], null, mappings);
+    expect(templateMappings()).toEqual({
+      date_detection: false,
+      properties: { x: { type: 'long' }, '@timestamp': DATE },
+    });
+    expect(mappings).toEqual({
+      date_detection: false,
+      properties: { x: { type: 'long' } },
+    });
+  });
+
+  it('test_dotted_header_name_is_stored_with_an_underscore', async () => {
+    const report = failureReport();
+    (report.parsedSample as { headers: unknown }).headers = {
+      From: [['', 'sender@example.com']],
+      'Subject.x': 'v',
+      'X.Y.Z': 'w',
+    };
+    await SAVE_FAILURE(report);
+    const { headers } = savedDocument().sample as {
+      headers: Record<string, unknown>;
+    };
+    expect(headers.subject_x).toBe('v');
+    expect(headers.x_y_z).toBe('w');
+    expect(headers).not.toHaveProperty(['subject.x']);
+    expect(headers).not.toHaveProperty(['subject']);
+    // The address headers are still flattened under their usual keys.
+    expect(headers.from).toBe('sender@example.com');
+  });
+});
+
+describe('TestAggregateIndexCap', () => {
+  const DAYS = 40;
+
+  function report(): AggregateReport {
+    const capped = aggregateReport();
+    const [record] = capped.records;
+    capped.records = Array.from({ length: DAYS }, (_, day) => {
+      const begin = new Date(Date.UTC(2024, 0, 1 + day));
+      const end = new Date(Date.UTC(2024, 0, 2 + day));
+      const format = (date: Date): string =>
+        date.toISOString().slice(0, 19).replace('T', ' ');
+      return {
+        ...structuredClone(record),
+        intervalBegin: format(begin),
+        intervalEnd: format(end),
+      };
+    }) as AggregateReport['records'];
+    return capped;
+  }
+
+  function saved(): [unknown, unknown][] {
+    const documents = savedDocuments();
+    return callsTo('index').map((call, position) => [
+      call.params.index,
+      documents[position]?.date_begin,
+    ]);
+  }
+
+  it('test_daily_indexes_are_capped_and_overflow_goes_to_the_first', async () => {
+    const capture = captureWarnings();
+    await SAVE_AGGREGATE(report());
+    const expectedIndexes = Array.from(
+      { length: 31 },
+      (_, day) => `dmarc_aggregate-2024-01-${String(day + 1).padStart(2, '0')}`,
+    );
+    const created = callsTo('indices.create').map(call => call.params.index);
+    expect([...new Set(created)].toSorted()).toEqual(expectedIndexes);
+    const documents = saved();
+    expect(documents).toHaveLength(DAYS);
+    expect(documents.slice(0, 31).map(([index]) => index)).toEqual(
+      expectedIndexes,
+    );
+    expect(documents.slice(31).map(([index]) => index)).toEqual(
+      Array.from({ length: 9 }, () => 'dmarc_aggregate-2024-01-01'),
+    );
+    // The overflow records keep their own dates.
+    expect(documents[31]?.[1]).toBe('2024-02-01T00:00:00+00:00');
+    expect(documents[39]?.[1]).toBe('2024-02-09T00:00:00+00:00');
+    expect(capture.output).toEqual([
+      'WARNING:tsdmarc:9 records of report agg-1 were saved to ' +
+        'dmarc_aggregate-2024-01-01 instead of their own dated index: a ' +
+        'report may create at most 31 indexes',
+    ]);
+  });
+
+  it('test_routing_warning_escapes_the_report_id', async () => {
+    const capped = report();
+    capped.reportMetadata.reportId = 'poc\r\nforged';
+    const capture = captureWarnings();
+    await SAVE_AGGREGATE(capped);
+    const [message = ''] = capture.output;
+    expect(message).toContain('poc\\r\\nforged');
+    expect(message).not.toContain('\n');
+  });
+
+  it('test_monthly_indexes_are_not_affected', async () => {
+    const capture = captureWarnings();
+    await SAVE_AGGREGATE(report(), { monthlyIndexes: true });
+    const created = callsTo('indices.create').map(call => call.params.index);
+    expect([...new Set(created)].toSorted()).toEqual([
+      'dmarc_aggregate-2024-01',
+      'dmarc_aggregate-2024-02',
+    ]);
+    expect(saved().map(([index]) => index)).toEqual([
+      ...Array.from({ length: 31 }, () => 'dmarc_aggregate-2024-01'),
+      ...Array.from({ length: 9 }, () => 'dmarc_aggregate-2024-02'),
+    ]);
+    expect(capture.output).toEqual([]);
+  });
+
+  it('test_data_streams_are_not_affected', async () => {
+    const capture = captureWarnings();
+    await SAVE_AGGREGATE(report(), STREAMS);
+    expect(callsTo('indices.create')).toEqual([]);
+    expect(new Set(saved().map(([index]) => index))).toEqual(
+      new Set(['dmarc_aggregate']),
+    );
+    expect(saved()).toHaveLength(DAYS);
+    expect(capture.output).toEqual([]);
+  });
+
+  it('names the maxIndexesPerReport limit in the warning', async () => {
+    // maxIndexesPerReport stays a tsdmarc option.
+    const capture = captureWarnings();
+    await SAVE_AGGREGATE(report(), { maxIndexesPerReport: 35 });
+    expect(capture.output).toEqual([
+      'WARNING:tsdmarc:5 records of report agg-1 were saved to ' +
+        'dmarc_aggregate-2024-01-01 instead of their own dated index: a ' +
+        'report may create at most 35 indexes',
+    ]);
+  });
+});
+
+describe('TestSaveFailureReportEmptyAddressHeaders', () => {
+  // GHSA-4272-4r8g-6c5h: an empty From:, Reply-To: or To:
+  // undisclosed-recipients:; made parsedmarc's save raise IndexError.
+  const ARF = [
+    'From: dmarc@reporter.example',
+    'To: ruf@example.com',
+    'Date: Mon, 01 Jan 2024 00:00:00 +0000',
+    'Subject: DMARC Failure Report',
+    'MIME-Version: 1.0',
+    'Content-Type: multipart/report; report-type=feedback-report; boundary="b"',
+    '',
+    '--b',
+    'Content-Type: text/plain',
+    '',
+    'Authentication failure report.',
+    '--b',
+    'Content-Type: message/feedback-report',
+    '',
+    'Feedback-Type: auth-failure',
+    'User-Agent: test/1.0',
+    'Version: 1',
+    'Original-Mail-From: user@example.com',
+    'Arrival-Date: Mon, 01 Jan 2024 00:00:00 +0000',
+    'Source-IP: 192.0.2.1',
+    'Reported-Domain: example.com',
+    'Authentication-Results: mx; dmarc=fail',
+    '',
+    '--b',
+    'Content-Type: text/rfc822-headers',
+    '',
+    'From:',
+    'To: undisclosed-recipients:;',
+    'Reply-To:',
+    'Subject: spoofed',
+    'Date: Mon, 01 Jan 2024 00:00:00 +0000',
+    '--b--',
+    '',
+  ].join('\n');
+
+  it('test_empty_address_headers_are_left_out', async () => {
+    const parsed = await parseReportEmail(ARF, { offline: true });
+    expect(parsed.reportType).toBe('failure');
+    const report = parsed.report as FailureReport;
+    const sampleHeaders = report.parsedSample.headers as Record<
+      string,
+      unknown
+    >;
+    expect([
+      sampleHeaders.From,
+      sampleHeaders.To,
+      sampleHeaders['Reply-To'],
+    ]).toEqual([[], [], []]);
+    await SAVE_FAILURE(report);
+    const { headers } = savedDocument().sample as {
+      headers: Record<string, unknown>;
+    };
+    expect(headers.subject).toBe('spoofed');
+    for (const name of ['from', 'to', 'reply-to']) {
+      expect(headers).not.toHaveProperty([name]);
+    }
+    const [search] = callsTo('search');
+    const query = JSON.stringify(
+      search?.params.query ??
+        (search?.params.body as { query?: unknown } | undefined)?.query,
+    );
+    expect(query).toContain('sample.headers.subject');
+    expect(query).not.toContain('sample.headers.from');
+    expect(query).not.toContain('sample.headers.to');
   });
 });

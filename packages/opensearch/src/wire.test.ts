@@ -6,6 +6,7 @@ import { readFileSync } from 'node:fs';
 import { createServer, type Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
 
+import type { IndexMapping } from '@tsdmarc/search-common/dsl';
 import {
   type AggregateReport,
   type FailureReport,
@@ -236,10 +237,11 @@ describe('HTTP requests match parsedmarc on the wire', () => {
           string,
           unknown
         > | null;
+        const mappings = (item.options.mappings ?? null) as IndexMapping | null;
         if (name.startsWith('create_indexes')) {
-          await createIndexes(item.args[0] as string[], settings);
+          await createIndexes(item.args[0] as string[], settings, mappings);
         } else if (name.startsWith('create_data_streams')) {
-          await createDataStreams(item.args[0] as string[], settings);
+          await createDataStreams(item.args[0] as string[], settings, mappings);
         } else {
           await migrateIndexes(
             caseOptions<MigrateIndexesOptions>(item.options),

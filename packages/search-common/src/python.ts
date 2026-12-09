@@ -5,7 +5,7 @@
 // Shared by @tsdmarc/elasticsearch and @tsdmarc/opensearch, which both bundle
 // it (parsedmarc duplicates elastic.py and opensearch.py instead).
 
-import { camelToSnake, pyRepr } from 'tsdmarc';
+import { camelToSnake, DateParseError, pyRepr } from 'tsdmarc';
 
 const ASCII_INT = /^[+-]?\d+(?:_\d+)*$/u;
 
@@ -159,4 +159,17 @@ export function restoreLongIntegers(value: unknown): unknown {
 /** `str(error)`: the message of an error, or the value itself. */
 export function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
+}
+
+/**
+ * Whether `error` is what Python's date parsing raises for a bad value
+ * (`ValueError`, `OverflowError`): `DateParseError`, a `RangeError` (the
+ * port's `OverflowError` and out-of-range offsets) or a `ValueError`.
+ */
+export function isDateError(error: unknown): boolean {
+  return (
+    error instanceof DateParseError ||
+    error instanceof RangeError ||
+    (error instanceof Error && error.name === 'ValueError')
+  );
 }
