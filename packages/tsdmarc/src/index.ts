@@ -150,6 +150,14 @@ export type { ParseFailureReportOptions } from './failure';
 export { pyJsonDumps, PyJsonNumber, rawJsonIntegers } from './internal/py-json';
 export type { PyJsonDumpsOptions } from './internal/py-json';
 export {
+  ATTEMPTS_FILE_VERSION,
+  ATTEMPTS_PRUNE_AFTER_DAYS,
+  AttemptStore,
+  attemptKey,
+  MAX_PARSE_ATTEMPTS,
+} from './mailbox/attempts';
+export type { AttemptEntry } from './mailbox/attempts';
+export {
   FolderExistsError,
   FolderNotFoundError,
   MailboxConnection,
