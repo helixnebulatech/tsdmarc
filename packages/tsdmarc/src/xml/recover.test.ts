@@ -7,6 +7,7 @@
 import { describe, expect, it } from 'vitest';
 
 import { cpuMsSince, cpuStart } from '../test/cpu-time';
+import { XmlLimitError } from './limits';
 import { recoverXml } from './recover';
 
 const REPORT_RECORD =
@@ -159,6 +160,45 @@ describe('recoverXml attribute values', () => {
     expect(recoverXml(input).hasDoctype).toBe(false);
     expect(process.memoryUsage().heapUsed - before).toBeLessThan(
       200 * 1024 * 1024,
+    );
+  });
+});
+
+// parsedmarc 11.3.0 counts the nodes of a malformed report with an lxml
+// parser target (_LxmlNodeCounter) before building the recovered tree.
+// Expected counts come from that pass.
+describe('recoverXml node limit', () => {
+  it('counts elements, distinct attributes and namespace declarations', () => {
+    const input = '<a b="1" b="2" xmlns="u" xmlns:p="v" xmlns:q=""><c/>';
+    // a, b, two namespace declarations (q's empty URI is dropped), c.
+    expect(() => recoverXml(input, { maxNodes: 5 })).not.toThrow();
+    expect(() => recoverXml(input, { maxNodes: 4 })).toThrow(
+      new XmlLimitError('more than 4 elements and attributes'),
+    );
+  });
+
+  it('keeps counting after the tree stops at a text node too long', () => {
+    // lxml: the tree keeps 9,999,997 characters of text and no child, but
+    // the counting pass, which builds no tree, still sees the three <b/>.
+    const input = `<a>${'x'.repeat(10_000_001)}<b/><b/><b/></a>`;
+    expect(() => recoverXml(input, { maxNodes: 3 })).toThrow(XmlLimitError);
+    expect(() => recoverXml(input, { maxNodes: 4 })).not.toThrow();
+    const { xml } = recoverXml(input, { maxNodes: 4 });
+    expect(xml.startsWith('<a>xxx')).toBe(true);
+    expect(xml.endsWith('x</a>')).toBe(true);
+    expect(xml).not.toContain('<b/>');
+  });
+
+  it('counts the whole document before a DOCTYPE or surrogate is reported', () => {
+    const many = '<b/>'.repeat(10);
+    expect(() =>
+      recoverXml(`<!DOCTYPE a><a>${many}</a`, { maxNodes: 10 }),
+    ).toThrow(XmlLimitError);
+    expect(() => recoverXml(`<a>&#xD800;${many}</a`, { maxNodes: 10 })).toThrow(
+      XmlLimitError,
+    );
+    expect(recoverXml(`<a>&#xD800;${many}</a`, { maxNodes: 11 }).xml).toBe(
+      '<a/>',
     );
   });
 });

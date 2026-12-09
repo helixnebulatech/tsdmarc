@@ -1,6 +1,6 @@
 {
   "csv": "organization_name,begin_date,end_date,report_id,result_type,successful_session_count,failed_session_count,policy_domain,policy_type,policy_strings,mx_host_patterns,sending_mta_ip,receiving_ip,receiving_mx_hostname,receiving_mx_helo,additional_info_uri,failure_reason_code\r\nExample Inc.,2024-01-09T00:00:00Z,2024-01-09T23:59:59Z,2024-01-09T00:00:00Z_example.com,,0,3,example.com,sts,version: STSv1|mode: testing|mx: example.com|max_age: 86400,,,,,,,\r\nExample Inc.,2024-01-09T00:00:00Z,2024-01-09T23:59:59Z,2024-01-09T00:00:00Z_example.com,validation-failure,,2,,,version: STSv1|mode: testing|mx: example.com|max_age: 86400,,209.85.222.201,173.212.201.41,example.com,,,\r\nExample Inc.,2024-01-09T00:00:00Z,2024-01-09T23:59:59Z,2024-01-09T00:00:00Z_example.com,validation-failure,,1,,,version: STSv1|mode: testing|mx: example.com|max_age: 86400,,209.85.208.176,173.212.201.41,example.com,,,\r\n",
-  "parsedmarc": "11.2.1",
+  "parsedmarc": "11.3.0",
   "result": {
     "report": {
       "begin_date": "2024-01-09T00:00:00Z",

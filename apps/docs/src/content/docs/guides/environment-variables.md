@@ -51,6 +51,12 @@ export TSDMARC_GENERAL_CSV_FORMULA_ESCAPE=false
 export TSDMARC_GENERAL_MAX_EMAIL_SIZE=104857600
 export TSDMARC_GENERAL_JOB_TIMEOUT=600
 export TSDMARC_GENERAL_MAX_LOOKUP_TIME_PER_REPORT=300
+export TSDMARC_GENERAL_MAX_FAILED_LOOKUP_TIME_PER_REPORT=60
+export TSDMARC_GENERAL_MAX_PART_DEPTH=50
+
+# parsedmarc options added in 11.3
+export TSDMARC_GENERAL_PARSE_TIMEOUT=300
+export TSDMARC_MAILBOX_ATTEMPTS_FILE=/var/lib/tsdmarc/attempts.json
 export TSDMARC_POSTGRESQL_SSLMODE=verify-full
 export TSDMARC_S3_PREVENT_OVERWRITE=true
 ```
@@ -92,7 +98,16 @@ services:
       TSDMARC_ELASTICSEARCH_HOSTS: http://elasticsearch:9200
       TSDMARC_GENERAL_SAVE_AGGREGATE: 'true'
       TSDMARC_GENERAL_SAVE_FAILURE: 'true'
+      TSDMARC_GENERAL_PARSE_TIMEOUT: '300'
+      TSDMARC_MAILBOX_ATTEMPTS_FILE: /var/lib/tsdmarc/attempts.json
+    volumes:
+      - tsdmarc-state:/var/lib/tsdmarc
+
+volumes:
+  tsdmarc-state:
 ```
+
+The named volume keeps the [attempts file](../mailboxes/#messages-that-crash-tsdmarc-are-not-retried-forever) when the container is recreated on an upgrade. A new named volume takes the owner of the directory it is mounted on, so that directory must be writable by the user the container runs as.
 
 ## Secrets in files (`_FILE` suffix)
 
@@ -116,7 +131,7 @@ services:
 - If both the variable and its `_FILE` form are set, the `_FILE` form wins (within the same prefix; any `TSDMARC_` variable still wins over any `PARSEDMARC_` one).
 - A missing, unreadable or non-UTF-8 file is a configuration error; tsdmarc never silently falls back to an empty value.
 - `DEBUG`, `TSDMARC_DEBUG`, `PARSEDMARC_DEBUG` and the `*_CONFIG_FILE` variables have no `_FILE` form.
-- Four options already end in `_file`: `[general] log_file`, `[msgraph] token_file`, `[gmail_api] credentials_file` and `[gmail_api] token_file`. Their variables (`TSDMARC_GMAIL_API_CREDENTIALS_FILE`, …) hold the path itself. To pass such a path through a secret, double the suffix: `TSDMARC_GMAIL_API_CREDENTIALS_FILE_FILE`.
+- Five options already end in `_file`: `[general] log_file`, `[msgraph] token_file`, `[gmail_api] credentials_file`, `[gmail_api] token_file` and `[mailbox] attempts_file`. Their variables (`TSDMARC_GMAIL_API_CREDENTIALS_FILE`, `TSDMARC_MAILBOX_ATTEMPTS_FILE`, …) hold the path itself. To pass such a path through a secret, double the suffix: `TSDMARC_GMAIL_API_CREDENTIALS_FILE_FILE`.
 
 ## Section names
 
@@ -148,7 +163,7 @@ Sections with underscores keep them; the longest matching section name wins (`TS
 | Variable | Effect |
 | --- | --- |
 | `TZ` | Time zone of the local-time dates in the output (like parsedmarc) |
-| `XDG_CACHE_HOME` | Base directory of the download cache (`$XDG_CACHE_HOME/tsdmarc`) |
+| `XDG_CACHE_HOME` | Base directory of the download cache (`$XDG_CACHE_HOME/tsdmarc`, when absolute; ignored on Windows, which uses `%LOCALAPPDATA%\tsdmarc\cache`) |
 | `NODE_USE_ENV_PROXY`, `HTTP(S)_PROXY`, `NO_PROXY` | HTTP proxy for downloads and DNS over HTTPS (Node.js) |
 | `NODE_EXTRA_CA_CERTS` | Extra trusted CAs (instead of parsedmarc's `SSL_CERT_FILE`) |
 | `PGHOST`, `PGPASSWORD`, `PGSSLMODE`, … | libpq defaults for the PostgreSQL output |

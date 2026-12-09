@@ -22,6 +22,8 @@ import {
 import { errorText, pyInt } from '../internal/py';
 import { logger } from '../log';
 import {
+  checkParseTimeout,
+  emailTimeoutResult,
   JobTimeoutError,
   parallelMap,
   parseReportEmailTask,
@@ -43,6 +45,7 @@ import { PyDateTime } from '../utils/datetime';
 import { ValueError } from '../utils/email';
 import { MessageError, RecursionError } from '../utils/py-email/errors';
 import { sanitizeForLog } from '../utils/sanitize';
+import { AttemptStore, attemptKey, MAX_PARSE_ATTEMPTS } from './attempts';
 import type { MailboxConnection, MessageId } from './base';
 
 /**
@@ -165,6 +168,30 @@ interface MailboxProcessingOptions extends ParserConfigInput {
    * `ValueError`. Default: 2.
    */
   maxUnsavedRetries?: number;
+  /**
+   * Stop parsing a message after this many seconds and dispose of it as
+   * invalid (`Invalid`, or deleted with `deleteInvalid`), with a warning.
+   * `0` (the default): no limit. When set, messages are parsed in worker
+   * threads even with `nProcs` 1, so invalid messages are disposed of after
+   * the parsing phase. A negative or non-finite value throws `ValueError`
+   * before anything is fetched. Unlike `config.jobTimeout` (a message
+   * retried, then moved to `Unsaved`), the message is taken to be at fault;
+   * a worker stops at the earlier of the two.
+   */
+  parseTimeout?: number;
+  /**
+   * A JSON file counting, per message, the parse attempts that started but
+   * never finished because the process died (the out-of-memory killer, a
+   * container memory cap). An attempt is recorded before a message is
+   * parsed and cleared once the parse ends; a message with
+   * `MAX_PARSE_ATTEMPTS` (2) unfinished attempts is logged at error level
+   * and disposed of as invalid without being parsed again. In worker
+   * threads (`nProcs` > 1 or `parseTimeout`), a message that was being
+   * parsed when an earlier run died is parsed alone in a fresh worker after
+   * the others, so the messages parsed beside it aren't blamed for it.
+   * `null` (the default): no record.
+   */
+  attemptsFile?: string | null;
 }
 
 /** Options of {@link getDmarcReportsFromMailbox}. */
@@ -301,14 +328,15 @@ function crashedMessageWarning(
 /**
  * Delete or move an unparseable message (parsedmarc's
  * `_dispose_invalid_message`). Callers pass their effective
- * `deleteInvalid` as `del`.
+ * `deleteInvalid` as `del`. Returns whether the message left the reports
+ * folder.
  */
 export async function disposeInvalidMessage(
   connection: MailboxConnection,
   messageId: MessageId,
   del: boolean,
   invalidReportsFolder: string,
-): Promise<void> {
+): Promise<boolean> {
   try {
     const id =
       connection.kind === 'imap' ? pyInt(messageId) : String(messageId);
@@ -329,7 +357,9 @@ export async function disposeInvalidMessage(
     logger.error(
       `Mailbox error: Error ${action} invalid message UID ${messageId}: ${name}: ${errorText(error)}`,
     );
+    return false;
   }
+  return true;
 }
 
 /**
@@ -557,6 +587,58 @@ interface ParseContext {
   reportsFolder: string;
   unsavedReportsFolder: string;
   maxUnsavedRetries: number;
+  /** `parseTimeout` in seconds (0: none). */
+  parseTimeout: number;
+  /** The attempts file's store, or null without `attemptsFile`. */
+  attemptStore: AttemptStore | null;
+}
+
+/** A message's key in the attempts file. */
+function messageAttemptKey(
+  context: ParseContext,
+  messageId: MessageId,
+  content: string,
+): string {
+  return attemptKey(
+    context.reportsFolder,
+    messageId,
+    content,
+    context.connection.mailboxIdentity,
+  );
+}
+
+/**
+ * Record that a message is about to be parsed; return true when it must be
+ * set aside instead (parsedmarc's `_record_parse_attempt`). A message whose
+ * earlier parse attempts never finished `MAX_PARSE_ATTEMPTS` times is taken
+ * to be what killed those runs: the error is logged here, and the caller
+ * disposes of it as invalid without parsing it (or, under `test`, leaves it
+ * in place). Such a message is not recorded again, so a message left in
+ * place by a failed move or by `test` keeps the same count on every run.
+ */
+function recordParseAttempt(
+  context: ParseContext,
+  store: AttemptStore,
+  key: string,
+  messageId: MessageId,
+): boolean {
+  const count = store.count(key);
+  if (!store.enabled || count < MAX_PARSE_ATTEMPTS) {
+    store.record(key);
+    return false;
+  }
+  let action: string;
+  if (context.test) {
+    action = 'Leaving it in place without parsing it (test mode)';
+  } else if (context.deleteInvalid) {
+    action = 'Deleting it without parsing it';
+  } else {
+    action = `Moving it to ${context.invalidReportsFolder} without parsing it`;
+  }
+  logger.error(
+    `Message UID ${messageId} in ${context.reportsFolder} has ${count} unfinished parse attempts; the limit is ${MAX_PARSE_ATTEMPTS}. ${action}`,
+  );
+  return true;
 }
 
 /**
@@ -583,16 +665,36 @@ async function holdBackUnfinishedMessages(
   );
 }
 
+/** A message submitted for parsing, with its attempts file key. */
+interface InFlightMessage {
+  messageId: MessageId;
+  /** Null without an attempts file, or with no attempt to clear. */
+  key: string | null;
+}
+
 async function parseInParallel(
   context: ParseContext,
   nProcs: number,
 ): Promise<void> {
-  const { connection, messages, messageLimit, test, batch } = context;
+  const { connection, messages, messageLimit, test, batch, attemptStore } =
+    context;
   // Results come back in submission order, so the oldest queued ID always
   // belongs to the next result.
-  const fetchedIds: MessageId[] = [];
-  const invalidMsgIds: MessageId[] = [];
+  const fetched: InFlightMessage[] = [];
+  const invalid: InFlightMessage[] = [];
   const unfinishedMsgIds: MessageId[] = [];
+  // Messages that were being parsed when an earlier run died. That run had
+  // up to a whole submission window in flight, so all of them are suspects;
+  // parsing each alone, after the others, lets the next crash count against
+  // the one message that caused it.
+  const suspects: { messageId: MessageId; content: string }[] = [];
+  const task = parseReportEmailTask(context.config);
+
+  const parseFinished = (key: string | null): void => {
+    if (attemptStore !== null && key !== null) {
+      attemptStore.clear(key);
+    }
+  };
 
   async function* jobs(): AsyncGenerator<string> {
     for (let index = 0; index < messageLimit; index += 1) {
@@ -607,35 +709,53 @@ async function parseInParallel(
         context.maxSize,
       );
       if (msgContent instanceof ParserError) {
-        // Never submitted, so never yielded and never queued in fetchedIds;
+        // Never submitted, so never yielded and never queued in fetched;
         // the post-loop disposal handles it.
         logger.warning(sanitizeForLog(msgContent.message));
-        invalidMsgIds.push(messageId);
+        invalid.push({ messageId, key: null });
         continue;
       }
-      fetchedIds.push(messageId);
+      let key: string | null = null;
+      if (attemptStore !== null) {
+        key = messageAttemptKey(context, messageId, msgContent);
+        const count = attemptStore.count(key);
+        if (count > 0 && count < MAX_PARSE_ATTEMPTS) {
+          logger.warning(
+            `Message UID ${messageId} in ${context.reportsFolder} was being parsed when tsdmarc last stopped without finishing; parsing it on its own after the rest of the batch`,
+          );
+          suspects.push({ messageId, content: msgContent });
+          continue;
+        }
+        if (recordParseAttempt(context, attemptStore, key, messageId)) {
+          invalid.push({ messageId, key });
+          continue;
+        }
+      }
+      fetched.push({ messageId, key });
       yield msgContent;
     }
   }
 
-  // A failure of one message (a ParserError, an unexpected error) makes only
-  // that message invalid. A failed heartbeat or an enrichment failure is no
-  // such thing: it ends this loop before anything is disposed of, and the
-  // batch stays in the mailbox for the next run.
-  for await (const result of parallelMap<
-    string,
-    ParsedReport | ParserError | Error
-  >(parseReportEmailTask(context.config), jobs(), nProcs, {
-    heartbeat: () => connection.keepalive(),
-    onJobError: error =>
-      error instanceof Error ? error : new Error(String(error)),
-  })) {
-    const messageId = fetchedIds.shift() as MessageId;
+  // A failure of one message (a ParserError, an unexpected error, a
+  // parse_timeout) makes only that message invalid. A failed heartbeat or
+  // an enrichment failure is no such thing: it ends this loop before
+  // anything is disposed of, and the batch stays in the mailbox.
+  const takeResult = (
+    { messageId, key }: InFlightMessage,
+    result: ParsedReport | Error,
+  ): void => {
+    if (result instanceof WorkerCrashedError) {
+      logger.warning(crashedMessageWarning(result, messageId));
+      // The recorded attempt stays: a second crash sets the message aside
+      // as invalid. Without one, it is retried like an unsaved batch.
+      if (key === null || attemptStore === null || !attemptStore.enabled) {
+        unfinishedMsgIds.push(messageId);
+      }
+      return;
+    }
+    parseFinished(key);
     if (result instanceof JobTimeoutError) {
       logger.warning(timedOutMessageWarning(result, messageId));
-      unfinishedMsgIds.push(messageId);
-    } else if (result instanceof WorkerCrashedError) {
-      logger.warning(crashedMessageWarning(result, messageId));
       unfinishedMsgIds.push(messageId);
     } else if (result instanceof Error) {
       const enrichmentError = findEnrichmentError(result);
@@ -643,20 +763,77 @@ async function parseInParallel(
         throw enrichmentError;
       }
       logger.warning(invalidMessageWarning(result, messageId));
-      invalidMsgIds.push(messageId);
+      invalid.push({ messageId, key: null });
     } else {
       batch.add(result, messageId);
+    }
+  };
+
+  const mapOptions = {
+    heartbeat: () => connection.keepalive(),
+    onJobError: (error: unknown): Error =>
+      error instanceof Error ? error : new Error(String(error)),
+    parseTimeout: context.parseTimeout,
+    timeoutResult: emailTimeoutResult,
+  };
+  // The suspect being parsed alone, if any.
+  let current: InFlightMessage | null = null;
+  try {
+    for await (const result of parallelMap<string, ParsedReport | Error>(
+      task,
+      jobs(),
+      nProcs,
+      mapOptions,
+    )) {
+      takeResult(fetched.shift() as InFlightMessage, result);
+    }
+
+    for (const { messageId, content } of suspects) {
+      // In a fresh worker of its own, so a crash is charged to it alone and
+      // parse_timeout still bounds it (parsedmarc parses a suspect in
+      // process without parse_timeout). A suspect is below the cap, so this
+      // record can't reach it.
+      const key = messageAttemptKey(context, messageId, content);
+      attemptStore?.record(key);
+      const suspect: InFlightMessage = { messageId, key };
+      current = suspect;
+      for await (const result of parallelMap<string, ParsedReport | Error>(
+        task,
+        [content],
+        1,
+        mapOptions,
+      )) {
+        current = null;
+        takeResult(suspect, result);
+      }
+    }
+  } finally {
+    // Leaving early (a failed heartbeat, an enrichment failure, a fetch
+    // error) stops the workers: their attempts didn't crash the process.
+    // parsedmarc leaves them, so two network drops in a row could set a
+    // healthy message aside.
+    for (const inFlight of [
+      ...fetched,
+      ...(current === null ? [] : [current]),
+    ]) {
+      parseFinished(inFlight.key);
     }
   }
 
   if (!test) {
-    for (const invalidMessageId of invalidMsgIds) {
-      await disposeInvalidMessage(
-        connection,
-        invalidMessageId,
-        context.deleteInvalid,
-        context.invalidReportsFolder,
-      );
+    for (const { messageId, key } of invalid) {
+      // A set-aside message's entry is cleared only once it has left the
+      // folder, so a failed move is retried on the next run.
+      if (
+        await disposeInvalidMessage(
+          connection,
+          messageId,
+          context.deleteInvalid,
+          context.invalidReportsFolder,
+        )
+      ) {
+        parseFinished(key);
+      }
     }
   }
   await holdBackUnfinishedMessages(context, unfinishedMsgIds);
@@ -689,7 +866,8 @@ async function parseWithKeepalive(
 }
 
 async function parseSequentially(context: ParseContext): Promise<void> {
-  const { connection, messages, messageLimit, test, batch } = context;
+  const { connection, messages, messageLimit, test, batch, attemptStore } =
+    context;
   for (let index = 0; index < messageLimit; index += 1) {
     const msgUid = messages[index] as MessageId;
     logger.debug(
@@ -705,7 +883,38 @@ async function parseSequentially(context: ParseContext): Promise<void> {
       if (msgContent instanceof ParserError) {
         throw msgContent;
       }
-      batch.add(await parseWithKeepalive(context, msgContent), messageId);
+      let key: string | null = null;
+      if (attemptStore !== null) {
+        key = messageAttemptKey(context, messageId, msgContent);
+        if (recordParseAttempt(context, attemptStore, key, messageId)) {
+          // The entry is kept until the message has left the folder, so a
+          // failed move is retried on the next run.
+          if (
+            !test &&
+            (await disposeInvalidMessage(
+              connection,
+              messageId,
+              context.deleteInvalid,
+              context.invalidReportsFolder,
+            ))
+          ) {
+            attemptStore.clear(key);
+          }
+          continue;
+        }
+      }
+      let parsedEmail: ParsedReport;
+      try {
+        parsedEmail = await parseWithKeepalive(context, msgContent);
+      } finally {
+        // The parse ended without taking the process down (a report, a
+        // ParserError, a timeout, a failed keepalive): cleared before
+        // anything that can fail for other reasons (the save, the move).
+        if (attemptStore !== null && key !== null) {
+          attemptStore.clear(key);
+        }
+      }
+      batch.add(parsedEmail, messageId);
     } catch (error) {
       if (error instanceof JobTimeoutError) {
         logger.warning(timedOutMessageWarning(error, messageId));
@@ -877,7 +1086,8 @@ async function disposeSavedBatch(
  * files those reports as invalid or empty, and deletes them with `delete`.
  *
  * Throws `ValueError` when a delete option is combined with `test`, when
- * `maxUnsavedRetries` is negative, or without a connection.
+ * `maxUnsavedRetries` is negative, when `parseTimeout` is negative or not
+ * finite, or without a connection.
  */
 export async function getDmarcReportsFromMailbox(
   connection: MailboxConnection,
@@ -899,6 +1109,8 @@ export async function getDmarcReportsFromMailbox(
     nProcs = 1,
     saveCallback = null,
     maxUnsavedRetries = 2,
+    parseTimeout = 0,
+    attemptsFile = null,
     ...configOptions
   } = options;
 
@@ -923,10 +1135,14 @@ export async function getDmarcReportsFromMailbox(
   if (maxUnsavedRetries < 0) {
     throw new ValueError('max_unsaved_retries must be >= 0');
   }
+  checkParseTimeout(parseTimeout);
   // Runtime guard for JavaScript callers and casts.
   if ((connection as MailboxConnection | null | undefined) == null) {
     throw new ValueError('Must supply a connection');
   }
+
+  // Read again on every call (each watch check, each batchSize 0 re-check).
+  const attemptStore = attemptsFile ? new AttemptStore(attemptsFile) : null;
 
   const config = resolveMailboxConfig(connection, configOptions);
 
@@ -997,8 +1213,12 @@ export async function getDmarcReportsFromMailbox(
     reportsFolder,
     unsavedReportsFolder: folders.unsaved,
     maxUnsavedRetries,
+    parseTimeout,
+    attemptStore,
   };
-  if (nProcs > 1 && messageLimit > 1) {
+  // With parse_timeout, workers even for one message: only a worker can be
+  // stopped when it runs out.
+  if (parseTimeout > 0 || (nProcs > 1 && messageLimit > 1)) {
     await parseInParallel(context, nProcs);
   } else {
     await parseSequentially(context);
@@ -1101,6 +1321,8 @@ export async function getDmarcReportsFromMailbox(
       nProcs,
       saveCallback,
       maxUnsavedRetries,
+      parseTimeout,
+      attemptsFile,
       config,
     });
   }
@@ -1117,7 +1339,8 @@ export async function getDmarcReportsFromMailbox(
  * IMAP and Maildir watch loops log it and keep checking; Gmail and
  * Microsoft Graph end the watch.
  *
- * Throws `ValueError` for a negative `maxUnsavedRetries` before watching.
+ * Throws `ValueError` for a negative `maxUnsavedRetries`, or a negative or
+ * non-finite `parseTimeout`, before watching.
  */
 export async function watchInbox(
   mailboxConnection: MailboxConnection,
@@ -1139,6 +1362,8 @@ export async function watchInbox(
     configReloading = null,
     nProcs = 1,
     maxUnsavedRetries = 2,
+    parseTimeout = 0,
+    attemptsFile = null,
     signal,
     ...configOptions
   } = options;
@@ -1148,6 +1373,7 @@ export async function watchInbox(
   if (maxUnsavedRetries < 0) {
     throw new ValueError('max_unsaved_retries must be >= 0');
   }
+  checkParseTimeout(parseTimeout);
 
   const config = resolveMailboxConfig(mailboxConnection, configOptions);
 
@@ -1169,6 +1395,8 @@ export async function watchInbox(
       nProcs,
       saveCallback: callback,
       maxUnsavedRetries,
+      parseTimeout,
+      attemptsFile,
       config,
     });
   };

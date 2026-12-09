@@ -1,15 +1,20 @@
 // Job functions for parallel.test.ts, loaded by worker threads by module URL
 // (like parsedmarc's test_parallel.py module-level `_echo_job`).
 
+import { spawn } from 'node:child_process';
+import { createHash } from 'node:crypto';
+import { readFileSync, writeFileSync } from 'node:fs';
 import { resourceLimits } from 'node:worker_threads';
 
 import { type ParserConfig, REVERSE_DNS_MAP } from '../../config';
 import {
   InvalidAggregateReport,
   InvalidIPinfoAPIKey,
+  InvalidSMTPTLSReport,
   IPDatabaseError,
   ParserError,
 } from '../../errors';
+import { trackChildProcess } from '../../internal/child-processes';
 import { parseReportEmailJob } from '../../report-email';
 import { PyDateTime } from '../../utils/datetime';
 import { pslOverrides } from '../../utils/domains';
@@ -130,4 +135,84 @@ export function sharedStateJob(): unknown {
     pslOverrides: [...pslOverrides],
     reverseDnsMap: [...REVERSE_DNS_MAP],
   };
+}
+
+/** Spins the CPU for `milliseconds` (no await), then returns it. */
+export function busyJob(milliseconds: number): number {
+  const end = Date.now() + milliseconds;
+  while (Date.now() < end) {
+    // Busy: only terminating the thread stops this.
+  }
+  return milliseconds;
+}
+
+/**
+ * Starts a tracked `sleep 30` child (like `msgconvert`), writes its pid to
+ * `pidFile` and waits for it to exit.
+ */
+export async function childProcessJob(pidFile: string): Promise<string> {
+  const child = spawn('sleep', ['30'], { stdio: 'ignore' });
+  trackChildProcess(child);
+  writeFileSync(pidFile, String(child.pid));
+  await new Promise(resolve => child.once('exit', resolve));
+  return 'exited';
+}
+
+/** `parseReportEmailJob` that never finishes on an `X-Slow` email. */
+export function hangOrParseEmailJob(
+  content: string | Uint8Array,
+  options: { config: ParserConfig },
+): unknown {
+  const text =
+    typeof content === 'string' ? content : new TextDecoder().decode(content);
+  if (text.includes('X-Slow')) {
+    return new Promise(() => {
+      setInterval(() => undefined, 1000);
+    });
+  }
+  return parseReportEmailJob(content, options);
+}
+
+/** `parseReportEmailJob` whose worker thread dies on an `X-Crash` email. */
+export function crashOrParseEmailJob(
+  content: string,
+  options: { config: ParserConfig },
+): unknown {
+  if (content.includes('X-Crash')) {
+    process.exit(3);
+  }
+  return parseReportEmailJob(content, options);
+}
+
+const ATTEMPTS_FILE_HEADER = /^X-Attempts-File: (?<path>.+)$/mu;
+
+/**
+ * `parseReportEmailJob` that fails unless the attempts file named by the
+ * email's `X-Attempts-File` header already counts an attempt for it, i.e.
+ * the attempt was written before the job was submitted.
+ */
+export function requireRecordedAttemptJob(
+  content: string,
+  options: { config: ParserConfig },
+): unknown {
+  const attemptsFile = ATTEMPTS_FILE_HEADER.exec(content)?.groups?.path ?? '';
+  const digest = createHash('sha256')
+    .update(content.slice(0, 65_536))
+    .digest('hex')
+    .slice(0, 16);
+  const { attempts } = JSON.parse(readFileSync(attemptsFile, 'utf8')) as {
+    attempts: Record<string, { count: number }>;
+  };
+  const recorded = Object.entries(attempts).some(
+    ([key, entry]) => key.endsWith(`\u001F${digest}`) && entry.count >= 1,
+  );
+  if (!recorded) {
+    return new ParserError('attempt not recorded before the parse');
+  }
+  return parseReportEmailJob(content, options);
+}
+
+/** What `parseReportEmailJob` returns for an invalid SMTP TLS report. */
+export function invalidSmtpTlsEmailJob(): ParserError {
+  return new InvalidSMTPTLSReport('Missing required field: policies');
 }

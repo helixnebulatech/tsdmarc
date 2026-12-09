@@ -1,6 +1,6 @@
 {
   "csv": "feedback_type,user_agent,version,original_envelope_id,original_mail_from,original_rcpt_to,arrival_date,arrival_date_utc,subject,message_id,authentication_results,dkim_domain,source_ip_address,source_country,source_reverse_dns,source_base_domain,source_name,source_type,source_asn,source_as_name,source_as_domain,delivery_result,auth_failure,reported_domain,authentication_mechanisms,sample_headers_only\r\nauth-failure,NtesDmarcReporter/1.0,1,N8CowEApcUPo6q1bnXlMAA--.44392S3,<bounces+1137616-c1ad-xsj399=163.com@email.entrata.com>,,\"Fri, 28 Sep 2018 16:48:42 +0800\",2018-09-28 08:48:42,Rent Reminder,,163.com; dkim=pass (verify result: all signatures verified) header.d=entrata.com; spf=pass smtp.mailfrom=bounces+1137616-c1ad-xsj399=163.com@email.entrata.com,entrata.com,167.89.69.24,US,,,Twilio SendGrid,Marketing,11377,\"SendGrid, Inc.\",sendgrid.com,delivered,dmarc,cardinal.com,\"spf,dkim\",True\r\n",
-  "parsedmarc": "11.2.1",
+  "parsedmarc": "11.3.0",
   "result": {
     "report": {
       "arrival_date": "Fri, 28 Sep 2018 16:48:42 +0800",

@@ -1,11 +1,14 @@
 // Port of tests/test_loganalytics.py. ClientSecretCredential and
 // LogsIngestionClient are the SDK boundary; the SDK's error types are real.
 
+import { Buffer } from 'node:buffer';
+
 import { AggregateLogsUploadError } from '@azure/monitor-ingestion';
 import {
   type AggregateReport,
   captureLogs,
   type FailureReport,
+  pyJsonDumps,
   type SMTPTLSReport,
 } from 'tsdmarc';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -16,6 +19,8 @@ import {
   LogAnalyticsException,
   type LogAnalyticsResults,
   type LogAnalyticsSettings,
+  type LogsUploader,
+  MAX_UPLOAD_ITEM_BYTES,
 } from './index';
 
 const azure = vi.hoisted(() => {
@@ -376,113 +381,335 @@ describe('publishResults', () => {
     ]);
     await expect(
       publishWith(results({ aggregateReports: [{}] })),
-    ).rejects.toThrow(new LogAnalyticsException('Upload failed: denied'));
+    ).rejects.toThrow(
+      new LogAnalyticsException('aggregate reports: Upload failed: denied'),
+    );
   });
 });
 
-describe('reports past the service limit', () => {
-  const oversized = (id: string): object => ({
-    reportId: id,
-    sample: 'x'.repeat(1_000_001),
-  });
-  const logsClient = (): FakeLogsClient => {
-    const [client] = azure.clients;
-    if (!client) {
-      throw new Error('no logs client');
-    }
-    return client;
+/** The size Python's LogsIngestionClient.upload() measures a report at. */
+function jsonSize(report: unknown): number {
+  return Buffer.byteLength(pyJsonDumps(report));
+}
+
+/** An aggregate report (snake_case), padded with a record to `size` bytes of JSON. */
+function aggregateReport(
+  orgName: string,
+  reportId: string,
+  size?: number,
+): Record<string, unknown> {
+  const records: unknown[] = [];
+  const report = {
+    report_metadata: { org_name: orgName, report_id: reportId },
+    policy_published: { domain: 'example.com' },
+    records,
   };
+  if (size !== undefined) {
+    // One record of the required length: `"x"` is 3 bytes of JSON, and each
+    // extra character of the string adds one
+    records.push('x'.repeat(size - jsonSize(report) - 2));
+  }
+  return report;
+}
 
-  beforeEach(() => {
-    azure.clients.length = 0;
-    azure.state.uploadError = null;
+function fakeUploader(): { upload: ReturnType<typeof vi.fn> } & LogsUploader {
+  const upload = vi.fn(
+    (_ruleId: string, _stream: string, _logs: unknown[]): Promise<void> =>
+      Promise.resolve(),
+  );
+  return { upload };
+}
+
+// Port of TestPublishJsonSizeLimit. The Logs Ingestion API rejects a call over
+// 1 MB, and the SDK sends a report larger than its 1 MiB chunk as a call of
+// its own, so one oversize report used to fail the upload of every report in
+// the batch (GHSA-rg4h-58fm-8pc9). Such a report is now left out with a
+// warning.
+describe('publishJson size limit', () => {
+  it('skips an oversize report and uploads the rest', async () => {
+    const client = new LogAnalyticsClient(validSettings());
+    const logsClient = fakeUploader();
+    const big = aggregateReport('Big Sender', 'big-1', 1_200_000);
+    const small = aggregateReport('Small Sender', 'small-1');
+    expect(jsonSize(big)).toBeGreaterThan(MAX_UPLOAD_ITEM_BYTES);
+    const logs = captureLogs();
+    let published: number;
+    try {
+      published = await client.publishJson(
+        [big, small],
+        logsClient,
+        'agg-stream',
+      );
+    } finally {
+      logs.restore();
+    }
+    expect(logsClient.upload).toHaveBeenCalledExactlyOnceWith(
+      'dcr-123',
+      'agg-stream',
+      [small],
+    );
+    expect(published).toBe(1);
+    expect(logs.output).toEqual([
+      `WARNING:tsdmarc:Not publishing a report of ${jsonSize(big)} bytes to the agg-stream stream: larger than the 1,000,000-byte limit of one Logs Ingestion API call (org_name Big Sender, report_id big-1)`,
+    ]);
   });
 
+  it('uploads nothing when every report is oversize', async () => {
+    const client = new LogAnalyticsClient(validSettings());
+    const logsClient = fakeUploader();
+    const reports = [
+      aggregateReport('Sender A', 'a-1', 1_100_000),
+      aggregateReport('Sender B', 'b-1', 1_100_000),
+    ];
+    const logs = captureLogs();
+    let published: number;
+    try {
+      published = await client.publishJson(reports, logsClient, 'agg-stream');
+    } finally {
+      logs.restore();
+    }
+    expect(logsClient.upload).not.toHaveBeenCalled();
+    expect(published).toBe(0);
+    expect(logs.output).toHaveLength(2);
+    expect(logs.output[0]).toContain('a-1');
+    expect(logs.output[1]).toContain('b-1');
+  });
+
+  it('uploads a report just under the limit', async () => {
+    const client = new LogAnalyticsClient(validSettings());
+    const logsClient = fakeUploader();
+    const report = aggregateReport('Sender', 'r-1', MAX_UPLOAD_ITEM_BYTES - 1);
+    expect(jsonSize(report)).toBe(MAX_UPLOAD_ITEM_BYTES - 1);
+    await client.publishJson([report], logsClient, 'agg-stream');
+    expect(logsClient.upload).toHaveBeenCalledExactlyOnceWith(
+      'dcr-123',
+      'agg-stream',
+      [report],
+    );
+  });
+
+  it('skips a report one byte over the limit', async () => {
+    const client = new LogAnalyticsClient(validSettings());
+    const logsClient = fakeUploader();
+    const report = aggregateReport('Sender', 'r-1', MAX_UPLOAD_ITEM_BYTES + 1);
+    expect(jsonSize(report)).toBe(MAX_UPLOAD_ITEM_BYTES + 1);
+    const logs = captureLogs();
+    try {
+      await client.publishJson([report], logsClient, 'agg-stream');
+    } finally {
+      logs.restore();
+    }
+    expect(logsClient.upload).not.toHaveBeenCalled();
+    expect(logs.output).toHaveLength(1);
+  });
+
+  it("measures the size as Python's json.dumps (ensure_ascii, spaced separators)", async () => {
+    // JSON.stringify() would measure 999,993 bytes here: without the spaces
+    // after `,` and `:`, and with `é` as 2 bytes instead of `\u00e9` (6)
+    const client = new LogAnalyticsClient(validSettings());
+    const logsClient = fakeUploader();
+    const report = {
+      a: 'é'.repeat(166_666),
+      b: 1,
+    };
+    expect(jsonSize(report)).toBeGreaterThan(MAX_UPLOAD_ITEM_BYTES);
+    expect(Buffer.byteLength(JSON.stringify(report))).toBeLessThan(
+      MAX_UPLOAD_ITEM_BYTES,
+    );
+    const logs = captureLogs();
+    try {
+      await client.publishJson([report], logsClient, 'agg-stream');
+    } finally {
+      logs.restore();
+    }
+    expect(logsClient.upload).not.toHaveBeenCalled();
+  });
+
+  it('names SMTP TLS and failure reports in the warning', async () => {
+    // SMTP TLS reports are named by organization and report ID, and failure
+    // reports by reported domain and arrival date; a CR/LF a sender planted
+    // in a name is escaped so it cannot forge a line.
+    const client = new LogAnalyticsClient(validSettings());
+    const logsClient = fakeUploader();
+    const padding = 'x'.repeat(1_100_000);
+    const tls = {
+      organization_name: 'TLS\r\nForged line',
+      report_id: 'tls-1',
+      policies: [padding],
+    };
+    const failure = {
+      reported_domain: 'example.org',
+      arrival_date_utc: '2026-11-10 12:00:00',
+      sample: padding,
+    };
+    const logs = captureLogs();
+    try {
+      await client.publishJson([tls], logsClient, 'tls-stream');
+      await client.publishJson([failure], logsClient, 'fail-stream');
+    } finally {
+      logs.restore();
+    }
+    expect(logsClient.upload).not.toHaveBeenCalled();
+    expect(logs.output[0]).toContain('organization_name TLS\\r\\nForged line');
+    expect(logs.output[0]).not.toContain('\n');
+    expect(logs.output[0]).toContain('report_id tls-1');
+    expect(logs.output[1]).toContain('reported_domain example.org');
+    expect(logs.output[1]).toContain('arrival_date_utc 2026-11-10 12:00:00');
+  });
+
+  it('names a report without metadata values as None', async () => {
+    const client = new LogAnalyticsClient(validSettings());
+    const logs = captureLogs();
+    try {
+      await client.publishJson(
+        [{ report_metadata: null, records: ['x'.repeat(1_100_000)] }],
+        fakeUploader(),
+        'agg-stream',
+      );
+    } finally {
+      logs.restore();
+    }
+    expect(logs.output[0]).toMatch(/\(org_name None, report_id None\)$/u);
+  });
+});
+
+describe('publishResults stream failures', () => {
   afterEach(() => {
     azure.state.upload = null;
   });
 
-  it('leaves an oversized report out and uploads the rest', async () => {
-    const client = new LogAnalyticsClient(validSettings());
-    const capture = captureLogs();
+  it('logs no success for a stream whose reports are all oversize', async () => {
+    // A stream whose every report is over the size limit uploads nothing, so
+    // it must not log "Successfully pushed", while the other streams still
+    // upload and log their success.
+    const big = aggregateReport('Big Sender', 'big-1', 1_100_000);
+    const logs = captureLogs();
+    let logsClient: FakeLogsClient;
     try {
-      await client.publishResults(
+      logsClient = await publishWith(
         results({
-          smtpTlsReports: [oversized('big\nforged'), { reportId: 'ok' }],
+          aggregateReports: [big],
+          failureReports: [{ id: 'f' }],
+          smtpTlsReports: [{ id: 't' }],
         }),
-        true,
-        true,
-        true,
       );
     } finally {
-      capture.restore();
+      logs.restore();
     }
-    const uploads = logsClient().upload.mock.calls;
-    expect(uploads).toHaveLength(1);
-    expect(uploads[0]?.[2]).toEqual([{ report_id: 'ok' }]);
-    expect(capture.output.join('\n')).toContain(
-      'Report big\\nforged not sent to Log Analytics',
+    expect(logsClient.upload.mock.calls.map(call => call[1])).toEqual([
+      'fail-stream',
+      'tls-stream',
+    ]);
+    expect(logs.output).not.toContain(
+      'INFO:tsdmarc:Successfully pushed aggregate reports.',
     );
-  });
-
-  it('skips the upload when every report is oversized', async () => {
-    const client = new LogAnalyticsClient(validSettings());
-    const uploader = { upload: vi.fn(() => Promise.resolve()) };
-    await client.publishJson(
-      [{ report_id: 'x', sample: 'x'.repeat(1_000_001) }],
-      uploader,
-      'stream',
+    expect(logs.output).toContain(
+      'INFO:tsdmarc:Successfully pushed failure reports.',
     );
-    expect(uploader.upload).not.toHaveBeenCalled();
+    expect(logs.output).toContain(
+      'INFO:tsdmarc:Successfully pushed SMTP TLS reports.',
+    );
+    expect(logs.output.some(line => line.includes('big-1'))).toBe(true);
   });
 
-  it('counts a report of exactly the limit as sendable', async () => {
-    const client = new LogAnalyticsClient(validSettings());
-    const uploader = { upload: vi.fn(() => Promise.resolve()) };
-    const padding = 1_000_000 - JSON.stringify({ a: '' }).length;
-    await client.publishJson([{ a: 'x'.repeat(padding) }], uploader, 'stream');
-    expect(uploader.upload).toHaveBeenCalledTimes(1);
-  });
-
-  it('still publishes the other streams when one fails', async () => {
-    const client = new LogAnalyticsClient(validSettings());
-    const failure = new Error('boom');
-    const uploads: string[] = [];
+  /**
+   * Publishes one report of each kind with upload() failing with
+   * `makeError(stream)` for the streams in `failing`.
+   */
+  async function publishFailing(
+    failing: ReadonlySet<string>,
+    makeError: (stream: string) => Error = stream =>
+      new AggregateLogsUploadError([
+        { failedLogs: [], cause: new Error(`rejected by ${stream}`) },
+      ]),
+  ): Promise<{ streams: string[]; error: unknown }> {
+    const streams: string[] = [];
     azure.state.upload = (stream: string): Promise<void> => {
-      uploads.push(stream);
-      return stream === 'agg-stream'
-        ? Promise.reject(failure)
+      streams.push(stream);
+      return failing.has(stream)
+        ? Promise.reject(makeError(stream))
         : Promise.resolve();
     };
-    await expect(
-      client.publishResults(
-        results({
-          aggregateReports: [{}],
-          failureReports: [{}],
-          smtpTlsReports: [{}],
-        }),
-        true,
-        true,
-        true,
-      ),
-    ).rejects.toBe(failure);
-    expect(uploads).toEqual(['agg-stream', 'fail-stream', 'tls-stream']);
-  });
-
-  it('reports every failed stream together', async () => {
-    const client = new LogAnalyticsClient(validSettings());
-    azure.state.upload = (stream: string): Promise<void> =>
-      Promise.reject(new Error(`bad ${stream}`));
-    const error: unknown = await client
+    const error: unknown = await new LogAnalyticsClient(validSettings())
       .publishResults(
-        results({ aggregateReports: [{}], smtpTlsReports: [{}] }),
+        results({
+          aggregateReports: [{ id: 'a' }],
+          failureReports: [{ id: 'f' }],
+          smtpTlsReports: [{ id: 't' }],
+        }),
         true,
         true,
         true,
       )
-      .catch((reason: unknown) => reason);
+      .then(
+        () => undefined,
+        (reason: unknown) => reason,
+      );
+    return { error, streams };
+  }
+
+  it('does not stop the other streams after a failed aggregate upload', async () => {
+    // GHSA-rg4h-58fm-8pc9: a failed aggregate upload returned before the
+    // failure and SMTP TLS streams were sent.
+    const { streams, error } = await publishFailing(new Set(['agg-stream']));
+    expect(streams).toEqual(['agg-stream', 'fail-stream', 'tls-stream']);
+    expect(error).toEqual(
+      new LogAnalyticsException(
+        'aggregate reports: Upload failed: rejected by agg-stream',
+      ),
+    );
+  });
+
+  it.each(['RestError', 'AuthenticationError', 'CredentialUnavailableError'])(
+    'wraps a %s and goes on with the other streams',
+    async name => {
+      // Python wraps every AzureError (a connection reset or timeout is a
+      // ServiceRequestError/ServiceResponseError, not an HttpResponseError).
+      const { streams, error } = await publishFailing(
+        new Set(['agg-stream']),
+        stream =>
+          Object.assign(new Error(`rejected by ${stream}`), {
+            name,
+          }),
+      );
+      expect(streams).toEqual(['agg-stream', 'fail-stream', 'tls-stream']);
+      expect(error).toEqual(
+        new LogAnalyticsException(
+          'aggregate reports: Upload failed: rejected by agg-stream',
+        ),
+      );
+    },
+  );
+
+  it('raises one exception naming both failed streams', async () => {
+    const { streams, error } = await publishFailing(
+      new Set(['agg-stream', 'tls-stream']),
+    );
+    expect(streams).toEqual(['agg-stream', 'fail-stream', 'tls-stream']);
     expect(error).toBeInstanceOf(LogAnalyticsException);
-    expect((error as Error).message).toBe('bad agg-stream; bad tls-stream');
+    expect((error as Error).message).toBe(
+      'aggregate reports: Upload failed: rejected by agg-stream; SMTP TLS reports: Upload failed: rejected by tls-stream',
+    );
+  });
+
+  it('does not stop the SMTP TLS stream after a failed failure upload', async () => {
+    const { streams, error } = await publishFailing(new Set(['fail-stream']));
+    expect(streams).toEqual(['agg-stream', 'fail-stream', 'tls-stream']);
+    expect(error).toEqual(
+      new LogAnalyticsException(
+        'failure reports: Upload failed: rejected by fail-stream',
+      ),
+    );
+  });
+
+  it('raises an error that is not an Azure error at once', async () => {
+    const failure = new TypeError('boom');
+    const { streams, error } = await publishFailing(
+      new Set(['agg-stream']),
+      () => failure,
+    );
+    expect(streams).toEqual(['agg-stream']);
+    expect(error).toBe(failure);
   });
 });
 

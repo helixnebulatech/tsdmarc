@@ -90,7 +90,15 @@ function runCli(args: string[]): {
 } {
   const result = spawnSync(process.execPath, [binPath, ...args], {
     cwd: repoDir,
-    env: { ...process.env, TZ: 'UTC' },
+    // A cache directory of its own, so an IP database an earlier online
+    // run downloaded to ~/.cache/tsdmarc doesn't replace the bundled one
+    // the fixtures were made with (offline runs use a cached copy first).
+    env: {
+      ...process.env,
+      TZ: 'UTC',
+      XDG_CACHE_HOME: path.join(outputRoot, 'cache'),
+      LOCALAPPDATA: path.join(outputRoot, 'cache'),
+    },
     encoding: 'utf8',
     timeout: CLI_TIMEOUT_MS,
   });
@@ -260,16 +268,18 @@ describe('tsdmarc on samples/', { timeout: E2E_TIMEOUT_MS }, () => {
       'samples/smtp_tls/rfc8460.json',
     ]);
     expect(files.status, files.stderr).toBe(0);
+    // The message limits (parsedmarc 11.3.0) reject the nesting.
     expect(files.stderr).toMatch(
-      /Failed to parse .*poison\.eml - Unable to parse message with subject "poison": maximum recursion depth exceeded/u,
+      /Failed to parse .*poison\.eml - .*Message rejected: Message exceeds max_depth \(100\)/u,
     );
     const printed = JSON.parse(files.stdout) as {
       smtp_tls_reports: unknown[];
     };
     expect(printed.smtp_tls_reports).toHaveLength(1);
 
-    // Unlike parsedmarc 11.1.0, which ends an mbox run at a ParserError
-    // other than InvalidDMARCReport: the message is logged and skipped.
+    // The message is logged and skipped (an InvalidDMARCReport, as in
+    // parsedmarc 11.3.0; any other ParserError is skipped too, unlike
+    // parsedmarc).
     const mbox = runCli([
       '--offline',
       '--no-prettify-json',
@@ -278,7 +288,7 @@ describe('tsdmarc on samples/', { timeout: E2E_TIMEOUT_MS }, () => {
     ]);
     expect(mbox.status, mbox.stderr).toBe(0);
     expect(mbox.stderr).toMatch(
-      /Skipping message \d+: .*Unable to parse message with subject "poison": maximum recursion depth exceeded/u,
+      /Message rejected: Message exceeds max_depth \(100\)/u,
     );
   });
 
@@ -297,27 +307,43 @@ describe('tsdmarc on samples/', { timeout: E2E_TIMEOUT_MS }, () => {
   });
 });
 
-describe('integers beyond 2^53', { timeout: E2E_TIMEOUT_MS }, () => {
-  it('prints and writes them exactly, like parsedmarc', () => {
-    const input = path.join(outputRoot, 'huge-input');
-    const output = path.join(outputRoot, 'huge-output');
+describe('counts at the 32-bit limit', { timeout: E2E_TIMEOUT_MS }, () => {
+  it('prints and writes the largest count and rejects a larger one, like parsedmarc', () => {
+    const input = path.join(outputRoot, 'counts-input');
+    const output = path.join(outputRoot, 'counts-output');
     mkdirSync(input);
+    const aggregate = readFileSync(
+      path.join(
+        repoDir,
+        'samples/aggregate/!example.com!1538204542!1538463818.xml',
+      ),
+      'utf8',
+    );
+    const smtpTls = readFileSync(
+      path.join(repoDir, 'samples/smtp_tls/smtp_tls.json'),
+      'utf8',
+    );
     writeFileSync(
       path.join(input, 'aggregate.xml'),
-      readFileSync(
-        path.join(
-          repoDir,
-          'samples/aggregate/!example.com!1538204542!1538463818.xml',
-        ),
-        'utf8',
-      ).replace('<count>1</count>', '<count>99999999999999999999</count>'),
+      aggregate.replace('<count>1</count>', '<count>2147483647</count>'),
     );
     writeFileSync(
       path.join(input, 'smtp_tls.json'),
-      readFileSync(
-        path.join(repoDir, 'samples/smtp_tls/smtp_tls.json'),
-        'utf8',
-      ).replace(
+      smtpTls.replace(
+        '"total-failure-session-count":3',
+        '"total-failure-session-count":2147483647',
+      ),
+    );
+    writeFileSync(
+      path.join(input, 'aggregate-over.xml'),
+      aggregate.replace(
+        '<count>1</count>',
+        '<count>99999999999999999999</count>',
+      ),
+    );
+    writeFileSync(
+      path.join(input, 'smtp_tls-over.json'),
+      smtpTls.replace(
         '"total-failure-session-count":3',
         '"total-failure-session-count":99999999999999999999',
       ),
@@ -328,15 +354,23 @@ describe('integers beyond 2^53', { timeout: E2E_TIMEOUT_MS }, () => {
       output,
       path.join(input, 'aggregate.xml'),
       path.join(input, 'smtp_tls.json'),
+      path.join(input, 'aggregate-over.xml'),
+      path.join(input, 'smtp_tls-over.json'),
     ]);
     expect(status, stderr).toBe(0);
-    expect(stdout).toContain('"count": 99999999999999999999,');
-    expect(stdout).toContain('"failed_session_count": 99999999999999999999');
+    expect(stdout).toContain('"count": 2147483647,');
+    expect(stdout).toContain('"failed_session_count": 2147483647');
     expect(readFileSync(path.join(output, 'aggregate.json'), 'utf8')).toContain(
-      '"count": 99999999999999999999,',
+      '"count": 2147483647,',
     );
     expect(readFileSync(path.join(output, 'smtp_tls.csv'), 'utf8')).toContain(
-      ',99999999999999999999',
+      ',2147483647',
+    );
+    expect(stderr).toContain(
+      'count 99999999999999999999 is outside 0..2147483647',
+    );
+    expect(stderr).toContain(
+      'total-failure-session-count must be between 0 and 2147483647',
     );
   });
 });

@@ -5,13 +5,22 @@
 // access goes through the Python-semantics helpers in ./internal/py: a
 // missing element raises KeyError, a wrong type raises TypeError or
 // AttributeError, and the final error mapping turns those into the same
-// InvalidAggregateReport messages parsedmarc produces.
+// InvalidAggregateReport messages parsedmarc produces. Like parsedmarc
+// 11.3.0, attributes are dropped (`xml_attribs=False`) and every field the
+// schema types as a string becomes a string or null, so no reporter
+// structure reaches the report.
 
 import {
   type ParserConfig,
   type ParserConfigInput,
   resolveParserConfig,
 } from './config';
+import {
+  MAX_MESSAGE_COUNT,
+  MAX_REPORT_SPAN_DAYS,
+  MAX_XML_NODES,
+  MAX_XML_TAG_LENGTH,
+} from './constants';
 import { csvSafe, rowsToCsv, type CsvOptions, type CsvRow } from './csv';
 import { EnrichmentError, InvalidAggregateReport } from './errors';
 import {
@@ -32,10 +41,8 @@ import {
   PyAttributeError,
   pyContains,
   type PyDict,
-  pyFrozensetContains,
   PyIndexError,
   pyIntExact,
-  pyIter,
   pyLower,
   PyOverflowError,
   pySplit,
@@ -44,34 +51,31 @@ import {
   PyTypeError,
   PyValueError,
 } from './internal/py';
-import { setOwn } from './internal/set-own';
-import { DEBUG, logger } from './log';
-import {
-  estimatedSize,
-  MAX_REPORT_DEPTH,
-  markRaw,
-  mixedObject,
-  nestsDeeperThan,
-} from './serialize';
+import { logger } from './log';
+import { checkNotFuture, exceedsSizeCap, sizeCapText } from './report-limits';
+import { estimatedSize } from './serialize';
 import type {
   AggregateAuthResultDKIM,
   AggregateAuthResultSPF,
+  AggregateIdentifiers,
   AggregatePolicyOverrideReason,
   AggregatePolicyPublished,
   AggregateRecord,
   AggregateReport,
   AggregateReportMetadata,
 } from './types';
-import type { PyDateTime } from './utils/datetime';
+import { PyDateTime } from './utils/datetime';
 import { getBaseDomain } from './utils/domains';
-import { getIpAddressInfo, ReportLookupBudget } from './utils/ip-info';
+import { enrichRecordSource, ReverseDnsBudget } from './utils/ip-info';
 import { PY_WS_CLASS } from './utils/py-str';
 import { pyRepr, pyStr } from './utils/python';
 import { sanitizeForLog } from './utils/sanitize';
 import { decodeUtf8 } from './utils/text';
 import { humanTimestampToDatetime, timestampToHuman } from './utils/timestamps';
+import { stripZoneId } from './utils/zone-id';
 import { ExpatError } from './xml/expat';
-import { recoverXml } from './xml/recover';
+import { withThousands } from './xml/limits';
+import { type RecoveredXml, recoverXml } from './xml/recover';
 import {
   DOCTYPE_ERROR,
   parseXmlToDict,
@@ -118,7 +122,7 @@ const XML_NAMESPACE = new RegExp(
 const SECONDS_PER_DAY = 86_400;
 
 /**
- * Python's `str()` for xmltodict values. Elements with attributes are
+ * Python's `str()` for xmltodict values. Elements with children are
  * prototype-less dicts, which `pyStr()` can't print, and `str(dict)` is
  * `repr(dict)` in Python.
  */
@@ -127,8 +131,10 @@ function str(value: unknown): string {
 }
 
 /**
- * Unwrap a possibly-langAttrString value (`{"#text": ..., "@lang": ...}`)
- * to its text. `null` stays `null`; other shapes pass through unchanged.
+ * Unwrap a value parsed by xmltodict that may be a dict to its `#text`
+ * (parsedmarc's `_text`). Attributes are dropped when a report is parsed,
+ * so a dict only arises from child elements. `null` stays `null`; other
+ * shapes pass through unchanged.
  */
 export function unwrapText(value: unknown): unknown {
   if (value === null || value === undefined) {
@@ -385,6 +391,10 @@ const RECORD_WEIGHT_UNIT = 2048;
  * published policy), so a record with thousands of `<dkim>` entries, or a
  * long `extra_contact_info`, weighs as many records as its rows take in the
  * output: the number of records alone doesn't bound the report.
+ *
+ * @deprecated `parseAggregateReportXml()` no longer uses it: like parsedmarc
+ * 11.3.0, a report over `maxNormalizedRecords` (weighed the same way) is
+ * left unnormalized before any record is parsed, instead of being rejected.
  */
 export class NormalizedRecordBudget {
   #left: number;
@@ -432,7 +442,10 @@ export function appendParsedRecord(
   /**
    * `maxNormalizedRecords`, for all the report's `records` (`0`: no limit),
    * or the report's {@link NormalizedRecordBudget}, which weighs records by
-   * size.
+   * size; past it, `InvalidAggregateReport`.
+   *
+   * @deprecated The parser decides whether to normalize before parsing any
+   * record and no longer passes a limit.
    */
   maxRecords: number | NormalizedRecordBudget = 0,
 ): void {
@@ -478,136 +491,200 @@ function pushBuckets(
 }
 
 /**
- * The RFC 9990 override-type warnings. Membership in Python's frozensets
- * hashes the value, so a dict or list `type` (`<type lang="en">`) raises
- * TypeError and the record is dropped, as in parsedmarc.
+ * The string an element the schema types as a string holds (parsedmarc's
+ * `_scalar`): a string as it is; an element with child elements (a dict),
+ * possibly beside text, gives its `#text` or `null`; a repeated element (a
+ * list) or anything else gives `null`. Without this a child element reached
+ * Elasticsearch and OpenSearch as an object (GHSA-qpcg-29vr-jwm3).
  */
-function warnOverrideType(reasonType: unknown, isRfc9990: boolean): void {
-  if (!isRfc9990) {
+function scalar(value: unknown): string | null {
+  if (typeof value === 'string') {
+    return value;
+  }
+  if (isDict(value)) {
+    const text = value['#text'];
+    return typeof text === 'string' ? text : null;
+  }
+  return null;
+}
+
+/**
+ * Replace each of `keys` present in `mapping` with its {@link scalar} value,
+ * in place (`_scalar_fields`); a `mapping` that is not a dict is left to the
+ * caller's own error handling.
+ */
+function scalarFields(mapping: unknown, keys: readonly string[]): void {
+  if (!isDict(mapping)) {
     return;
   }
-  if (pyFrozensetContains(RFC_7489_REMOVED_POLICY_OVERRIDE_TYPES, reasonType)) {
+  for (const key of keys) {
+    if (Object.hasOwn(mapping, key)) {
+      mapping[key] = scalar(mapping[key]);
+    }
+  }
+}
+
+const REPORT_METADATA_SCALARS = [
+  'org_name',
+  'email',
+  'extra_contact_info',
+  'report_id',
+  'generator',
+] as const;
+const POLICY_PUBLISHED_SCALARS = [
+  'domain',
+  'adkim',
+  'aspf',
+  'p',
+  'sp',
+  'pct',
+  'fo',
+  'np',
+  'testing',
+  'discovery_method',
+] as const;
+
+/**
+ * Make the report-level string fields strings or `null`, in place
+ * (`_scalarize_report`): `version`, the `report_metadata` strings and every
+ * `policy_published` field. Records are handled by {@link parseReportRecord}.
+ */
+function scalarizeReport(report: unknown): void {
+  if (!isDict(report)) {
+    return;
+  }
+  scalarFields(report, ['version']);
+  scalarFields(report.report_metadata, REPORT_METADATA_SCALARS);
+  const policies = report.policy_published;
+  for (const policy of Array.isArray(policies) ? policies : [policies]) {
+    scalarFields(policy, POLICY_PUBLISHED_SCALARS);
+  }
+}
+
+/** The RFC 9990 override-type warnings. */
+function warnOverrideType(reasonType: string | null, isRfc9990: boolean): void {
+  if (!isRfc9990 || reasonType === null) {
+    return;
+  }
+  if (RFC_7489_REMOVED_POLICY_OVERRIDE_TYPES.has(reasonType)) {
     logger.warning(
       `Policy override reason type ${pyRepr(reasonType)} was removed in RFC 9990; expected one of ${SORTED_RFC_9990_OVERRIDE_TYPES}`,
     );
-  } else if (
-    reasonType !== null &&
-    reasonType !== undefined &&
-    !pyFrozensetContains(RFC_9990_POLICY_OVERRIDE_TYPES, reasonType)
-  ) {
+  } else if (!RFC_9990_POLICY_OVERRIDE_TYPES.has(reasonType)) {
     logger.warning(
       `Unknown policy override reason type ${pyRepr(reasonType)} per RFC 9990; expected one of ${SORTED_RFC_9990_OVERRIDE_TYPES}`,
     );
   }
 }
 
+/** A result word in lowercase, `"none"` when missing or empty. */
+function resultWord(result: PyDict): string {
+  const value = pyContains(result, 'result') ? result.result : null;
+  return value === null || value === undefined
+    ? 'none'
+    : (normalizeResultWord(value) as string);
+}
+
 function parseDkimResults(
-  results: unknown,
+  results: unknown[],
   isRfc9990: boolean,
 ): AggregateAuthResultDKIM[] {
   const parsed: AggregateAuthResultDKIM[] = [];
-  for (const result of pyIter(results)) {
+  for (const result of results) {
+    scalarFields(result, ['domain', 'selector', 'result', 'human_result']);
     if (!(pyContains(result, 'domain') && getItem(result, 'domain') !== null)) {
       continue;
     }
-    const domain = getItem(result, 'domain');
-    let selector: unknown = 'none';
-    if (
-      pyContains(result, 'selector') &&
-      getItem(result, 'selector') !== null
-    ) {
-      selector = getItem(result, 'selector');
+    const dict = result as PyDict;
+    const domain = dict.domain as string;
+    let selector = 'none';
+    if (pyContains(dict, 'selector') && dict.selector !== null) {
+      selector = dict.selector as string;
     } else if (isRfc9990) {
       logger.warning(
         `DKIM auth result for ${pyRepr(domain)} is missing the 'selector' element, which is REQUIRED by RFC 9990`,
       );
     }
-    let outcome: unknown = 'none';
-    if (pyContains(result, 'result') && getItem(result, 'result') !== null) {
-      outcome = normalizeResultWord(getItem(result, 'result'));
-    }
     parsed.push({
-      domain: markRaw(domain),
-      selector: markRaw(selector),
-      result: markRaw(outcome),
-      humanResult: markRaw(unwrapText(getOptional(result, 'human_result'))),
-    } as AggregateAuthResultDKIM);
+      domain,
+      selector,
+      result: resultWord(dict),
+      humanResult: (getOptional(dict, 'human_result') ?? null) as string | null,
+    });
   }
   return parsed;
 }
 
-function parseSpfResults(results: unknown): AggregateAuthResultSPF[] {
+function parseSpfResults(results: unknown[]): AggregateAuthResultSPF[] {
   const parsed: AggregateAuthResultSPF[] = [];
-  for (const result of pyIter(results)) {
+  for (const result of results) {
+    scalarFields(result, ['domain', 'scope', 'result', 'human_result']);
     if (!(pyContains(result, 'domain') && getItem(result, 'domain') !== null)) {
       continue;
     }
-    let scope: unknown = 'mfrom';
-    if (pyContains(result, 'scope') && getItem(result, 'scope') !== null) {
-      scope = getItem(result, 'scope');
-    }
-    let outcome: unknown = 'none';
-    if (pyContains(result, 'result') && getItem(result, 'result') !== null) {
-      outcome = normalizeResultWord(getItem(result, 'result'));
-    }
+    const dict = result as PyDict;
+    const scope =
+      pyContains(dict, 'scope') && dict.scope !== null
+        ? (dict.scope as string)
+        : 'mfrom';
     parsed.push({
-      domain: markRaw(getItem(result, 'domain')),
-      scope: markRaw(scope),
-      result: markRaw(outcome),
-      humanResult: markRaw(unwrapText(getOptional(result, 'human_result'))),
-    } as AggregateAuthResultSPF);
+      domain: dict.domain as string,
+      scope,
+      result: resultWord(dict),
+      humanResult: (getOptional(dict, 'human_result') ?? null) as string | null,
+    });
   }
   return parsed;
 }
 
 /** parsedmarc's identifier keys and their camelCase names. */
-const IDENTIFIER_FIELDS: ReadonlyMap<string, string> = new Map([
-  ['header_from', 'headerFrom'],
-  ['envelope_from', 'envelopeFrom'],
-  ['envelope_to', 'envelopeTo'],
-]);
-
-/**
- * The record's identifiers: parsedmarc keeps every child of the reporter's
- * `<identifiers>`, so keys it doesn't know stay as the reporter wrote them.
- */
-function identifiersObject(
-  identifiers: PyDict,
-): AggregateRecord['identifiers'] {
-  return mixedObject(
-    Object.entries(identifiers).map(([key, value]) => {
-      const camelKey = IDENTIFIER_FIELDS.get(key);
-      return camelKey === undefined
-        ? { key, value, raw: true }
-        : { key: camelKey, value: markRaw(value), raw: false };
-    }),
-  ) as unknown as AggregateRecord['identifiers'];
-}
+const IDENTIFIER_FIELDS: ReadonlyMap<string, keyof AggregateIdentifiers> =
+  new Map([
+    ['header_from', 'headerFrom'],
+    ['envelope_from', 'envelopeFrom'],
+    ['envelope_to', 'envelopeTo'],
+  ]);
 
 /**
  * Convert one `<record>` into parsedmarc's consistent shape, enriching the
- * source IP (`_parse_report_record`).
+ * source IP (`_parse_report_record`). The source IP loses its IPv6 zone ID,
+ * and the count must be an integer from 0 to {@link MAX_MESSAGE_COUNT}; both
+ * are checked before the IP is looked up. Throws `ValueError` for an empty
+ * source IP or a bad count.
  */
 export async function parseReportRecord(
   record: unknown,
   config: ParserConfig,
   isRfc9990 = false,
-  lookupBudget: ReportLookupBudget | null = null,
+  dnsBudget: ReverseDnsBudget | null = null,
 ): Promise<RecordWithoutInterval> {
   // Python starts with `record = record.copy()`, so a record that is not a
   // dict (`<record>text</record>`, `<record/>`) fails with AttributeError.
-  const row = getItem(dictCopy(record), 'row');
-  const sourceIp = getItem(row, 'source_ip');
-  if (sourceIp === null) {
+  const copied = dictCopy(record);
+  const row = getItem(copied, 'row');
+  // Fields the schema types as strings become strings or null.
+  scalarFields(row, ['source_ip']);
+  const rawSourceIp = getItem(row, 'source_ip');
+  if (rawSourceIp === null) {
     throw new PyValueError('Source IP address is empty');
   }
-  if (typeof sourceIp !== 'string') {
-    throw noAttribute(sourceIp, 'lower');
+  const sourceIp = stripZoneId(rawSourceIp as string, 'source_ip');
+  // A <count> with no text of its own (child elements only, or repeated)
+  // becomes "", so int() raises the ValueError of a non-numeric count.
+  const count = pyIntExact(scalar(getItem(row, 'count')) || '');
+  // Checked before the reverse DNS lookup, which a record that is dropped
+  // anyway should not wait on.
+  if (count < 0 || count > MAX_MESSAGE_COUNT) {
+    throw new PyValueError(`count ${count} is outside 0..${MAX_MESSAGE_COUNT}`);
   }
-  const source = await getIpAddressInfo(sourceIp, { config, lookupBudget });
-  const count = pyIntExact(getItem(row, 'count'));
+  const source = await enrichRecordSource(
+    sourceIp,
+    config,
+    dnsBudget ?? new ReverseDnsBudget(config),
+  );
 
   const policyEvaluated = dictCopy(getItem(row, 'policy_evaluated'));
+  scalarFields(policyEvaluated, ['disposition', 'dkim', 'spf']);
   let disposition: unknown = 'none';
   let dkim: unknown = 'fail';
   let spf: unknown = 'fail';
@@ -630,24 +707,36 @@ export async function parseReportRecord(
     const reason = getItem(policyEvaluated, 'reason');
     reasons = Array.isArray(reason) ? reason : [reason];
   }
+  // Each reason is exactly {type, comment}, both strings or null: a sender
+  // can give them child elements or repeat them (GHSA-4272-4r8g-6c5h).
+  const policyOverrideReasons: AggregatePolicyOverrideReason[] = [];
   for (const reason of reasons) {
-    // Python updates the reporter's dict in place and keeps it, so the
-    // reason stays raw data (other children included).
-    const comment = unwrapText(getOptional(reason, 'comment'));
-    setOwn(reason as PyDict, 'comment', comment);
-    warnOverrideType(getOptional(reason, 'type'), isRfc9990);
+    const reasonType = scalar(getOptional(reason, 'type'));
+    policyOverrideReasons.push({
+      type: reasonType,
+      comment: scalar(getOptional(reason, 'comment')),
+    });
+    warnOverrideType(reasonType, isRfc9990);
   }
 
-  const identifiers = dictCopy(
-    pyContains(record, 'identities')
-      ? getItem(record, 'identities')
-      : getItem(record, 'identifiers'),
-  );
+  const rawIdentifiers = pyContains(copied, 'identities')
+    ? getItem(copied, 'identities')
+    : getItem(copied, 'identifiers');
+  if (!isDict(rawIdentifiers)) {
+    throw noAttribute(rawIdentifiers, 'items');
+  }
+  // Only the schema's identifiers, in the reporter's order.
+  const identifiers: Record<string, string | null> = {};
+  for (const [key, value] of Object.entries(rawIdentifiers)) {
+    if (IDENTIFIER_FIELDS.has(key)) {
+      identifiers[key] = scalar(value);
+    }
+  }
   const headerFrom = getItem(identifiers, 'header_from');
   identifiers.header_from =
     typeof headerFrom === 'string' ? headerFrom.toLowerCase() : '';
 
-  const rawAuthResults = getItem(record, 'auth_results');
+  const rawAuthResults = getItem(copied, 'auth_results');
   let authResults: PyDict;
   if (isDict(rawAuthResults)) {
     authResults = { ...rawAuthResults };
@@ -663,34 +752,35 @@ export async function parseReportRecord(
   if (!Array.isArray(authResults.dkim)) {
     authResults.dkim = [authResults.dkim];
   }
-  const dkimResults = parseDkimResults(authResults.dkim, isRfc9990);
+  const dkimResults = parseDkimResults(
+    authResults.dkim as unknown[],
+    isRfc9990,
+  );
   if (!Array.isArray(authResults.spf)) {
     authResults.spf = [authResults.spf];
   }
-  const spfResults = parseSpfResults(authResults.spf);
+  const spfList = authResults.spf as unknown[];
+  const spfResults = parseSpfResults(spfList);
 
   // Backfill envelope_from from the last SPF result's domain when the
   // reporter omitted it or sent it empty.
   if (
-    getOptional(identifiers, 'envelope_from') === null ||
-    getOptional(identifiers, 'envelope_from') === undefined
+    identifiers.envelope_from === null ||
+    identifiers.envelope_from === undefined
   ) {
-    let envelopeFrom: unknown = null;
-    const spfList = authResults.spf as unknown[];
+    let envelopeFrom: string | null = null;
     if (spfList.length > 0) {
       const spfResult = spfList.at(-1);
       if (pyContains(spfResult, 'domain')) {
-        envelopeFrom = getItem(spfResult, 'domain');
+        const domain = getItem(spfResult, 'domain');
+        envelopeFrom = domain === null ? null : pyStr(domain).toLowerCase();
       }
-    }
-    if (envelopeFrom !== null) {
-      envelopeFrom = str(envelopeFrom).toLowerCase();
     }
     identifiers.envelope_from = envelopeFrom;
   }
-  let envelopeTo: unknown = null;
+  let envelopeTo: string | null = null;
   if (pyContains(identifiers, 'envelope_to')) {
-    envelopeTo = identifiers.envelope_to;
+    envelopeTo = identifiers.envelope_to ?? null;
     delete identifiers.envelope_to;
   }
   identifiers.envelope_to = envelopeTo;
@@ -704,14 +794,17 @@ export async function parseReportRecord(
       dmarc: spfAligned || dkimAligned,
     },
     policyEvaluated: {
-      disposition: markRaw(disposition),
-      dkim: markRaw(dkim),
-      spf: markRaw(spf),
-      policyOverrideReasons: reasons.map(reason =>
-        markRaw(reason),
-      ) as AggregatePolicyOverrideReason[],
+      disposition,
+      dkim,
+      spf,
+      policyOverrideReasons,
     } as AggregateRecord['policyEvaluated'],
-    identifiers: identifiersObject(identifiers),
+    identifiers: Object.fromEntries(
+      Object.entries(identifiers).map(([key, value]) => [
+        IDENTIFIER_FIELDS.get(key),
+        value,
+      ]),
+    ) as unknown as AggregateIdentifiers,
     authResults: { dkim: dkimResults, spf: spfResults },
   } as RecordWithoutInterval;
 }
@@ -745,10 +838,18 @@ const TIME_T_MIN = -(2n ** 63n);
 const TIME_T_MAX = 2n ** 63n - 1n;
 const TM_YEAR_MAX = 2n ** 31n - 1n + 1900n;
 const TM_YEAR_MIN = -(2n ** 31n) + 1900n;
+/** C `int`, the type of `struct tm`'s `tm_year`. */
+const INT_MAX = 2n ** 31n - 1n;
+const INT_MIN = -(2n ** 31n);
+
+/** Python's `OSError` (here from glibc's `gmtime()`). */
+class PyOSError extends Error {
+  override name = 'OSError';
+}
 const MAX_JS_DATE_SECONDS = 8_640_000_000_000;
 const SECONDS_PER_400_YEARS = 12_622_780_800n;
-const MIN_YEAR = 1;
-const MAX_YEAR = 9999;
+const MIN_YEAR = 1n;
+const MAX_YEAR = 9999n;
 
 /** The proleptic Gregorian year of a UTC timestamp, for any integer. */
 function utcYear(timestamp: bigint): bigint {
@@ -785,8 +886,126 @@ function checkedTimestampToHuman(timestamp: number | bigint): string {
   throw new PyValueError(`year must be in 1..9999, not ${year}`);
 }
 
-function xmlLimits(config: ParserConfig): ParseXmlOptions {
-  return { maxDepth: config.maxXmlDepth, maxNodes: config.maxXmlNodes };
+/**
+ * Throw for a timestamp whose UTC date can't be checked, then for one more
+ * than {@link MAX_REPORT_FUTURE_DAYS} days in the future, as parsedmarc's
+ * `_check_not_future(datetime.fromtimestamp(stamp, timezone.utc), what)`
+ * does: beyond `time_t` → OverflowError, a year glibc's `gmtime()` can't
+ * hold → OSError (both reported as "Unexpected error"), outside years
+ * 1-9999 → `InvalidAggregateReport` with `ValueError`'s message (the year is
+ * C's `int` `tm_year + 1900`, which wraps).
+ */
+function checkTimestampNotFuture(
+  timestamp: number | bigint,
+  what: string,
+): void {
+  const exact = BigInt(timestamp);
+  if (exact < TIME_T_MIN || exact > TIME_T_MAX) {
+    throw new PyOverflowError('timestamp out of range for platform time_t');
+  }
+  const year = utcYear(exact);
+  const tmYear = year - 1900n;
+  if (tmYear > INT_MAX || tmYear < INT_MIN) {
+    throw new PyOSError('[Errno 75] Value too large for defined data type');
+  }
+  const cYear = BigInt.asIntN(32, year);
+  let error: unknown;
+  try {
+    if (cYear < MIN_YEAR || cYear > MAX_YEAR) {
+      throw new PyValueError(`year must be in 1..9999, not ${cYear}`);
+    }
+    checkNotFuture(PyDateTime.fromTimestamp(Number(exact), true), what);
+    return;
+  } catch (caught) {
+    error = caught;
+  }
+  throw new InvalidAggregateReport(errorText(error), { cause: error });
+}
+
+/**
+ * Raise `InvalidAggregateReport` when a report's date range is negative or
+ * longer than {@link MAX_REPORT_SPAN_DAYS} (`_check_report_span`), before
+ * normalization splits it into one record per day. The message holds no
+ * number from the report.
+ */
+function checkReportSpan(spanSeconds: number | bigint): void {
+  if (spanSeconds < 0) {
+    throw new InvalidAggregateReport('Report date range is negative');
+  }
+  if (spanSeconds > MAX_REPORT_SPAN_DAYS * SECONDS_PER_DAY) {
+    throw new InvalidAggregateReport(
+      `Report date range spans more than ${MAX_REPORT_SPAN_DAYS} days`,
+    );
+  }
+}
+
+/**
+ * How many calendar days of `begin`'s timezone [begin, end) touches
+ * (`_days_touched`): the buckets `bucketIntervalByDay()` makes before it
+ * drops the ones that receive no messages.
+ */
+function daysTouched(begin: PyDateTime, end: PyDateTime): number {
+  return Math.max(
+    0,
+    Math.ceil(end.secondsSince(begin.startOfDay()) / SECONDS_PER_DAY),
+  );
+}
+
+/**
+ * Whether per-day normalization stays enabled for a report
+ * (`_normalize_within_limit`): a report whose records times days exceed
+ * `maxNormalizedRecords` keeps its records whole, over its own range, with
+ * one warning, decided before any record is parsed. tsdmarc also weighs
+ * each record by the output its rows repeat ({@link RECORD_WEIGHT_UNIT}),
+ * so a report of a few heavy records falls back the same way.
+ */
+function normalizeWithinLimit(
+  normalize: boolean,
+  xmlRecords: unknown,
+  beginDt: PyDateTime,
+  endDt: PyDateTime,
+  reportId: string,
+  config: ParserConfig,
+  reportSize: number,
+): boolean {
+  if (!normalize) {
+    return false;
+  }
+  const maxRecords = config.maxNormalizedRecords;
+  if (maxRecords <= 0) {
+    return true;
+  }
+  const records = Array.isArray(xmlRecords) ? xmlRecords : [xmlRecords];
+  const days = daysTouched(beginDt, endDt);
+  const prefix = `Report ${sanitizeForLog(reportId)} is not normalized to daily records: ${records.length} records over ${days} days would make`;
+  if (records.length * days > maxRecords) {
+    logger.warning(
+      `${prefix} ${records.length * days} records, more than ${maxRecords}`,
+    );
+    return false;
+  }
+  let weight = 0;
+  for (const record of records) {
+    weight += Math.max(
+      1,
+      (estimatedSize(record) + reportSize) / RECORD_WEIGHT_UNIT,
+    );
+  }
+  if (weight * days > maxRecords) {
+    logger.warning(
+      `${prefix} output the size of ${Math.ceil(weight * days)} records, more than ${maxRecords}`,
+    );
+    return false;
+  }
+  return true;
+}
+
+function xmlOptions(config: ParserConfig): ParseXmlOptions {
+  return {
+    maxDepth: config.maxXmlDepth,
+    maxNodes: config.maxXmlNodes,
+    xmlAttribs: false,
+  };
 }
 
 async function buildReport(
@@ -802,18 +1021,12 @@ async function buildReport(
 
   // The statements below follow parse_aggregate_report_xml's order, so the
   // first missing or malformed field raises the same error as in Python.
-  const report = getItem(parseXmlToDict(xml, xmlLimits(config)), 'feedback');
-  const reportMetadata = getItem(report, 'report_metadata') as PyDict;
-  // <email> may carry attributes (xml:lang), which make it a dict.
-  if (isDict(getOptional(reportMetadata, 'email'))) {
-    const unwrapped = unwrapText(reportMetadata.email);
-    // Python's logger.debug("%r", ...) formats only when DEBUG is enabled.
-    if (unwrapped === null && logger.isEnabledFor(DEBUG)) {
-      logger.debug(
-        `Discarding malformed <email> in report_metadata: ${pyRepr(reportMetadata.email)}`,
-      );
-    }
-    setOwn(reportMetadata, 'email', unwrapped);
+  const report = getItem(parseXmlToDict(xml, xmlOptions(config)), 'feedback');
+  scalarizeReport(report);
+  const reportMetadata = getItem(report, 'report_metadata');
+  // Text in place of the section's elements is a missing section.
+  if (!isDict(reportMetadata)) {
+    throw new PyAttributeError('report_metadata holds no elements');
   }
   const schema = pyContains(report, 'version')
     ? getItem(report, 'version')
@@ -822,29 +1035,24 @@ async function buildReport(
   if (getItem(reportMetadata, 'org_name') === null) {
     const email = getItem(reportMetadata, 'email');
     if (email !== null) {
-      setOwn(reportMetadata, 'org_name', pySplit(email, '@').at(-1));
+      reportMetadata.org_name = pySplit(email, '@').at(-1);
     }
   }
-  let orgName = getItem(reportMetadata, 'org_name');
-  if (orgName !== null && !pyContains(orgName, ' ')) {
-    if (typeof orgName !== 'string') {
-      throw noAttribute(orgName, 'lower');
-    }
+  let orgName = getItem(reportMetadata, 'org_name') as string | null;
+  if (orgName !== null && !orgName.includes(' ')) {
     const baseDomain = getBaseDomain(orgName);
     if (baseDomain !== null) {
       orgName = baseDomain;
     }
   }
-  if (!pyTruthy(orgName)) {
+  if (!orgName) {
     logger.debug(`Could not parse org_name from XML.\r\n${pyRepr(report)}`);
     throw new KeyError(
       'Organization name is missing. This field is a requirement for saving the report',
     );
   }
   const orgEmail = getItem(reportMetadata, 'email');
-  const orgExtraContactInfo = unwrapText(
-    getOptional(reportMetadata, 'extra_contact_info'),
-  );
+  const orgExtraContactInfo = getOptional(reportMetadata, 'extra_contact_info');
   const rawReportId = getItem(reportMetadata, 'report_id');
   if (typeof rawReportId !== 'string') {
     throw noAttribute(rawReportId, 'replace');
@@ -858,7 +1066,12 @@ async function buildReport(
   const beginTs = pyIntExact(pySplit(getItem(dateRange, 'begin'), '.')[0]);
   const endTs = pyIntExact(pySplit(getItem(dateRange, 'end'), '.')[0]);
   const spanSeconds = intValue(BigInt(endTs) - BigInt(beginTs));
-  const normalizeTimespan =
+  checkReportSpan(spanSeconds);
+  // The end is checked as well as the begin: a normalized report's per-day
+  // records each name an index from their own interval start.
+  checkTimestampNotFuture(beginTs, 'Report begin date');
+  checkTimestampNotFuture(endTs, 'Report end date');
+  let normalizeTimespan =
     Number(spanSeconds) > config.normalizeTimespanThresholdHours * 3600;
   const beginDate = checkedTimestampToHuman(beginTs);
   const endDate = checkedTimestampToHuman(endTs);
@@ -871,22 +1084,22 @@ async function buildReport(
     const rawErrors = reportMetadata.error;
     const list = Array.isArray(rawErrors) ? rawErrors : [rawErrors];
     errors = list
-      .map(error => markRaw(unwrapText(error)))
+      .map(error => unwrapText(error))
       .filter(text => pyTruthy(text)) as string[];
   }
-  const generator = unwrapText(getOptional(reportMetadata, 'generator'));
+  const generator = getOptional(reportMetadata, 'generator') ?? null;
 
   const newReportMetadata = {
-    orgName: markRaw(orgName),
-    orgEmail: markRaw(orgEmail),
-    orgExtraContactInfo: markRaw(orgExtraContactInfo),
+    orgName,
+    orgEmail,
+    orgExtraContactInfo: orgExtraContactInfo ?? null,
     reportId,
     beginDate,
     endDate,
     timespanRequiresNormalization: normalizeTimespan,
     originalTimespanSeconds: spanSeconds,
     errors,
-    generator: markRaw(generator),
+    generator,
   } as AggregateReportMetadata;
 
   let policyPublished = getItem(report, 'policy_published');
@@ -931,36 +1144,40 @@ async function buildReport(
     );
   }
   const newPolicyPublished = {
-    domain: markRaw(domain),
-    adkim: markRaw(adkim),
-    aspf: markRaw(aspf),
-    p: markRaw(p),
-    sp: markRaw(sp),
-    pct: markRaw(pct),
-    fo: markRaw(fo),
-    np: markRaw(np),
-    testing: markRaw(testing),
-    discoveryMethod: markRaw(discoveryMethod),
+    domain,
+    adkim,
+    aspf,
+    p,
+    sp,
+    pct,
+    fo,
+    np,
+    testing,
+    discoveryMethod,
   } as AggregatePolicyPublished;
-  const interval = new IntervalDays(beginDt, endDt);
-  // Measured once: every row of the report repeats the same objects.
-  const recordBudget =
-    normalizeTimespan && config.maxNormalizedRecords > 0
-      ? new NormalizedRecordBudget(
-          config.maxNormalizedRecords,
-          estimatedSize([
-            schema,
-            xmlNamespace,
-            newReportMetadata,
-            newPolicyPublished,
-          ]),
-        )
-      : 0;
 
-  const records: AggregateRecord[] = [];
   const reportRecords = getItem(report, 'record');
+  const dnsBudget = new ReverseDnsBudget(config);
+  normalizeTimespan = normalizeWithinLimit(
+    normalizeTimespan,
+    reportRecords,
+    beginDt,
+    endDt,
+    reportId,
+    config,
+    // Every row of the report repeats these.
+    estimatedSize([
+      schema,
+      xmlNamespace,
+      newReportMetadata,
+      newPolicyPublished,
+    ]),
+  );
+  newReportMetadata.timespanRequiresNormalization = normalizeTimespan;
+
+  const interval = new IntervalDays(beginDt, endDt);
+  const records: AggregateRecord[] = [];
   if (Array.isArray(reportRecords)) {
-    const lookupBudget = new ReportLookupBudget(config);
     for (let index = 0; index < reportRecords.length; index += 1) {
       if (keepAlive !== null && index > 0 && index % 20 === 0) {
         logger.debug('Sending keepalive cmd');
@@ -972,7 +1189,7 @@ async function buildReport(
           reportRecords[index],
           config,
           isRfc9990,
-          lookupBudget,
+          dnsBudget,
         );
         appendParsedRecord(
           parsed,
@@ -981,16 +1198,11 @@ async function buildReport(
           endDt,
           normalizeTimespan,
           interval,
-          recordBudget,
         );
       } catch (error) {
         // Not this record's fault: every other one would fail too, leaving
-        // an empty report that looks parsed. Nor is a report over the limit
-        // of normalized records valid without the record that crossed it.
-        if (
-          error instanceof EnrichmentError ||
-          error instanceof InvalidAggregateReport
-        ) {
+        // an empty report that looks parsed.
+        if (error instanceof EnrichmentError) {
           throw error;
         }
         logger.warning(
@@ -999,7 +1211,12 @@ async function buildReport(
       }
     }
   } else {
-    const parsed = await parseReportRecord(reportRecords, config, isRfc9990);
+    const parsed = await parseReportRecord(
+      reportRecords,
+      config,
+      isRfc9990,
+      dnsBudget,
+    );
     appendParsedRecord(
       parsed,
       records,
@@ -1007,12 +1224,11 @@ async function buildReport(
       endDt,
       normalizeTimespan,
       interval,
-      recordBudget,
     );
   }
 
   return {
-    xmlSchema: markRaw(schema),
+    xmlSchema: schema,
     xmlNamespace,
     reportMetadata: newReportMetadata,
     policyPublished: newPolicyPublished,
@@ -1070,47 +1286,182 @@ export async function parseAggregateReportXml(
   );
 }
 
+/**
+ * Reject, before any parser reads it, a report whose text alone would make
+ * parsing it too costly (`_check_xml_text`): more than
+ * {@link MAX_DECOMPRESSED_REPORT_SIZE} bytes of UTF-8, more `=` than
+ * `maxXmlNodes` (every attribute needs one), or a tag longer than
+ * `maxXmlTagLength`.
+ */
+function checkXmlText(xml: string, config: ParserConfig): void {
+  if (exceedsSizeCap(xml)) {
+    throw new InvalidAggregateReport(`Invalid XML: ${sizeCapText(xml)}`);
+  }
+  // The = count is one pass, so it runs before the slower tag scan.
+  checkAttributeCount(xml, config.maxXmlNodes);
+  checkTagLengths(xml, config.maxXmlTagLength);
+}
+
+/**
+ * Raise when `xml` holds more `=` characters than `maxNodes`
+ * (`_check_attribute_count`): every attribute needs one, and Expat builds a
+ * tag's attribute list before the node counter sees it. `0`: no limit.
+ */
+export function checkAttributeCount(
+  xml: string,
+  maxNodes: number = MAX_XML_NODES,
+): void {
+  if (maxNodes <= 0 || xml.length <= maxNodes) {
+    return;
+  }
+  let count = 0;
+  for (
+    let index = xml.indexOf('=');
+    index !== -1;
+    index = xml.indexOf('=', index + 1)
+  ) {
+    count += 1;
+    if (count > maxNodes) {
+      throw new InvalidAggregateReport(
+        `Invalid XML: more than ${withThousands(maxNodes)} \`=\` characters, so more attributes than the node limit allows`,
+      );
+    }
+  }
+}
+
+/** Code points per chunk of parsedmarc's tag scan (`_TAG_SCAN_CHUNK`). */
+const TAG_SCAN_CHUNK = 1 << 16;
+
+/**
+ * Raise when any text between a `<` and the next `>` is longer than
+ * `maxTagLength` code points (`_check_tag_lengths`), the text after the last
+ * `>` included. parsedmarc splits the text on `>` 65,536 code points at a
+ * time and checks each finished piece from its last `<`, and the unfinished
+ * one at the end of every chunk; this follows the same steps in one pass,
+ * so its outcome depends on the chunk boundaries the same way.
+ */
+export function checkTagLengths(
+  xml: string,
+  maxTagLength: number = MAX_XML_TAG_LENGTH,
+): void {
+  if (maxTagLength <= 0 || xml.length <= maxTagLength) {
+    return;
+  }
+  const tooLong = (): InvalidAggregateReport =>
+    new InvalidAggregateReport(
+      `Invalid XML: a tag is longer than ${withThousands(maxTagLength)} characters`,
+    );
+  // Code points from the last "<" of the current piece, -1 without one.
+  let tagLength = -1;
+  let inChunk = 0;
+  for (let index = 0; index < xml.length; index += 1) {
+    const code = xml.charCodeAt(index);
+    if (code >= 0xd8_00 && code <= 0xdb_ff) {
+      const next = xml.charCodeAt(index + 1);
+      if (next >= 0xdc_00 && next <= 0xdf_ff) {
+        index += 1;
+      }
+    }
+    if (code === 0x3e) {
+      if (tagLength > maxTagLength) {
+        throw tooLong();
+      }
+      tagLength = -1;
+    } else if (code === 0x3c) {
+      tagLength = 1;
+    } else if (tagLength >= 0) {
+      tagLength += 1;
+    }
+    inChunk += 1;
+    if (inChunk === TAG_SCAN_CHUNK) {
+      inChunk = 0;
+      if (tagLength > maxTagLength) {
+        throw tooLong();
+      }
+    }
+  }
+  if (tagLength > maxTagLength) {
+    throw tooLong();
+  }
+}
+
+/**
+ * The report as text after {@link checkXmlText} (`_report_text`); bytes
+ * over the size cap are rejected before they are decoded (errors ignored).
+ */
+function reportText(xml: string | Uint8Array, config: ParserConfig): string {
+  let text: string;
+  if (typeof xml === 'string') {
+    text = xml;
+  } else {
+    if (exceedsSizeCap(xml)) {
+      throw new InvalidAggregateReport(`Invalid XML: ${sizeCapText(xml)}`);
+    }
+    text = decodeUtf8(xml, 'ignore');
+  }
+  checkXmlText(text, config);
+  return text;
+}
+
+/**
+ * `xml` repaired by the lxml recovery emulation, for a document Expat
+ * rejected (`_recover_xml`): `""` when nothing is recoverable, `"<a/>"` when
+ * the recovery fails. Throws `InvalidAggregateReport` for a document over the
+ * node limit or holding a DOCTYPE.
+ */
+function recoverText(xml: string, config: ParserConfig): string {
+  let recovered: RecoveredXml;
+  try {
+    recovered = recoverXml(xml, { maxNodes: config.maxXmlNodes });
+  } catch (error) {
+    if (error instanceof XmlLimitError) {
+      throw new InvalidAggregateReport(`Invalid XML: ${error.message}`, {
+        cause: error,
+      });
+    }
+    // parsedmarc: `except Exception: return "<a/>"`.
+    return '<a/>';
+  }
+  if (recovered.hasDoctype) {
+    // The first parse can fail before Expat reaches a DOCTYPE (e.g. on a
+    // malformed XML declaration), so the recovered tree gets the same check.
+    throw new InvalidAggregateReport(DOCTYPE_ERROR);
+  }
+  return recovered.xml;
+}
+
 async function parseAggregateXml(
   xml: string | Uint8Array,
   config: ParserConfig,
   keepAlive: (() => unknown) | null,
 ): Promise<AggregateReport> {
-  let text = typeof xml === 'string' ? xml : decodeUtf8(xml, 'ignore');
+  let text = reportText(xml, config);
 
   // Detect the namespace before any rewriting strips it.
   const xmlNamespace = XML_NAMESPACE.exec(text)?.[1] ?? null;
 
   const errors: string[] = [];
   try {
-    getItem(parseXmlToDict(text, xmlLimits(config)), 'feedback');
+    getItem(parseXmlToDict(text, xmlOptions(config)), 'feedback');
   } catch (error) {
     if (error instanceof XmlDoctypeFound) {
       throw new InvalidAggregateReport(DOCTYPE_ERROR, { cause: error });
     }
     if (error instanceof XmlLimitError) {
+      // Rejected outright: the recovery would be a second pass over the
+      // same oversized document.
       throw new InvalidAggregateReport(`Invalid XML: ${error.message}`, {
         cause: error,
       });
     }
     errors.push(`Invalid XML: ${errorText(error)}`);
-    let hasDoctype = false;
-    try {
-      // The first parse can fail before Expat reaches a DOCTYPE (e.g. on a
-      // malformed XML declaration), so the recovered tree gets the same
-      // check; only its root element is parsed again.
-      ({ hasDoctype, xml: text } = recoverXml(text));
-    } catch {
-      // parsedmarc: `except Exception: xml = "<a/>"`.
-      text = '<a/>';
-    }
-    if (hasDoctype) {
-      throw new InvalidAggregateReport(DOCTYPE_ERROR, { cause: error });
-    }
+  }
+  if (errors.length > 0) {
+    text = recoverText(text, config);
   }
 
-  let report: AggregateReport;
   try {
-    report = await buildReport(text, xmlNamespace, errors, config, keepAlive);
+    return await buildReport(text, xmlNamespace, errors, config, keepAlive);
   } catch (error) {
     if (error instanceof InvalidAggregateReport) {
       throw error;
@@ -1135,12 +1486,6 @@ async function parseAggregateXml(
       { cause: error },
     );
   }
-  if (nestsDeeperThan(report, MAX_REPORT_DEPTH)) {
-    throw new InvalidAggregateReport(
-      `Invalid XML: report data nested more than ${MAX_REPORT_DEPTH} levels deep`,
-    );
-  }
-  return report;
 }
 
 export interface ParseAggregateReportFileOptions
@@ -1248,10 +1593,9 @@ export const AGGREGATE_CSV_FIELDS: readonly string[] = [
 
 const lowerStr = (value: unknown): string => str(value).toLowerCase();
 /**
- * A `<reason>` field for a CSV row: `value or "none"`, as text. `<reason>`
- * stays the reporter's raw data, so `<type>` can be missing or carry
- * attributes and `<comment>` can repeat. parsedmarc raises KeyError or
- * TypeError there, after the report was accepted, and loses the batch.
+ * A reason field for a CSV row: `r.get(field) or "none"`. Parsed reasons
+ * hold strings or null; a hand-built report's other shapes are printed
+ * instead of raising.
  */
 function reasonText(reason: unknown, field: string): string {
   const value = unwrapText(getOptional(reason, field));

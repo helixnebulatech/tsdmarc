@@ -927,16 +927,20 @@ describe('getReportZip', () => {
 });
 
 describe('integers beyond 2^53', () => {
-  // Python ints are unbounded: parsedmarc writes a huge count exactly in
-  // its JSON and CSV output, and keeps it exact when appending.
+  // Python ints are unbounded: a huge count is written exactly in the JSON
+  // and CSV output, and kept exact when appending. The parser rejects counts
+  // over 2^31 - 1 (parsedmarc 11.3.0), so only a hand-built report has one.
   const xml = readFileSync(
     samplePath('aggregate/!example.com!1538204542!1538463818.xml'),
     'utf8',
-  ).replace('<count>1</count>', '<count>99999999999999999999</count>');
+  );
 
   it('writes and appends the JSON and CSV output exactly', async () => {
     const report = await parseAggregateReportXml(xml, { offline: true });
-    expect(report.records[0]?.count).toBe(99_999_999_999_999_999_999n);
+    const [record] = report.records;
+    if (record !== undefined) {
+      record.count = 99_999_999_999_999_999_999n;
+    }
     await saveOutput(
       { aggregateReports: [report], failureReports: [], smtpTlsReports: [] },
       { outputDirectory: tempRoot },

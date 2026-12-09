@@ -1,6 +1,6 @@
 {
   "csv": "xml_schema,org_name,org_email,org_extra_contact_info,report_id,begin_date,end_date,normalized_timespan,errors,domain,adkim,aspf,p,sp,np,pct,fo,testing,discovery_method,source_ip_address,source_country,source_reverse_dns,source_base_domain,source_name,source_type,source_asn,source_as_name,source_as_domain,count,spf_aligned,dkim_aligned,dmarc_aligned,disposition,policy_override_reasons,policy_override_comments,envelope_from,header_from,envelope_to,dkim_domains,dkim_selectors,dkim_results,spf_domains,spf_scopes,spf_results\r\ndraft,acme.com,noreply-dmarc-support@acme.com,http://acme.com/dmarc/support,9391651994964116463,2012-04-28 00:00:00,2012-04-28 23:59:59,False,,example.com,r,r,none,none,,100,,,,72.150.241.94,US,,,Amazon,Technology,16509,\"Amazon.com, Inc.\",amazon.com,2,True,False,True,none,,,example.com,example.com,,example.com,none,fail,example.com,mfrom,pass\r\n",
-  "parsedmarc": "11.2.1",
+  "parsedmarc": "11.3.0",
   "result": {
     "report": {
       "policy_published": {

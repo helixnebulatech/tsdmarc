@@ -5,7 +5,7 @@
 
 import { DEBUG, logger } from '../log';
 import { pyRepr } from '../utils/python';
-import { PY_INT_MAX_STR_DIGITS } from '../utils/timestamps';
+import { PY_INT_MAX_STR_DIGITS } from './int-max-str-digits';
 
 /** Python's `KeyError`; `message` is `repr(key)` like `str(KeyError(key))`. */
 export class KeyError extends Error {

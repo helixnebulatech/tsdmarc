@@ -5,6 +5,7 @@ import { accessSync, constants, existsSync, readFileSync } from 'node:fs';
 import path from 'node:path';
 
 import { AuthMethod } from '@tsdmarc/msgraph';
+import { SSL_MODES } from '@tsdmarc/postgres';
 import {
   DNSSyntaxError,
   LOKI_TIMESTAMP_MODES,
@@ -13,12 +14,18 @@ import {
   NoAnswer,
   NXDOMAIN,
   queryDns,
+  pyRepr,
   redactUrlCredentials,
   reverseNameFromAddress,
 } from 'tsdmarc';
 import { isMap, isScalar, isSeq, parseDocument } from 'yaml';
 
-import { ConfigParser, type SectionProxy } from './configparser';
+import {
+  ConfigParser,
+  ConfigValueError,
+  pyFloat,
+  type SectionProxy,
+} from './configparser';
 import { applyEnvOverrides } from './env';
 import { ConfigurationError } from './errors';
 import type { CliOptions } from './options';
@@ -151,6 +158,28 @@ function nonNegativeInt(section: SectionProxy, key: string): number {
   return value;
 }
 
+/**
+ * `[general] parse_timeout`: Python's `float()`, which also reads `inf` and
+ * `nan`; neither is a number of seconds.
+ */
+function parseTimeoutSetting(raw: string): number {
+  let value: number;
+  try {
+    value = pyFloat(raw);
+  } catch (error) {
+    if (!(error instanceof ConfigValueError)) {
+      throw error;
+    }
+    value = Number.NaN;
+  }
+  if (!Number.isFinite(value) || value < 0) {
+    throw new ConfigurationError(
+      `parse_timeout must be a number of seconds, 0 or greater, got ${pyRepr(raw)}`,
+    );
+  }
+  return value;
+}
+
 function missing(setting: string, section: string): ConfigurationError {
   return new ConfigurationError(
     `${setting} setting missing from the ${section} config section`,
@@ -227,6 +256,26 @@ async function parseGeneral(
   if (general.has('max_header_lines')) {
     opts.maxHeaderLines = nonNegativeInt(general, 'max_header_lines');
   }
+  // mailsuite's check_message_limits() limits, which parsedmarc applies
+  // with their defaults.
+  if (general.has('max_part_depth')) {
+    opts.maxPartDepth = nonNegativeInt(general, 'max_part_depth');
+  }
+  if (general.has('max_boundary_tests')) {
+    opts.maxBoundaryTests = nonNegativeInt(general, 'max_boundary_tests');
+  }
+  if (general.has('max_header_field_length')) {
+    opts.maxHeaderFieldLength = nonNegativeInt(
+      general,
+      'max_header_field_length',
+    );
+  }
+  if (general.has('max_address_header_chars')) {
+    opts.maxAddressHeaderChars = nonNegativeInt(
+      general,
+      'max_address_header_chars',
+    );
+  }
   if (general.has('max_expanded_email_size')) {
     opts.maxExpandedEmailSize = nonNegativeInt(
       general,
@@ -245,6 +294,9 @@ async function parseGeneral(
   if (general.has('max_xml_nodes')) {
     opts.maxXmlNodes = nonNegativeInt(general, 'max_xml_nodes');
   }
+  if (general.has('max_xml_tag_length')) {
+    opts.maxXmlTagLength = nonNegativeInt(general, 'max_xml_tag_length');
+  }
   if (general.has('max_smtp_tls_report_size')) {
     opts.maxSmtpTlsReportSize = nonNegativeInt(
       general,
@@ -262,6 +314,17 @@ async function parseGeneral(
       general,
       'max_failed_lookups_per_report',
     );
+    logger.warning(
+      '[general] max_failed_lookups_per_report is deprecated and no longer ' +
+        'used; reverse DNS failures are limited by ' +
+        'max_failed_lookup_time_per_report (seconds)',
+    );
+  }
+  if (general.has('max_failed_lookup_time_per_report')) {
+    opts.maxFailedLookupTimePerReport = nonNegativeInt(
+      general,
+      'max_failed_lookup_time_per_report',
+    );
   }
   if (general.has('max_lookup_time_per_report')) {
     opts.maxLookupTimePerReport = nonNegativeInt(
@@ -271,6 +334,9 @@ async function parseGeneral(
   }
   if (general.has('job_timeout')) {
     opts.jobTimeout = nonNegativeInt(general, 'job_timeout');
+  }
+  if (general.has('parse_timeout')) {
+    opts.parseTimeout = parseTimeoutSetting(general.getItem('parse_timeout'));
   }
   if (general.has('max_worker_heap_mb')) {
     opts.maxWorkerHeapMb = nonNegativeInt(general, 'max_worker_heap_mb');
@@ -445,6 +511,9 @@ function parseMailbox(config: ConfigParser, opts: CliOptions): void {
   }
   if (mailbox.has('since')) {
     opts.mailboxSince = mailbox.getItem('since');
+  }
+  if (mailbox.has('attempts_file')) {
+    opts.mailboxAttemptsFile = expandPath(mailbox.getItem('attempts_file'));
   }
 }
 
@@ -896,8 +965,6 @@ function parseS3(s3: SectionProxy, opts: CliOptions): void {
   }
 }
 
-const POSTGRESQL_TLS_KEYS = ['sslmode', 'sslrootcert', 'sslcert', 'sslkey'];
-
 function parsePostgresql(pg: SectionProxy, opts: CliOptions): void {
   // Not in parsedmarc. 0 waits forever.
   if (pg.has('query_timeout')) {
@@ -905,15 +972,6 @@ function parsePostgresql(pg: SectionProxy, opts: CliOptions): void {
   }
   if (pg.has('connection_string')) {
     opts.postgresqlConnectionString = pg.getItem('connection_string');
-    // The client ignores these with a connection string, and a TLS setting
-    // ignored in silence is a weaker connection than the file asks for.
-    for (const key of POSTGRESQL_TLS_KEYS) {
-      if (pg.has(key)) {
-        logger.error(
-          `[postgresql] ${key} is ignored with connection_string: put it in the connection string`,
-        );
-      }
-    }
   } else if (pg.has('host')) {
     opts.postgresqlHost = pg.getItem('host');
     if (pg.has('port')) {
@@ -928,24 +986,33 @@ function parsePostgresql(pg: SectionProxy, opts: CliOptions): void {
     if (pg.has('database')) {
       opts.postgresqlDatabase = pg.getItem('database');
     }
-    // Not in parsedmarc. sslrootcert may also be libpq's word `system`.
-    if (pg.has('sslmode')) {
-      opts.postgresqlSslmode = pg.getItem('sslmode');
-    }
-    if (pg.has('sslrootcert')) {
-      opts.postgresqlSslrootcert = expandPath(pg.getItem('sslrootcert'));
-    }
-    if (pg.has('sslcert')) {
-      opts.postgresqlSslcert = expandPath(pg.getItem('sslcert'));
-    }
-    if (pg.has('sslkey')) {
-      opts.postgresqlSslkey = expandPath(pg.getItem('sslkey'));
-    }
   } else {
     throw new ConfigurationError(
       'host (or connection_string) setting missing from the ' +
         'postgresql config section',
     );
+  }
+  // The TLS settings apply with either connection style and override the
+  // connection string's own values.
+  if (pg.has('sslmode')) {
+    const sslmode = pg.getItem('sslmode').trim().toLowerCase();
+    if (!SSL_MODES.includes(sslmode)) {
+      throw new ConfigurationError(
+        `postgresql sslmode must be one of ${SSL_MODES.join(', ')}`,
+      );
+    }
+    opts.postgresqlSslmode = sslmode;
+  }
+  // sslrootcert may also be libpq's word `system`.
+  if (pg.has('sslrootcert')) {
+    opts.postgresqlSslrootcert = expandPath(pg.getItem('sslrootcert'));
+  }
+  // Not in parsedmarc.
+  if (pg.has('sslcert')) {
+    opts.postgresqlSslcert = expandPath(pg.getItem('sslcert'));
+  }
+  if (pg.has('sslkey')) {
+    opts.postgresqlSslkey = expandPath(pg.getItem('sslkey'));
   }
 }
 

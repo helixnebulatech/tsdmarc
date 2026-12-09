@@ -14,12 +14,14 @@ import { mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import { constants as osConstants, tmpdir } from 'node:os';
 import path from 'node:path';
 
-import type { EmailLimits } from '../config';
+import { DEFAULT_EMAIL_LIMITS, type EmailLimits } from '../config';
 import { EmailParserError, emailTooLargeError } from '../errors';
+import { trackChildProcess } from '../internal/child-processes';
 import { PyValueError } from '../internal/py';
 import { logger } from '../log';
 import type { EmailAddress, ParsedEmail } from '../types';
 import { defineKey, MailParser } from './mailparser/core';
+import { checkMessageLimits, messageLimitsFromConfig } from './message-limits';
 import { b64decode } from './py-binascii';
 import { pyDecode, pyEncode } from './py-codecs';
 import { pyLen, pyRepr, pyRStrip, pySliceStart } from './py-str';
@@ -272,6 +274,7 @@ function runMsgconvert(cwd: string): Promise<void> {
       stdio: 'ignore',
       windowsHide: true,
     });
+    trackChildProcess(child);
     const timer = setTimeout(() => {
       timedOut = true;
       child.kill('SIGKILL');
@@ -364,8 +367,12 @@ export async function convertOutlookMsg(
 export interface ParseEmailOptions {
   /** Remove attachment payloads. */
   stripAttachmentPayloads?: boolean;
-  /** Limits on the message's structure (not in parsedmarc). */
-  limits?: EmailLimits;
+  /**
+   * Limits on the message's structure (`maxMimeParts`, `maxPartDepth`, ...),
+   * checked like parsedmarc's `check_message_limits()` call; missing ones
+   * take their defaults.
+   */
+  limits?: Partial<EmailLimits>;
 }
 
 type PyDict = Record<string, unknown>;
@@ -497,8 +504,10 @@ const TOP_LEVEL_KEYS: Readonly<Record<string, string>> = {
   delivered_to: 'deliveredTo',
   filename_safe_subject: 'filenameSafeSubject',
   has_defects: 'hasDefects',
+  header_decoding_defects: 'headerDecodingDefects',
   received_header_defects: 'receivedHeaderDefects',
   reply_to: 'replyTo',
+  resource_limit_defects: 'resourceLimitDefects',
   to_domains: 'toDomains',
 };
 const RECEIVED_KEYS: Readonly<Record<string, string>> = {
@@ -568,7 +577,8 @@ function toApiShape(parsed: PyDict): ParsedEmail {
  * `data` is the RFC 822 message text, or its bytes (Outlook MSG bytes are
  * converted with `msgconvert` first; other bytes are decoded as UTF-8 with
  * replacement). `toSnakeCaseKeys()` of the result is parsedmarc's
- * `parse_email()` output.
+ * `parse_email()` output. Throws `MessageLimitExceeded` when the message's
+ * structure is over the limits (`checkMessageLimits()`).
  */
 export async function parseEmail(
   data: Uint8Array | string,
@@ -600,7 +610,11 @@ export function parseEmailText(
   text: string,
   options: ParseEmailOptions = {},
 ): ParsedEmail {
-  const parser = MailParser.fromString(text, options.limits);
+  checkMessageLimits(
+    text,
+    messageLimitsFromConfig({ ...DEFAULT_EMAIL_LIMITS, ...options.limits }),
+  );
+  const parser = MailParser.fromString(text);
   return toApiShape(
     postProcess(parser, options.stripAttachmentPayloads ?? false),
   );

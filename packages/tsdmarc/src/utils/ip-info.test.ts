@@ -11,6 +11,7 @@
 import {
   chmodSync,
   copyFileSync,
+  existsSync,
   lstatSync,
   mkdirSync,
   mkdtempSync,
@@ -22,24 +23,32 @@ import {
   writeFileSync,
 } from 'node:fs';
 import type * as FsModule from 'node:fs';
-import { tmpdir } from 'node:os';
+import fsPromises from 'node:fs/promises';
+import os, { tmpdir } from 'node:os';
 import path from 'node:path';
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-import { parseAggregateReportXml } from '../aggregate';
+import { parseAggregateReportXml, parseReportRecord } from '../aggregate';
 import {
   createParserConfig,
   ExpiringDict,
   type IPAddressCache,
+  type ParserConfig,
+  type ParserOptions,
 } from '../config';
+import {
+  MAX_FAILED_REVERSE_DNS_SECONDS_PER_REPORT,
+  MAX_REVERSE_DNS_SECONDS_PER_REPORT,
+  SLOW_REVERSE_DNS_SECONDS,
+} from '../constants';
 import {
   InvalidAggregateReport,
   InvalidIPinfoAPIKey,
   IPDatabaseError,
 } from '../errors';
 import { captureLogs, DEBUG, INFO, WARNING } from '../log';
-import type { ReverseDNSMap } from '../types';
+import type { AggregateReport, ReverseDNSMap } from '../types';
 import { getBaseDomain, pslOverrides } from './domains';
 import {
   configureIpinfoApi,
@@ -47,10 +56,15 @@ import {
   getIpAddressDbRecord,
   getIpAddressInfo,
   getServiceFromReverseDnsBaseDomain,
+  ipDbCacheDirCandidate,
+  ipDbCacheDirProblem,
+  ipDbCacheState,
   ipInfoState,
   loadIpDb,
   loadReverseDnsMap,
   normalizeIpRecord,
+  ReverseDnsBudget,
+  reverseDnsClock,
 } from './ip-info';
 import { getBundledIpDbPath } from './resources';
 import type * as ResourcesModule from './resources';
@@ -144,9 +158,12 @@ let afterEachCleanups: (() => void)[] = [];
 let savedOverrides: string[] = [];
 let savedState = { ...ipInfoState };
 
+let savedCacheDir = ipDbCacheState.chosen;
+
 beforeEach(() => {
   savedOverrides = [...pslOverrides];
   savedState = { ...ipInfoState };
+  savedCacheDir = ipDbCacheState.chosen;
 });
 
 afterEach(() => {
@@ -156,6 +173,7 @@ afterEach(() => {
   afterEachCleanups = [];
   pslOverrides.splice(0, pslOverrides.length, ...savedOverrides);
   Object.assign(ipInfoState, savedState);
+  ipDbCacheState.chosen = savedCacheDir;
   resourcesMock.bundledPath = undefined;
   dnsMock.handler = () => {
     throw Object.assign(new Error('ENOTFOUND'), { code: 'ENOTFOUND' });
@@ -623,25 +641,95 @@ describe('TestUtilsReverseDnsMap', () => {
 });
 
 describe('TestLoadIpDb', () => {
-  let cacheRoot = '';
-  let savedCacheHome: string | undefined;
+  // The load_ip_db() download/cache/bundled fallback chain, with fetch
+  // faked, and the per-user cache directory and cached-file checks of
+  // GHSA-5f56-8ph8-v9q5.
+  let tmpDir = '';
+  let cacheHome = '';
+  let cacheDir = '';
+  let cachedPath = '';
+  let savedEnv: Record<string, string | undefined> = {};
+
+  const BUNDLED_BYTES = readFileSync(BUNDLED_DB);
+
+  function setEnv(name: string, value: string | undefined): void {
+    if (!(name in savedEnv)) {
+      savedEnv[name] = process.env[name];
+    }
+    if (value === undefined) {
+      delete process.env[name];
+    } else {
+      process.env[name] = value;
+    }
+  }
+
   beforeEach(() => {
     ipInfoState.ipDbPath = null;
-    // Redirect the per-user download cache into a per-test directory.
-    cacheRoot = makeTempDir();
-    savedCacheHome = process.env.XDG_CACHE_HOME;
-    process.env.XDG_CACHE_HOME = cacheRoot;
+    ipDbCacheState.chosen = null;
+    savedEnv = {};
+    // Point the per-user cache into a per-test directory so the tests
+    // never touch (or depend on) the real ~/.cache/tsdmarc.
+    tmpDir = makeTempDir();
+    cacheHome = path.join(tmpDir, 'cache-home');
+    cacheDir = path.join(cacheHome, 'tsdmarc');
+    cachedPath = path.join(cacheDir, 'ipinfo_lite.mmdb');
+    setEnv('XDG_CACHE_HOME', cacheHome);
   });
   afterEach(() => {
-    if (savedCacheHome === undefined) {
-      delete process.env.XDG_CACHE_HOME;
-    } else {
-      process.env.XDG_CACHE_HOME = savedCacheHome;
+    const chosen = ipDbCacheState.chosen;
+    if (chosen !== null && chosen.directory !== chosen.candidate) {
+      rmSync(chosen.directory, { recursive: true, force: true });
     }
+    ipDbCacheState.chosen = null;
+    for (const [name, value] of Object.entries(savedEnv)) {
+      if (value === undefined) {
+        delete process.env[name];
+      } else {
+        process.env[name] = value;
+      }
+    }
+    vi.restoreAllMocks();
   });
 
+  async function load(
+    options: Parameters<typeof loadIpDb>[0] = {},
+    level = WARNING,
+  ): Promise<string[]> {
+    const capture = captureLogs(undefined, level);
+    try {
+      await loadIpDb(options);
+    } finally {
+      capture.restore();
+    }
+    return capture.output;
+  }
+
+  /** The temporary directory that replaced the rejected candidate. */
+  function assertTempFallback(output: string[]): string {
+    expect(
+      output.some(line =>
+        line.includes(`Not using ${cacheDir} for the IP database cache`),
+      ),
+      output.join('\n'),
+    ).toBe(true);
+    const chosen = ipDbCacheState.chosen;
+    expect(chosen).not.toBeNull();
+    const fallback = chosen?.directory ?? '';
+    expect(path.dirname(fallback)).toBe(tmpdir());
+    expect(path.basename(fallback).startsWith('tsdmarc-')).toBe(true);
+    return fallback;
+  }
+
+  function loadWithFailedDownload(): Promise<string[]> {
+    stubFetch(networkError);
+    return load();
+  }
+
+  const posixOnly = process.platform === 'win32';
+  const isRoot = process.getuid?.() === 0;
+
   it('testExistingLocalFileIsUsedDirectly', async () => {
-    const localPath = path.join(cacheRoot, 'local.mmdb');
+    const localPath = path.join(tmpDir, 'local.mmdb');
     writeFileSync(localPath, 'local db');
     const fetchMock = stubFetch(networkError);
     await loadIpDb({ localFilePath: localPath });
@@ -650,31 +738,24 @@ describe('TestLoadIpDb', () => {
   });
 
   it('testDownloadSuccessWritesCacheFile', async () => {
-    const fetchMock = stubFetch(() => new Response(readFileSync(BUNDLED_DB)));
+    const fetchMock = stubFetch(() => new Response(BUNDLED_BYTES));
     await loadIpDb({ url: 'https://example.com/db.mmdb' });
     expect(String((fetchMock.mock.calls[0] as [URL])[0])).toBe(
       'https://example.com/db.mmdb',
     );
-    const cachedPath = path.join(cacheRoot, 'tsdmarc', 'ipinfo_lite.mmdb');
     expect(ipInfoState.ipDbPath).toBe(cachedPath);
-    expect(readFileSync(cachedPath).equals(readFileSync(BUNDLED_DB))).toBe(
-      true,
-    );
+    expect(readFileSync(cachedPath).equals(BUNDLED_BYTES)).toBe(true);
+    expect(readdirSync(cacheDir)).toEqual(['ipinfo_lite.mmdb']);
+    if (!posixOnly) {
+      expect(lstatSync(cacheDir).mode & 0o777).toBe(0o700);
+    }
   });
 
   it('testDownloadFailureFallsBackToCachedCopy', async () => {
-    const cacheDir = path.join(cacheRoot, 'tsdmarc');
-    mkdirSync(cacheDir);
-    const cachedPath = path.join(cacheDir, 'ipinfo_lite.mmdb');
+    mkdirSync(cacheDir, { recursive: true, mode: 0o700 });
     writeFileSync(cachedPath, 'stale cached db');
-    stubFetch(networkError);
-    const capture = captureLogs(undefined, WARNING);
-    try {
-      await loadIpDb();
-    } finally {
-      capture.restore();
-    }
-    expect(capture.output).toContain(
+    const output = await loadWithFailedDownload();
+    expect(output).toContain(
       'WARNING:tsdmarc:Failed to fetch IP database: ConnectError: no network',
     );
     expect(ipInfoState.ipDbPath).toBe(cachedPath);
@@ -688,35 +769,284 @@ describe('TestLoadIpDb', () => {
 
   it('a non-2xx download falls back like a network error', async () => {
     stubFetch(() => new Response('nope', { status: 404 }));
-    const capture = captureLogs(undefined, WARNING);
-    try {
-      await loadIpDb({ url: 'https://example.com/db.mmdb?sig=secret' });
-    } finally {
-      capture.restore();
-    }
-    expect(capture.output[0]).toBe(
+    const output = await load({
+      url: 'https://example.com/db.mmdb?sig=secret',
+    });
+    expect(output[0]).toBe(
       "WARNING:tsdmarc:Failed to fetch IP database: HTTP 404 for url 'https://example.com/db.mmdb'",
     );
     expect(ipInfoState.ipDbPath).toBe(BUNDLED_DB);
   });
 
   it('testSaveFailureFallsBackToBundledCopy', async () => {
-    const blocker = path.join(cacheRoot, 'blocker');
-    writeFileSync(blocker, 'not a directory');
-    process.env.XDG_CACHE_HOME = blocker;
-    stubFetch(() => new Response(readFileSync(BUNDLED_DB)));
-    const capture = captureLogs(undefined, WARNING);
-    try {
-      await loadIpDb();
-    } finally {
-      capture.restore();
-    }
-    expect(
-      capture.output.some(message =>
-        message.includes('Failed to save IP database'),
-      ),
-    ).toBe(true);
+    stubFetch(() => new Response(BUNDLED_BYTES));
+    vi.spyOn(fsPromises, 'rename').mockRejectedValue(new Error('disk full'));
+    const output = await load();
+    expect(output).toContain(
+      'WARNING:tsdmarc:Failed to save IP database: disk full',
+    );
+    expect(readdirSync(cacheDir)).toEqual([]);
     expect(ipInfoState.ipDbPath).toBe(BUNDLED_DB);
+  });
+
+  it('testUncreatableCacheDirUsesTemporaryDirectory', async () => {
+    mkdirSync(cacheHome);
+    writeFileSync(cacheDir, 'not a directory');
+    stubFetch(() => new Response(BUNDLED_BYTES));
+    const output = await load();
+    const fallback = assertTempFallback(output);
+    expect(output.join('\n')).toContain(
+      'it cannot be created (FileExistsError: File exists)',
+    );
+    expect(ipInfoState.ipDbPath).toBe(path.join(fallback, 'ipinfo_lite.mmdb'));
+    if (!posixOnly) {
+      expect(lstatSync(fallback).mode & 0o777).toBe(0o700);
+    }
+
+    // A second call in the same process reuses that directory without
+    // repeating the warning.
+    stubFetch(networkError);
+    const again = await load({}, INFO);
+    expect(again.some(line => line.includes('Not using'))).toBe(false);
+    expect(ipInfoState.ipDbPath).toBe(path.join(fallback, 'ipinfo_lite.mmdb'));
+  });
+
+  it('testTemporaryDirectoryFailureFallsBackToBundledCopy', async () => {
+    mkdirSync(cacheHome);
+    writeFileSync(cacheDir, 'not a directory');
+    vi.spyOn(fsPromises, 'mkdtemp').mockRejectedValue(
+      new Error('no temp space'),
+    );
+    const fetchMock = stubFetch(() => new Response(BUNDLED_BYTES));
+    const output = await load();
+    expect(fetchMock).not.toHaveBeenCalled();
+    expect(output).toContain(
+      'WARNING:tsdmarc:Failed to create a temporary IP database cache: no temp space',
+    );
+    expect(ipInfoState.ipDbPath).toBe(BUNDLED_DB);
+  });
+
+  it.skipIf(posixOnly)(
+    'testSymlinkAtCachedPathIsReplacedNotFollowed',
+    async () => {
+      mkdirSync(cacheDir, { recursive: true, mode: 0o700 });
+      const victim = path.join(tmpDir, 'victim.ini');
+      writeFileSync(victim, '[general]\noriginal\n');
+      symlinkSync(victim, cachedPath);
+      stubFetch(() => new Response(BUNDLED_BYTES));
+      await loadIpDb();
+      expect(readFileSync(victim, 'utf8')).toBe('[general]\noriginal\n');
+      expect(lstatSync(cachedPath).isFile()).toBe(true);
+      expect(readFileSync(cachedPath).equals(BUNDLED_BYTES)).toBe(true);
+      expect(ipInfoState.ipDbPath).toBe(cachedPath);
+    },
+  );
+
+  it.skipIf(posixOnly)('testOfflineIgnoresSymlinkAtCachedPath', async () => {
+    mkdirSync(cacheDir, { recursive: true, mode: 0o700 });
+    const planted = path.join(tmpDir, 'planted.mmdb');
+    writeFileSync(planted, BUNDLED_BYTES.subarray(0, 16));
+    symlinkSync(planted, cachedPath);
+    const output = await load({ offline: true });
+    expect(output).toContain(
+      `WARNING:tsdmarc:Ignoring the cached IP database at ${cachedPath}: it is a symlink`,
+    );
+    expect(ipInfoState.ipDbPath).toBe(BUNDLED_DB);
+  });
+
+  it('testOfflineIgnoresNonRegularCachedPath', async () => {
+    mkdirSync(cachedPath, { recursive: true, mode: 0o700 });
+    const output = await load({ offline: true });
+    expect(output).toContain(
+      `WARNING:tsdmarc:Ignoring the cached IP database at ${cachedPath}: it is not a regular file`,
+    );
+    expect(ipInfoState.ipDbPath).toBe(BUNDLED_DB);
+  });
+
+  it.skipIf(posixOnly)(
+    'testOfflineIgnoresCachedCopyOwnedByAnotherUser',
+    async () => {
+      // Creating a file owned by someone else needs root, so the effective
+      // uid is reported as a different one instead. The cache directory is
+      // chosen first, so only the file check sees the mismatch.
+      mkdirSync(cacheDir, { recursive: true, mode: 0o700 });
+      writeFileSync(cachedPath, "someone else's db");
+      ipDbCacheState.chosen = { candidate: cacheDir, directory: cacheDir };
+      const uid = process.geteuid?.() ?? 0;
+      vi.spyOn(process, 'geteuid').mockReturnValue(uid + 1);
+      const output = await load({ offline: true });
+      expect(output).toContain(
+        `WARNING:tsdmarc:Ignoring the cached IP database at ${cachedPath}: it is owned by another user`,
+      );
+      expect(ipInfoState.ipDbPath).toBe(BUNDLED_DB);
+    },
+  );
+
+  it('testInvalidDownloadIsDiscarded', async () => {
+    stubFetch(() => new Response('not a database'));
+    const output = await load();
+    expect(output).toContain(
+      'WARNING:tsdmarc:Downloaded IP database is not a valid MMDB file',
+    );
+    expect(readdirSync(cacheDir)).toEqual([]);
+    expect(ipInfoState.ipDbPath).toBe(BUNDLED_DB);
+  });
+
+  it('testInvalidDownloadKeepsPreviousCachedCopy', async () => {
+    mkdirSync(cacheDir, { recursive: true, mode: 0o700 });
+    writeFileSync(cachedPath, 'earlier download');
+    stubFetch(() => new Response('not a database'));
+    await loadIpDb();
+    expect(readFileSync(cachedPath, 'utf8')).toBe('earlier download');
+    expect(readdirSync(cacheDir)).toEqual(['ipinfo_lite.mmdb']);
+    expect(ipInfoState.ipDbPath).toBe(cachedPath);
+  });
+
+  it.skipIf(posixOnly)('testWorldWritableCacheDirIsNotUsed', async () => {
+    mkdirSync(cacheDir, { recursive: true });
+    chmodSync(cacheDir, 0o777);
+    writeFileSync(cachedPath, 'PLANTED');
+    stubFetch(() => new Response(BUNDLED_BYTES));
+    const output = await load();
+    const fallback = assertTempFallback(output);
+    expect(output.join('\n')).toContain('writable by its group or by others');
+    expect(ipInfoState.ipDbPath).toBe(path.join(fallback, 'ipinfo_lite.mmdb'));
+    // Not repaired: the directory may belong to someone else.
+    expect(lstatSync(cacheDir).mode & 0o777).toBe(0o777);
+    expect(readFileSync(cachedPath, 'utf8')).toBe('PLANTED');
+  });
+
+  it.skipIf(posixOnly)(
+    'testWorldWritableCacheDirOfflineUsesBundledCopy',
+    async () => {
+      mkdirSync(cacheDir, { recursive: true });
+      chmodSync(cacheDir, 0o777);
+      writeFileSync(cachedPath, 'PLANTED');
+      const mkdtemp = vi.spyOn(fsPromises, 'mkdtemp');
+      for (const [offline, alwaysUseLocalFile] of [
+        [true, false],
+        [false, true],
+      ] as const) {
+        ipInfoState.ipDbPath = null;
+        const fetchMock = stubFetch(networkError);
+        // oxlint-disable-next-line no-await-in-loop -- one case at a time
+        const output = await load({ offline, alwaysUseLocalFile }, DEBUG);
+        expect(fetchMock).not.toHaveBeenCalled();
+        expect(output.filter(line => line.startsWith('WARNING'))).toEqual([]);
+        expect(ipInfoState.ipDbPath).toBe(BUNDLED_DB);
+        expect(ipDbCacheState.chosen).toBeNull();
+        expect(mkdtemp).not.toHaveBeenCalled();
+        expect(output.join('\n')).not.toContain('downloaded again');
+        expect(output).toContain(
+          `DEBUG:tsdmarc:Not looking for a cached IP database in ${cacheDir}: it is writable by its group or by others`,
+        );
+      }
+    },
+  );
+
+  it('testOfflineDoesNotCreateTheCacheDir', async () => {
+    await loadIpDb({ offline: true });
+    expect(ipInfoState.ipDbPath).toBe(BUNDLED_DB);
+    expect(existsSync(cacheHome)).toBe(false);
+  });
+
+  it('testOfflineReusesTheDirectoryChosenEarlier', async () => {
+    const chosen = path.join(tmpDir, 'chosen');
+    mkdirSync(chosen, { mode: 0o700 });
+    writeFileSync(path.join(chosen, 'ipinfo_lite.mmdb'), 'earlier download');
+    ipDbCacheState.chosen = { candidate: cacheDir, directory: chosen };
+    await loadIpDb({ offline: true });
+    expect(ipInfoState.ipDbPath).toBe(path.join(chosen, 'ipinfo_lite.mmdb'));
+    // The test's cleanup leaves the chosen directory to makeTempDir().
+    ipDbCacheState.chosen = null;
+  });
+
+  it.skipIf(posixOnly)('testCacheDirOwnedByAnotherUserIsNotUsed', async () => {
+    mkdirSync(cacheDir, { recursive: true, mode: 0o700 });
+    writeFileSync(cachedPath, 'PLANTED');
+    const uid = process.geteuid?.() ?? 0;
+    vi.spyOn(process, 'geteuid').mockReturnValue(uid + 1);
+    const output = await loadWithFailedDownload();
+    assertTempFallback(output);
+    expect(output.join('\n')).toContain('it is owned by another user');
+    expect(ipInfoState.ipDbPath).toBe(BUNDLED_DB);
+  });
+
+  it.skipIf(posixOnly || isRoot)('testReadOnlyCacheDirIsNotUsed', async () => {
+    mkdirSync(cacheDir, { recursive: true, mode: 0o700 });
+    chmodSync(cacheDir, 0o500);
+    afterEachCleanups.push(() => chmodSync(cacheDir, 0o700));
+    const output = await loadWithFailedDownload();
+    assertTempFallback(output);
+    expect(output.join('\n')).toContain('it is not writable');
+  });
+
+  it.skipIf(posixOnly)('testSymlinkedCacheDirIsNotUsed', async () => {
+    const target = path.join(tmpDir, 'elsewhere');
+    mkdirSync(target, { mode: 0o700 });
+    writeFileSync(path.join(target, 'ipinfo_lite.mmdb'), 'PLANTED');
+    mkdirSync(cacheHome);
+    symlinkSync(target, cacheDir);
+    await loadIpDb({ offline: true });
+    expect(ipInfoState.ipDbPath).toBe(BUNDLED_DB);
+    const output = await loadWithFailedDownload();
+    assertTempFallback(output);
+    expect(output.join('\n')).toContain('it is not a directory');
+    expect(ipInfoState.ipDbPath).toBe(BUNDLED_DB);
+    expect(readFileSync(path.join(target, 'ipinfo_lite.mmdb'), 'utf8')).toBe(
+      'PLANTED',
+    );
+  });
+
+  it.skipIf(posixOnly)(
+    'testHomelessCacheDirUsesTemporaryDirectory',
+    async () => {
+      // Without HOME and a passwd entry, Python's expanduser() returns
+      // "~/.cache/parsedmarc" unchanged; os.homedir() then throws, and the
+      // relative "~" is refused the same way. Nothing is created in the
+      // current directory (process.chdir() is unavailable in workers, so
+      // the relative path is checked against it instead).
+      setEnv('XDG_CACHE_HOME', undefined);
+      vi.spyOn(os, 'homedir').mockImplementation(() => {
+        throw new Error('no home directory');
+      });
+      const output = await loadWithFailedDownload();
+      const text = output.join('\n');
+      expect(text).toContain(
+        'Not using ~/.cache/tsdmarc for the IP database cache: it is not an absolute path',
+      );
+      expect(text).toContain('will be downloaded again on every run');
+      const chosen = ipDbCacheState.chosen;
+      expect(path.isAbsolute(chosen?.directory ?? '')).toBe(true);
+      expect(existsSync('~')).toBe(false);
+      expect(ipInfoState.ipDbPath).toBe(BUNDLED_DB);
+    },
+  );
+
+  it.skipIf(posixOnly)('testRelativeXdgCacheHomeIsIgnored', async () => {
+    const home = path.join(tmpDir, 'home');
+    setEnv('XDG_CACHE_HOME', 'relative/cache');
+    setEnv('HOME', home);
+    stubFetch(() => new Response(BUNDLED_BYTES));
+    await loadIpDb();
+    const expected = path.join(home, '.cache', 'tsdmarc', 'ipinfo_lite.mmdb');
+    expect(ipInfoState.ipDbPath).toBe(expected);
+    expect(lstatSync(expected).isFile()).toBe(true);
+    expect(existsSync('relative')).toBe(false);
+  });
+
+  it('testWindowsCacheLocation', () => {
+    const home = path.join(tmpDir, 'home');
+    setEnv('LOCALAPPDATA', '/lad');
+    setEnv('HOME', home);
+    setEnv('USERPROFILE', home);
+    const withVar = ipDbCacheDirCandidate('win32');
+    setEnv('LOCALAPPDATA', undefined);
+    const withoutVar = ipDbCacheDirCandidate('win32');
+    expect(withVar).toBe(path.win32.join('/lad', 'tsdmarc', 'cache'));
+    expect(withoutVar).toBe(
+      path.win32.join(os.homedir(), 'AppData', 'Local', 'tsdmarc', 'cache'),
+    );
   });
 
   it('offline uses the bundled copy without downloading', async () => {
@@ -726,52 +1056,18 @@ describe('TestLoadIpDb', () => {
     expect(ipInfoState.ipDbPath).toBe(BUNDLED_DB);
   });
 
-  it.skipIf(process.platform === 'win32')(
-    'creates a private cache directory and leaves no temp files',
-    async () => {
-      stubFetch(() => new Response(readFileSync(BUNDLED_DB)));
-      await loadIpDb({ url: 'https://example.com/db.mmdb' });
-      const cacheDir = path.join(cacheRoot, 'tsdmarc');
+  it('ipDbCacheDirProblem accepts a private directory and creates it 0700', async () => {
+    expect(await ipDbCacheDirProblem(cacheDir, { create: false })).toBe(
+      'it cannot be read (FileNotFoundError: No such file or directory)',
+    );
+    expect(await ipDbCacheDirProblem(cacheDir)).toBeNull();
+    if (!posixOnly) {
       expect(lstatSync(cacheDir).mode & 0o777).toBe(0o700);
-      expect(readdirSync(cacheDir)).toEqual(['ipinfo_lite.mmdb']);
-    },
-  );
-
-  it.skipIf(process.platform === 'win32')(
-    'tightens a cache directory open to other users',
-    async () => {
-      const cacheDir = path.join(cacheRoot, 'tsdmarc');
-      mkdirSync(cacheDir, { mode: 0o777 });
-      chmodSync(cacheDir, 0o777);
-      stubFetch(() => new Response(readFileSync(BUNDLED_DB)));
-      await loadIpDb({ url: 'https://example.com/db.mmdb' });
-      expect(lstatSync(cacheDir).mode & 0o777).toBe(0o700);
-    },
-  );
-
-  it.skipIf(process.platform === 'win32')(
-    'refuses a symlinked cache directory',
-    async () => {
-      const elsewhere = makeTempDir();
-      writeFileSync(path.join(elsewhere, 'ipinfo_lite.mmdb'), 'planted db');
-      symlinkSync(elsewhere, path.join(cacheRoot, 'tsdmarc'));
-      stubFetch(() => new Response(readFileSync(BUNDLED_DB)));
-      const capture = captureLogs(undefined, WARNING);
-      try {
-        await loadIpDb({ url: 'https://example.com/db.mmdb' });
-      } finally {
-        capture.restore();
-      }
-      expect(capture.output).toContain(
-        `WARNING:tsdmarc:Failed to save IP database: Cache path is not a directory: ${path.join(cacheRoot, 'tsdmarc')}`,
-      );
-      // Neither written through the link nor read from it.
-      expect(
-        readFileSync(path.join(elsewhere, 'ipinfo_lite.mmdb'), 'utf8'),
-      ).toBe('planted db');
-      expect(ipInfoState.ipDbPath).toBe(BUNDLED_DB);
-    },
-  );
+    }
+    expect(await ipDbCacheDirProblem('relative')).toBe(
+      'it is not an absolute path',
+    );
+  });
 });
 
 /** An aggregate report with one minimal record per source IP. */
@@ -822,195 +1118,329 @@ describe('source_ip validation', () => {
   });
 });
 
-describe('network lookups per report', () => {
-  const uniqueIps = (count: number): string[] =>
-    Array.from({ length: count }, (_, index) => `8.8.4.${index + 1}`);
-  const dnsOptions = {
-    nameservers: ['192.0.2.1'],
-    dnsTimeout: 0.05,
-    dnsRetries: 0,
-  };
+describe('TestReverseDNSBudget', () => {
+  // The per-report bounds on reverse DNS lookups (GHSA-rwfh-ww9c-jm9m).
+  // DNS is faked at the Resolver; the source IPs are in 8.8.8.0/24, which
+  // the bundled IP database maps to AS15169, so local-only enrichment is
+  // observable. The budget's clock is replaced by a fake one that only the
+  // fake DNS advances, where parsedmarc's tests sleep or patch
+  // time.monotonic.
+  const IPS = Array.from({ length: 50 }, (_, index) => `8.8.8.${index + 1}`);
+  let clock = 0;
+  const savedMonotonic = reverseDnsClock.monotonic;
 
-  function failDns(code: string): { calls: number } {
-    const counter = { calls: 0 };
-    dnsMock.handler = () => {
-      counter.calls += 1;
-      throw Object.assign(new Error(code), { code });
+  beforeEach(() => {
+    clock = 0;
+    reverseDnsClock.monotonic = () => clock;
+  });
+  afterEach(() => {
+    reverseDnsClock.monotonic = savedMonotonic;
+  });
+
+  /** Fake DNS: `answer(name)` after the clock moves `seconds`; names asked, in order. */
+  function fakeDns(
+    seconds: number,
+    answer: (name: string) => string[],
+  ): string[] {
+    const asked: string[] = [];
+    dnsMock.handler = (name: string) => {
+      asked.push(name);
+      clock += seconds;
+      return answer(name);
     };
-    return counter;
+    return asked;
   }
 
-  it('stops resolving after too many failed lookups, keeping every record', async () => {
-    const counter = failDns('ESERVFAIL');
-    const cache = newCache();
+  function fail(code: string): () => never {
+    return () => {
+      throw Object.assign(new Error(code), { code });
+    };
+  }
+
+  function config(
+    cache: IPAddressCache,
+    options: Partial<ParserOptions> = {},
+  ): ParserConfig {
+    return createParserConfig({
+      alwaysUseLocalFiles: true,
+      nameservers: ['192.0.2.254'],
+      ipAddressCache: cache,
+      ...options,
+    });
+  }
+
+  async function parse(
+    ips: readonly string[],
+    options: Partial<ParserOptions> & { cache?: IPAddressCache } = {},
+  ): Promise<{ report: AggregateReport; warnings: string[] }> {
+    const { cache = newCache(), ...rest } = options;
     const capture = captureLogs(undefined, WARNING);
-    let report: Awaited<ReturnType<typeof parseAggregateReportXml>>;
     try {
-      report = await parseAggregateReportXml(reportWith(uniqueIps(10)), {
-        config: createParserConfig({
-          ...dnsOptions,
-          ipAddressCache: cache,
-          maxFailedLookupsPerReport: 3,
-        }),
+      const report = await parseAggregateReportXml(reportWith(ips), {
+        config: config(cache, rest),
       });
+      return { report, warnings: capture.output };
     } finally {
       capture.restore();
     }
-    expect(counter.calls).toBe(3);
-    expect(report.records).toHaveLength(10);
-    expect(report.records[9]?.source.reverseDns).toBeNull();
-    expect(report.records[9]?.source.country).toBe('US');
-    expect(
-      capture.output.filter(line => line.includes('network lookups')),
-    ).toHaveLength(1);
-    // A later report must not inherit the unresolved result.
-    expect(cache.get('8.8.4.10')).toBeUndefined();
-  });
+  }
 
-  it('caps all lookups of a report', async () => {
-    const counter = failDns('ENOTFOUND');
-    const report = await parseAggregateReportXml(reportWith(uniqueIps(10)), {
-      config: createParserConfig({ ...dnsOptions, maxLookupsPerReport: 2 }),
+  const FALLBACK =
+    '; the remaining records are enriched from the local IP database and reverse DNS map only';
+
+  it('test_unanswered_lookups_stop_at_the_budget', async () => {
+    const asked = fakeDns(0.02, fail('ESERVFAIL'));
+    const cache = newCache();
+    const { report, warnings } = await parse(IPS, {
+      cache,
+      maxFailedLookupTimePerReport: 0.05,
     });
-    expect(counter.calls).toBe(2);
-    expect(report.records).toHaveLength(10);
+    const lookedUp = new Set(asked).size;
+    expect(lookedUp).toBe(3);
+    expect(report.records.map(r => r.source.ipAddress)).toEqual(IPS);
+    for (const record of report.records) {
+      expect(record.source.reverseDns).toBeNull();
+      expect(record.source.asn).toBe(15_169);
+      expect(record.source.country).toBe('US');
+    }
+    expect(warnings).toEqual([
+      `WARNING:tsdmarc:Reverse DNS lookups for this report failed or were slow for 0 seconds${FALLBACK}`,
+    ]);
+    // The IPs that were looked up went through the cache as before; the
+    // others were not cached.
+    for (const ip of IPS.slice(0, lookedUp)) {
+      expect(cache.has(ip)).toBe(true);
+    }
+    for (const ip of IPS.slice(lookedUp)) {
+      expect(cache.has(ip)).toBe(false);
+    }
   });
 
-  it('stops calling the IPinfo API past the cap', async () => {
-    failDns('ENOTFOUND');
+  it('test_repeated_ip_is_looked_up_once_per_report', async () => {
+    // 9.9.9.9 has no PTR here and its AS domain (quad9.net) is not in the
+    // reverse DNS map, so the weak ASN fallback is kept out of the cache.
+    const asked = fakeDns(0, fail('ENOTFOUND'));
+    const cache = newCache();
+    const { report } = await parse(Array(20).fill('9.9.9.9'), { cache });
+    expect(asked).toHaveLength(1);
+    expect(cache.has('9.9.9.9')).toBe(false);
+    expect(report.records).toHaveLength(20);
+    for (const record of report.records) {
+      expect(record.source.asn).toBe(19_281);
+      expect(record.source.name).toBe('Quad9');
+    }
+  });
+
+  it('test_records_without_a_budget_share_one (adapted: one budget passed to parseReportRecord)', async () => {
+    // parsedmarc's _parse_report_records() creates the shared budget when
+    // given none; here parseAggregateReportXml() does, and a caller of
+    // parseReportRecord() shares one by passing it.
+    const asked = fakeDns(0, fail('ENOTFOUND'));
+    const parserConfig = config(newCache());
+    const record = {
+      row: {
+        source_ip: '9.9.9.9',
+        count: '1',
+        policy_evaluated: { disposition: 'none', dkim: 'pass', spf: 'pass' },
+      },
+      identifiers: { header_from: 'example.com' },
+      auth_results: { spf: { domain: 'example.com', result: 'pass' } },
+    };
+    const budget = new ReverseDnsBudget(parserConfig);
+    const records = [];
+    for (let index = 0; index < 5; index += 1) {
+      // oxlint-disable-next-line no-await-in-loop -- one after the other
+      records.push(
+        await parseReportRecord(record, parserConfig, false, budget),
+      );
+    }
+    expect(asked).toHaveLength(1);
+    expect(records).toHaveLength(5);
+  });
+
+  it('test_slow_answered_lookups_are_charged', async () => {
+    const asked = fakeDns(SLOW_REVERSE_DNS_SECONDS, name => [
+      `host-${name.split('.')[0]}.attacker.example`,
+    ]);
+    const { report, warnings } = await parse(IPS, {
+      maxFailedLookupTimePerReport: 3,
+    });
+    expect(asked).toHaveLength(3);
+    const { records } = report;
+    expect(records.map(r => r.source.ipAddress)).toEqual(IPS);
+    for (const record of records.slice(0, asked.length)) {
+      expect(record.source.reverseDns?.endsWith('.attacker.example')).toBe(
+        true,
+      );
+    }
+    for (const record of records.slice(asked.length)) {
+      expect(record.source.reverseDns).toBeNull();
+      expect(record.source.asn).toBe(15_169);
+      expect(record.source.country).toBe('US');
+    }
+    expect(warnings).toEqual([
+      `WARNING:tsdmarc:Reverse DNS lookups for this report failed or were slow for 3 seconds${FALLBACK}`,
+    ]);
+  });
+
+  it('test_fast_answered_lookups_stop_at_the_total_budget', async () => {
+    const asked = fakeDns(SLOW_REVERSE_DNS_SECONDS - 0.01, name => [
+      `host-${name.split('.')[0]}.attacker.example`,
+    ]);
+    const { report, warnings } = await parse(IPS, {
+      maxLookupTimePerReport: 5,
+    });
+    expect(asked).toHaveLength(6);
+    const { records } = report;
+    expect(records.map(r => r.source.ipAddress)).toEqual(IPS);
+    for (const record of records.slice(0, 6)) {
+      expect(record.source.reverseDns?.endsWith('.attacker.example')).toBe(
+        true,
+      );
+    }
+    for (const record of records.slice(6)) {
+      expect(record.source.reverseDns).toBeNull();
+      expect(record.source.asn).toBe(15_169);
+    }
+    expect(warnings).toEqual([
+      `WARNING:tsdmarc:Reverse DNS lookups for this report took more than 5 seconds${FALLBACK}`,
+    ]);
+  });
+
+  it('test_answered_lookups_are_not_charged', async () => {
+    const asked = fakeDns(0.002, name => [
+      `host-${name.split('.')[0]}.google.com`,
+    ]);
+    const { report, warnings } = await parse(IPS, {
+      maxFailedLookupTimePerReport: 0.05,
+    });
+    expect(asked).toHaveLength(50);
+    expect(warnings).toEqual([]);
+    report.records.forEach((record, index) => {
+      expect(record.source.reverseDns).toBe(`host-${index + 1}.google.com`);
+      expect(record.source.baseDomain).toBe('google.com');
+    });
+  });
+
+  it('the defaults are parsedmarc constants', () => {
+    const budget = new ReverseDnsBudget(createParserConfig());
+    expect(budget.secondsLeft).toBe(MAX_FAILED_REVERSE_DNS_SECONDS_PER_REPORT);
+    expect(budget.totalSecondsLeft).toBe(MAX_REVERSE_DNS_SECONDS_PER_REPORT);
+    expect(budget.lookupsLeft).toBe(100_000);
+    expect(budget.exhausted).toBe(false);
+  });
+
+  it('the failed-or-slow budget is checked first (warning once)', async () => {
+    fakeDns(2, fail('ENOTFOUND'));
+    const { warnings } = await parse(IPS.slice(0, 5), {
+      maxFailedLookupTimePerReport: 2,
+      maxLookupTimePerReport: 2,
+    });
+    expect(warnings).toEqual([
+      `WARNING:tsdmarc:Reverse DNS lookups for this report failed or were slow for 2 seconds${FALLBACK}`,
+    ]);
+  });
+
+  it('caps the online lookups of a report (maxLookupsPerReport, not in parsedmarc)', async () => {
+    const asked = fakeDns(0, fail('ENOTFOUND'));
+    const { report, warnings } = await parse(IPS.slice(0, 10), {
+      maxLookupsPerReport: 2,
+    });
+    expect(asked).toHaveLength(2);
+    expect(report.records).toHaveLength(10);
+    expect(report.records[9]?.source.asn).toBe(15_169);
+    expect(warnings).toEqual([
+      `WARNING:tsdmarc:Reverse DNS lookups for this report reached 2 source IPs${FALLBACK}`,
+    ]);
+  });
+
+  it('offline lookups are neither charged nor counted', async () => {
+    const asked = fakeDns(5, fail('ENOTFOUND'));
+    const cache = newCache();
+    const { report, warnings } = await parse(IPS, {
+      cache,
+      offline: true,
+      maxLookupsPerReport: 1,
+      maxFailedLookupTimePerReport: 0.001,
+    });
+    expect(asked).toEqual([]);
+    expect(warnings).toEqual([]);
+    expect(report.records).toHaveLength(50);
+    // Offline results still go through the cache.
+    expect(cache.has('8.8.8.50')).toBe(true);
+  });
+
+  it('after exhaustion the cache is neither read nor written, and the IPinfo API is still asked', async () => {
+    fakeDns(1, fail('ESERVFAIL'));
+    const cache = newCache();
+    const cached = {
+      ipAddress: '8.8.8.3',
+      reverseDns: 'cached.example',
+      country: 'XX',
+      baseDomain: 'cached.example',
+      name: 'Cached',
+      type: null,
+      asn: null,
+      asName: null,
+      asDomain: null,
+    };
+    cache.set('8.8.8.3', cached);
     await configureIpinfoApi('fake-token', { probe: false });
     const fetchMock = stubFetch(() => jsonResponse(500));
+    let report: AggregateReport;
     try {
-      await parseAggregateReportXml(reportWith(uniqueIps(5)), {
-        config: createParserConfig({ ...dnsOptions, maxLookupsPerReport: 2 }),
-      });
+      ({ report } = await parse(IPS.slice(0, 5), {
+        cache,
+        maxFailedLookupTimePerReport: 1,
+      }));
     } finally {
       await configureIpinfoApi(null);
     }
+    expect(report.records[2]?.source.reverseDns).toBeNull();
+    expect(report.records[2]?.source.country).toBe('US');
+    expect(cache.get('8.8.8.3')).toEqual(cached);
+    expect(cache.has('8.8.8.5')).toBe(false);
     const apiCalls = fetchMock.mock.calls.filter(([url]) =>
       String(url).startsWith('https://api.ipinfo.io/'),
     );
-    expect(apiCalls).toHaveLength(2);
-  });
-
-  it('an address with no PTR is an answer, not a failure', async () => {
-    const counter = failDns('ENOTFOUND');
-    await parseAggregateReportXml(reportWith(uniqueIps(10)), {
-      config: createParserConfig({
-        ...dnsOptions,
-        maxFailedLookupsPerReport: 1,
-      }),
-    });
-    expect(counter.calls).toBe(10);
+    expect(apiCalls).toHaveLength(5);
   });
 
   it('each report starts with a full budget', async () => {
-    const counter = failDns('ESERVFAIL');
-    const options = {
-      config: createParserConfig({
-        ...dnsOptions,
-        maxFailedLookupsPerReport: 2,
-      }),
-    };
-    await parseAggregateReportXml(reportWith(uniqueIps(5)), options);
-    await parseAggregateReportXml(reportWith(uniqueIps(5)), options);
-    expect(counter.calls).toBe(4);
-  });
-
-  it('0 disables the limits, and the defaults let a large report through', async () => {
-    const counter = failDns('ESERVFAIL');
-    const unlimited = await parseAggregateReportXml(reportWith(uniqueIps(20)), {
-      config: createParserConfig({
-        ...dnsOptions,
-        maxFailedLookupsPerReport: 0,
-        maxLookupsPerReport: 0,
-      }),
+    const asked = fakeDns(1, fail('ESERVFAIL'));
+    const parserConfig = config(newCache(), {
+      maxFailedLookupTimePerReport: 2,
     });
-    expect(counter.calls).toBe(20);
-    expect(unlimited.records).toHaveLength(20);
-
-    const ok = failDns('ENOTFOUND');
-    const ips = Array.from(
-      { length: 3000 },
-      (_, index) => `2001:db8::${index.toString(16)}`,
-    );
-    const large = await parseAggregateReportXml(reportWith(ips), {
-      config: createParserConfig(dnsOptions),
+    await parseAggregateReportXml(reportWith(IPS.slice(0, 5)), {
+      config: parserConfig,
     });
-    expect(ok.calls).toBe(3000);
-    expect(large.records).toHaveLength(3000);
-  });
-});
-
-describe('lookup time per report (not in parsedmarc)', () => {
-  const uniqueIps = (count: number): string[] =>
-    Array.from({ length: count }, (_, index) => `8.8.4.${index + 1}`);
-  const dnsOptions = {
-    nameservers: ['192.0.2.1'],
-    dnsTimeout: 2,
-    dnsRetries: 0,
-  };
-
-  /** NXDOMAIN after `delayMs`: an answer, so not a failure, but slow. */
-  function slowNxdomain(delayMs: number): { calls: number } {
-    const counter = { calls: 0 };
-    dnsMock.handler = async () => {
-      counter.calls += 1;
-      await new Promise(resolve => {
-        setTimeout(resolve, delayMs);
-      });
-      throw Object.assign(new Error('ENOTFOUND'), { code: 'ENOTFOUND' });
-    };
-    return counter;
-  }
-
-  it('stops resolving once the report used its time, keeping every record', async () => {
-    const counter = slowNxdomain(20);
-    const capture = captureLogs(undefined, WARNING);
-    let report: Awaited<ReturnType<typeof parseAggregateReportXml>>;
-    try {
-      report = await parseAggregateReportXml(reportWith(uniqueIps(100)), {
-        config: createParserConfig({
-          ...dnsOptions,
-          maxLookupTimePerReport: 0.2,
-        }),
-      });
-    } finally {
-      capture.restore();
-    }
-    expect(counter.calls).toBeGreaterThan(0);
-    expect(counter.calls).toBeLessThan(30);
-    expect(report.records).toHaveLength(100);
-    expect(report.records[99]?.source.country).toBe('US');
-    expect(
-      capture.output.filter(line => line.includes('network lookups')),
-    ).toHaveLength(1);
-  });
-
-  it('is off with 0', async () => {
-    const counter = slowNxdomain(1);
-    await parseAggregateReportXml(reportWith(uniqueIps(20)), {
-      config: createParserConfig({ ...dnsOptions, maxLookupTimePerReport: 0 }),
+    await parseAggregateReportXml(reportWith(IPS.slice(10, 15)), {
+      config: parserConfig,
     });
-    expect(counter.calls).toBe(20);
+    expect(asked).toHaveLength(4);
   });
 
-  it('looks up an address the cache does not keep once per report', async () => {
-    // Google's ASN domain isn't in this map, so a failed PTR lookup is a
-    // weak attribution the shared cache doesn't keep.
-    const counter = slowNxdomain(0);
-    const reverseDnsMap = new Map([
-      ['example.invalid', { name: 'Example', type: 'Test' }],
-    ]);
-    const config = createParserConfig({ ...dnsOptions, reverseDnsMap });
-    const ips = Array.from({ length: 50 }, () => '8.8.4.4');
-    const report = await parseAggregateReportXml(reportWith(ips), { config });
-    expect(counter.calls).toBe(1);
+  it('0 disables each limit; maxFailedLookupsPerReport is no longer used', async () => {
+    const asked = fakeDns(10, fail('ESERVFAIL'));
+    const { report, warnings } = await parse(IPS, {
+      maxFailedLookupTimePerReport: 0,
+      maxLookupTimePerReport: 0,
+      maxLookupsPerReport: 0,
+      maxFailedLookupsPerReport: 1,
+    });
+    expect(asked).toHaveLength(50);
     expect(report.records).toHaveLength(50);
-    expect(new Set(report.records.map(r => r.source.name)).size).toBe(1);
-    // The next report looks it up again.
-    await parseAggregateReportXml(reportWith(ips.slice(0, 2)), { config });
-    expect(counter.calls).toBe(2);
+    expect(warnings).toEqual([]);
+  });
+
+  it('a source IP is memoized by its lowercase form', async () => {
+    const asked = fakeDns(0, fail('ENOTFOUND'));
+    const { report } = await parse(['2001:DB8::1', '2001:db8::1']);
+    expect(asked).toHaveLength(1);
+    expect(report.records.map(r => r.source.ipAddress)).toEqual([
+      '2001:db8::1',
+      '2001:db8::1',
+    ]);
   });
 });
 
@@ -1048,8 +1478,8 @@ describe('unusable enrichment sources', () => {
     expect(readFileSync(cachedPath).equals(readFileSync(BUNDLED_DB))).toBe(
       true,
     );
-    expect(capture.output.join('\n')).toContain(
-      'Failed to save IP database: Downloaded file is not a valid MMDB database',
+    expect(capture.output).toContain(
+      'WARNING:tsdmarc:Downloaded IP database is not a valid MMDB file',
     );
   });
 

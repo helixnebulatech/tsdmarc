@@ -1,8 +1,6 @@
 // Port of parsedmarc/loganalytics.py: push reports to Azure Log Analytics
 // via Data Collection Rules (DCR).
 
-import { Buffer } from 'node:buffer';
-
 import { ClientSecretCredential } from '@azure/identity';
 import {
   isAggregateLogsUploadError,
@@ -12,6 +10,7 @@ import {
   type AggregateReport,
   type FailureReport,
   logger,
+  pyJsonDumps,
   pyStr,
   rawJsonIntegers,
   sanitizeForLog,
@@ -117,39 +116,56 @@ const requestTimeoutPolicy: AdditionalPolicy = {
 };
 
 /**
- * The Logs Ingestion API's limit on one request. The SDK packs reports into
- * chunks of this size, but sends a larger report alone and it is rejected.
+ * The Logs Ingestion API rejects a call larger than 1 MB, compressed or not
+ * ("Maximum size of API call: 1 MB", Logs Ingestion API section of
+ * https://learn.microsoft.com/en-us/azure/azure-monitor/fundamentals/service-limits).
+ * `LogsIngestionClient.upload()` packs whole reports into chunks of up to
+ * 1 MiB of JSON and never splits a report, so a report larger than that is
+ * sent as a call of its own and rejected. The documented decimal limit is
+ * used here because it is the smaller of the two.
  */
-const MAX_REPORT_BYTES = 1_000_000;
+export const MAX_UPLOAD_ITEM_BYTES = 1_000_000;
 
-/** The report's ID, for the warning about a report that was left out. */
-function reportLabel(report: Record<string, unknown>): string {
-  const metadata = report.report_metadata as
-    | Record<string, unknown>
-    | null
-    | undefined;
-  const id = metadata?.report_id ?? report.report_id ?? report.arrival_date_utc;
-  return sanitizeForLog(pyStr(id));
+/** Python's `sanitize_for_log(str(value))`. */
+function logText(value: unknown): string {
+  return sanitizeForLog(pyStr(value ?? null));
 }
 
 /**
- * Deviation: leaves out the reports the service would reject, with a warning
- * (parsedmarc fails, so one sender's report keeps the batch unsaved).
+ * Names a parsed report (snake_case keys of an aggregate, SMTP TLS or failure
+ * report) for a log line: its sender and ID, or the arrival date of a failure
+ * report, with non-printable characters escaped. Port of
+ * `_describe_report()`.
  */
-function reportsWithinLimit(
-  reports: Record<string, unknown>[],
-): Record<string, unknown>[] {
-  return reports.filter(report => {
-    const size = Buffer.byteLength(JSON.stringify(report));
-    if (size <= MAX_REPORT_BYTES) {
-      return true;
-    }
-    logger.warning(
-      `Report ${reportLabel(report)} not sent to Log Analytics: ${size} bytes exceeds the ${MAX_REPORT_BYTES}-byte limit`,
-    );
-    return false;
-  });
+function describeReport(report: Record<string, unknown>): string {
+  if (Object.hasOwn(report, 'report_metadata')) {
+    const metadata = (report.report_metadata || {}) as Record<string, unknown>;
+    return `org_name ${logText(metadata.org_name)}, report_id ${logText(metadata.report_id)}`;
+  }
+  if (Object.hasOwn(report, 'organization_name')) {
+    return `organization_name ${logText(report.organization_name)}, report_id ${logText(report.report_id)}`;
+  }
+  return `reported_domain ${logText(report.reported_domain)}, arrival_date_utc ${logText(report.arrival_date_utc)}`;
 }
+
+/**
+ * The size `LogsIngestionClient.upload()` measures a report at in Python
+ * (`len(json.dumps(report).encode("utf-8"))`: ASCII-only text with `", "`
+ * and `": "` separators, so its length is its size in bytes).
+ */
+function pythonJsonSize(report: Record<string, unknown>): number {
+  return pyJsonDumps(report).length;
+}
+
+/** The names of azure-core's and azure-identity's errors (Python `AzureError`). */
+const AZURE_ERROR_NAMES: ReadonlySet<string> = new Set([
+  'AbortError',
+  'AggregateAuthenticationError',
+  'AuthenticationError',
+  'AuthenticationRequiredError',
+  'CredentialUnavailableError',
+  'RestError',
+]);
 
 function causeMessage(error: unknown): string {
   // The SDK collects every failed batch; Python raises the first error.
@@ -162,10 +178,15 @@ function causeMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
-function isUploadError(error: unknown): boolean {
+/**
+ * Whether `error` is an `AzureError` in Python's terms. `upload()` collects
+ * every failure of a chunk (HTTP status, connection, token request) into an
+ * `AggregateLogsUploadError`.
+ */
+function isAzureError(error: unknown): boolean {
   return (
     isAggregateLogsUploadError(error) ||
-    (error instanceof Error && error.name === 'RestError')
+    (error instanceof Error && AZURE_ERROR_NAMES.has(error.name))
   );
 }
 
@@ -195,39 +216,63 @@ export class LogAnalyticsClient {
   /**
    * Publishes the given reports (already in snake_case) to a Data
    * Collection Rule stream.
+   *
+   * A report whose JSON is larger than {@link MAX_UPLOAD_ITEM_BYTES} would be
+   * sent as an API call of its own and rejected by the service, so it is left
+   * out with a warning and the other reports are uploaded.
+   *
+   * @returns The number of reports uploaded (0 when every report was left
+   *   out, and then nothing is sent).
+   * @throws {LogAnalyticsException} When the upload fails.
    */
   async publishJson(
     results: Record<string, unknown>[],
     logsClient: LogsUploader,
     dcrStream: string,
-  ): Promise<void> {
-    // The SDK serializes with JSON.stringify(), which throws on the
-    // bigints of counts beyond 2^53; Python's json sends them exactly.
-    const reports = reportsWithinLimit(
-      rawJsonIntegers(results) as Record<string, unknown>[],
-    );
+  ): Promise<number> {
+    const reports: Record<string, unknown>[] = [];
+    for (const report of results) {
+      // Measured as Python's LogsIngestionClient.upload() measures it when it
+      // splits the reports into chunks (json.dumps with its defaults)
+      const size = pythonJsonSize(report);
+      if (size > MAX_UPLOAD_ITEM_BYTES) {
+        logger.warning(
+          `Not publishing a report of ${size} bytes to the ${dcrStream} stream: larger than the 1,000,000-byte limit of one Logs Ingestion API call (${describeReport(report)})`,
+        );
+        continue;
+      }
+      reports.push(report);
+    }
     if (reports.length === 0) {
-      return;
+      return 0;
     }
     try {
-      await logsClient.upload(this.conf.dcrImmutableId, dcrStream, reports);
+      // The SDK serializes with JSON.stringify(), which throws on the
+      // bigints of counts beyond 2^53; Python's json sends them exactly.
+      await logsClient.upload(
+        this.conf.dcrImmutableId,
+        dcrStream,
+        rawJsonIntegers(reports) as Record<string, unknown>[],
+      );
     } catch (error) {
-      if (isUploadError(error)) {
+      if (isAzureError(error)) {
         throw new LogAnalyticsException(
           `Upload failed: ${causeMessage(error)}`,
-          {
-            cause: error,
-          },
+          { cause: error },
         );
       }
       throw error;
     }
+    return reports.length;
   }
 
   /**
    * Publishes DMARC and/or SMTP TLS reports to Log Analytics via Data
    * Collection Rules (DCR). A report type is skipped when its stream is not
-   * configured or its `save*` flag is false.
+   * configured or its `save*` flag is false. Every stream is tried even when
+   * another fails; the failures are then raised together in one
+   * {@link LogAnalyticsException} (`aggregate reports: …; SMTP TLS reports:
+   * …`). Errors other than `LogAnalyticsException` are raised at once.
    * See https://learn.microsoft.com/en-us/azure/azure-monitor/logs/logs-ingestion-api-overview
    */
   async publishResults(
@@ -266,9 +311,7 @@ export class LogAnalyticsClient {
         save: saveSmtpTls,
       },
     ];
-    // Deviation: a failed stream doesn't stop the others (parsedmarc stops at
-    // the first), so one rejected report type can't hold the other two back.
-    const errors: unknown[] = [];
+    const errors: string[] = [];
     for (const { label, reports, stream, save } of streams) {
       if (reports.length === 0 || !stream || !save) {
         continue;
@@ -276,29 +319,24 @@ export class LogAnalyticsClient {
       logger.info(`Publishing ${label} reports.`);
       try {
         // oxlint-disable-next-line no-await-in-loop -- streams go in order
-        await this.publishJson(
+        const published = await this.publishJson(
           toSnakeCaseKeys(reports) as Record<string, unknown>[],
           logsClient,
           stream,
         );
-        logger.info(`Successfully pushed ${label} reports.`);
+        // Oversize reports were already warned about one by one
+        if (published) {
+          logger.info(`Successfully pushed ${label} reports.`);
+        }
       } catch (error) {
-        errors.push(error);
+        if (!(error instanceof LogAnalyticsException)) {
+          throw error;
+        }
+        errors.push(`${label} reports: ${error.message}`);
       }
     }
-    const [first, ...others] = errors;
-    if (first !== undefined) {
-      if (others.length === 0) {
-        throw first;
-      }
-      throw new LogAnalyticsException(
-        errors
-          .map(error =>
-            error instanceof Error ? error.message : String(error),
-          )
-          .join('; '),
-        { cause: first },
-      );
+    if (errors.length > 0) {
+      throw new LogAnalyticsException(errors.join('; '));
     }
   }
 }

@@ -4,8 +4,6 @@
 
 import { readFileSync } from 'node:fs';
 
-import { INDEX_MAPPINGS } from '@tsdmarc/search-common/documents';
-import { dataStreamMapping } from '@tsdmarc/search-common/dsl';
 import { toCamelCaseKeys } from 'tsdmarc';
 
 import type { ApiCall, FakeCluster } from './fake-client';
@@ -194,14 +192,8 @@ type TemplateBody = Record<string, unknown> & {
   template?: Record<string, unknown>;
 };
 
-/**
- * The index template tsdmarc puts: its own name in the description, and the
- * save functions' mappings when they put it.
- */
-function tsdmarcTemplate(
-  request: RecordedRequest,
-  mappings?: Parameters<typeof dataStreamMapping>[0],
-): RecordedRequest {
+/** The index template tsdmarc puts: its own name in the description. */
+function tsdmarcTemplate(request: RecordedRequest): RecordedRequest {
   const template = request.body as TemplateBody;
   const description = template._meta?.description ?? '';
   return {
@@ -209,14 +201,6 @@ function tsdmarcTemplate(
     body: {
       ...template,
       _meta: { description: description.replace('parsedmarc', 'tsdmarc') },
-      ...(mappings === undefined
-        ? {}
-        : {
-            template: {
-              ...template.template,
-              mappings: dataStreamMapping(mappings),
-            },
-          }),
     },
   };
 }
@@ -265,8 +249,7 @@ function searchPath(path: string): string {
 /**
  * parsedmarc's recorded requests with tsdmarc's deviations applied (see
  * "Differences from parsedmarc"): duplicate searches stop at the suffix (`-*`)
- * and name the data stream, the save functions create indexes and data
- * stream templates with date mappings, the templates name tsdmarc, and the
+ * and name the data stream, the templates name tsdmarc, and the
  * legacy migration verifies the copy before deleting the original.
  */
 export function withDeviations(
@@ -289,14 +272,9 @@ export function withDeviations(
     ];
     return [...requests.slice(0, -1), ...copied, ...requests.slice(-1)];
   }
-  const mappings =
-    INDEX_MAPPINGS[item.kind === 'smtp_tls' ? 'smtpTls' : item.kind];
   return recheckStreams(item, requests).map(request => {
     if (request.path.startsWith('/_index_template/')) {
-      return tsdmarcTemplate(request, mappings);
-    }
-    if (request.method === 'PUT' && !request.path.startsWith('/_')) {
-      return { ...request, body: { ...(request.body as object), mappings } };
+      return tsdmarcTemplate(request);
     }
     if (request.path.endsWith('/_search')) {
       return {

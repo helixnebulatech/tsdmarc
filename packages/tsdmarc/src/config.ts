@@ -15,7 +15,16 @@
 //   worker thread. Cache contents never cross: the worker binds its own
 //   module-default caches (Python's `__getstate__` / `__setstate__`).
 
-import { DEFAULT_DNS_MAX_RETRIES, DEFAULT_DNS_TIMEOUT } from './constants';
+import {
+  DEFAULT_DNS_MAX_RETRIES,
+  DEFAULT_DNS_TIMEOUT,
+  MAX_FAILED_REVERSE_DNS_SECONDS_PER_REPORT,
+  MAX_NORMALIZED_RECORDS,
+  MAX_REVERSE_DNS_SECONDS_PER_REPORT,
+  MAX_XML_DEPTH,
+  MAX_XML_NODES,
+  MAX_XML_TAG_LENGTH,
+} from './constants';
 import type { IPAddressInfo, ReverseDNSMap } from './types';
 
 export interface ExpiringDictOptions {
@@ -120,7 +129,11 @@ export function newIpAddressCache(): IPAddressCache {
   return new ExpiringDict({ maxLen: 10_000, maxAgeSeconds: 14_400 });
 }
 
-/** Seen aggregate report ID cache: 100,000 entries, 1 hour expiry. */
+/**
+ * Seen aggregate report ID cache: 100,000 entries, 1 hour expiry
+ * (parsedmarc's `SeenReportCache`). Expired entries are removed whenever an
+ * entry is added, and `maxLen` is a hard ceiling.
+ */
 export function newSeenAggregateReportIds(): SeenAggregateReportIds {
   return new ExpiringDict({ maxLen: 100_000, maxAgeSeconds: 3600 });
 }
@@ -167,76 +180,128 @@ export interface ParserOptions {
    */
   maxEmailSize: number;
   /**
-   * Most MIME parts accepted in an email; `0` disables the check. Lines
-   * starting with `--` (an upper bound on boundary parts) are counted before
-   * parsing, and the parser counts every message it creates, so parts that
-   * need no boundary line count too. Not in parsedmarc. Default: 10,000.
+   * Most parts accepted in an email: the message itself, MIME parts,
+   * `message/*` bodies and each block of a `message/delivery-status` body
+   * (mailsuite's `check_message_limits()` `max_parts`); `0` disables the
+   * check. Over it, parsing an email fails with `MessageLimitExceeded`
+   * (`Message exceeds max_parts (10000)`). Default: 10,000.
    */
   maxMimeParts: number;
   /**
-   * Most header lines accepted in an email, over all its parts (folded
-   * lines included); `0` disables the check. Not in parsedmarc.
+   * Most header lines accepted in an email, over all its parts, folded
+   * lines and lines kept only as defects included, counted per header
+   * block (mailsuite's `max_header_lines`); `0` disables the check.
    * Default: 100,000.
    */
   maxHeaderLines: number;
   /**
-   * Most text, in characters, that re-serializing the parts of one email
-   * may produce; text with a character outside Latin-1 counts each of its
-   * characters twice, as it takes twice the memory. Every part is counted
-   * once per level it is flattened at, so this bounds size × nesting
-   * depth, which `maxEmailSize` does not; `0` disables the check. Not in
-   * parsedmarc. Default: 512 MiB.
+   * Deepest nesting of parts accepted in an email, the message itself being
+   * 1 (mailsuite's `max_depth`); `0` disables the check. Default: 100.
+   */
+  maxPartDepth: number;
+  /**
+   * Most tests of a line against an open multipart boundary or
+   * delivery-status block end while parsing an email (mailsuite's
+   * `max_boundary_tests`): Python's parser tests every line against each one
+   * open, so its time grows with lines times nesting; `0` disables the
+   * check. Default: 20,000,000.
+   */
+  maxBoundaryTests: number;
+  /**
+   * Longest header field accepted in an email, in characters (code points)
+   * of its name, colon and raw value, folded lines included (mailsuite's
+   * `max_header_field_length`); `0` disables the check. Default: 65,536.
+   */
+  maxHeaderFieldLength: number;
+  /**
+   * Most characters in the values of the `From`, `Reply-To`, `To`, `Cc`,
+   * `Bcc`, `Delivered-To` and `Sender` headers of an email, counted in every
+   * part (mailsuite's `max_address_header_chars`); `0` disables the check.
+   * Default: 262,144.
+   */
+  maxAddressHeaderChars: number;
+  /**
+   * Most text, in characters, that `parseReportEmail()` may re-serialize
+   * from an email's parts (a failure report's feedback part and sample);
+   * text with a character outside Latin-1 counts each of its characters
+   * twice, as it takes twice the memory; `0` disables the check. mail-parser
+   * bounds its own copies of nested attachments (its serialization budget).
+   * Not in parsedmarc. Default: 512 MiB.
    */
   maxExpandedEmailSize: number;
   /**
-   * Most source IPs of one aggregate report looked up over the network
-   * (reverse DNS, IPinfo API); `0` disables the check. Later IPs get no
-   * reverse DNS and only the IP database. Cached IPs don't count. Not in
+   * Most source IPs of one aggregate report looked up online (reverse DNS
+   * and the rest of the enrichment); `0` disables the check. Later IPs are
+   * enriched as past {@link ParserOptions.maxLookupTimePerReport}. An IP
+   * repeated in the report, and `offline` lookups, don't count. Not in
    * parsedmarc. Default: 100,000.
    */
   maxLookupsPerReport: number;
   /**
-   * Most reverse DNS lookups of one aggregate report that may time out or
-   * fail (an address with no PTR is an answer, not a failure); `0`
-   * disables the check. Later IPs are handled as in
-   * {@link ParserOptions.maxLookupsPerReport}. A failed lookup can take
-   * seconds, and the report's sender can choose addresses that fail. Not
-   * in parsedmarc. Default: 256.
+   * No longer used: reverse DNS failures are now bounded by the time they
+   * take ({@link ParserOptions.maxFailedLookupTimePerReport}), as in
+   * parsedmarc. Still accepted so existing configurations keep working.
+   *
+   * @deprecated Use {@link ParserOptions.maxFailedLookupTimePerReport}.
    */
   maxFailedLookupsPerReport: number;
   /**
-   * Seconds of network lookups (reverse DNS, IPinfo API) one aggregate
-   * report may use in total; `0` disables the check. Later IPs are handled
-   * as in {@link ParserOptions.maxLookupsPerReport}. An answer that is not a
-   * failure can still be slow, and a sender can make every record cost one.
-   * Not in parsedmarc. Default: 600.
+   * Seconds of reverse DNS lookups one aggregate report may spend in
+   * lookups that return no PTR or take at least `SLOW_REVERSE_DNS_SECONDS`
+   * (1 s) (parsedmarc's `MAX_FAILED_REVERSE_DNS_SECONDS_PER_REPORT`); `0`
+   * disables the check. The time of each online enrichment (reverse DNS,
+   * reverse DNS map and PSL downloads, IPinfo API) is charged once it
+   * returns. Past it, one warning is logged and the report's remaining IPs
+   * are enriched from the local IP database and reverse DNS map only,
+   * without the IP address cache (the IPinfo API is still asked).
+   * Default: 120.
+   */
+  maxFailedLookupTimePerReport: number;
+  /**
+   * Seconds of reverse DNS lookups of any kind one aggregate report may
+   * spend (parsedmarc's `MAX_REVERSE_DNS_SECONDS_PER_REPORT`); `0` disables
+   * the check. Past it, the report's remaining IPs are enriched as past
+   * {@link ParserOptions.maxFailedLookupTimePerReport}. Default: 600.
    */
   maxLookupTimePerReport: number;
   /**
-   * Most records an aggregate report may have once its timespan is
-   * normalized into daily buckets; `0` disables the check. Sender-chosen
-   * dates and counts turn one `<record>` into one record per day, for up to
-   * 2.9 million days. A record with few messages only takes as many days as
-   * it has messages. Larger reports raise `InvalidAggregateReport`. Not in
-   * parsedmarc. Default: 250,000.
+   * Most records per-day normalization may produce from one aggregate
+   * report: its `<record>` elements times the days its range touches
+   * (parsedmarc's `MAX_NORMALIZED_RECORDS`). tsdmarc also weighs each record
+   * by its size, so a record that repeats as much output as several weighs
+   * as several (not in parsedmarc). A report over it keeps its records
+   * whole, over its own range (`timespan_requires_normalization` false), with
+   * a warning; `0` disables the check. Default: 250,000.
    */
   maxNormalizedRecords: number;
   /**
-   * Deepest element nesting accepted in an aggregate report's XML; `0`
-   * disables the check. Deeper reports raise `InvalidAggregateReport`. Not
-   * in parsedmarc. Default: 100,000.
+   * Deepest element nesting accepted in an aggregate report's XML
+   * (parsedmarc's `MAX_XML_DEPTH`); `0` disables the check. Deeper reports
+   * raise `InvalidAggregateReport`. Default: 100.
    */
   maxXmlDepth: number;
   /**
-   * Most elements and attributes accepted in an aggregate report's XML; `0`
-   * disables the check. Larger reports raise `InvalidAggregateReport`. Not
-   * in parsedmarc. Default: 5,000,000.
+   * Most elements and attributes accepted in an aggregate report's XML
+   * (parsedmarc's `MAX_XML_NODES`), also checked before parsing as the
+   * number of `=` characters and while recovering malformed XML; `0`
+   * disables the check. Larger reports raise `InvalidAggregateReport`.
+   * Default: 1,000,000.
    */
   maxXmlNodes: number;
   /**
+   * Longest text between a `<` and the next `>` in an aggregate report's
+   * XML, in characters (parsedmarc's `MAX_XML_TAG_LENGTH`); `0` disables the
+   * check. A longer one raises `InvalidAggregateReport` before parsing.
+   * Default: 65,536.
+   */
+  maxXmlTagLength: number;
+  /**
    * Largest SMTP TLS report accepted, in bytes of JSON (UTF-16 code units
-   * for text input); `0` disables the check. Larger reports raise
-   * `InvalidSMTPTLSReport`. Not in parsedmarc. Default: 10 MiB.
+   * for text input), on top of the 32 MiB cap every report has
+   * (`MAX_DECOMPRESSED_REPORT_SIZE`); `0` (the default) adds no limit.
+   *
+   * @deprecated parsedmarc 11.3.0 caps SMTP TLS reports at 32 MiB itself,
+   * which tsdmarc now applies; this stricter limit only applies when set.
    */
   maxSmtpTlsReportSize: number;
   /**
@@ -264,37 +329,70 @@ export const DEFAULT_MAX_EMAIL_SIZE: number = 50 * 1024 * 1024;
 export const DEFAULT_MAX_MIME_PARTS = 10_000;
 /** Default {@link ParserOptions.maxHeaderLines}. */
 export const DEFAULT_MAX_HEADER_LINES = 100_000;
+/** Default {@link ParserOptions.maxPartDepth}. */
+export const DEFAULT_MAX_PART_DEPTH = 100;
+/** Default {@link ParserOptions.maxBoundaryTests}. */
+export const DEFAULT_MAX_BOUNDARY_TESTS = 20_000_000;
+/** Default {@link ParserOptions.maxHeaderFieldLength}. */
+export const DEFAULT_MAX_HEADER_FIELD_LENGTH = 65_536;
+/** Default {@link ParserOptions.maxAddressHeaderChars}. */
+export const DEFAULT_MAX_ADDRESS_HEADER_CHARS = 262_144;
 /** Default {@link ParserOptions.maxExpandedEmailSize}: 512 MiB. */
 export const DEFAULT_MAX_EXPANDED_EMAIL_SIZE: number = 512 * 1024 * 1024;
 /** Default {@link ParserOptions.maxNormalizedRecords}. */
-export const DEFAULT_MAX_NORMALIZED_RECORDS = 250_000;
+export const DEFAULT_MAX_NORMALIZED_RECORDS: number = MAX_NORMALIZED_RECORDS;
 /** Default {@link ParserOptions.maxXmlDepth}. */
-export const DEFAULT_MAX_XML_DEPTH = 100_000;
+export const DEFAULT_MAX_XML_DEPTH: number = MAX_XML_DEPTH;
 /** Default {@link ParserOptions.maxXmlNodes}. */
-export const DEFAULT_MAX_XML_NODES = 5_000_000;
-/** Default {@link ParserOptions.maxSmtpTlsReportSize}: 10 MiB. */
-export const DEFAULT_MAX_SMTP_TLS_REPORT_SIZE: number = 10 * 1024 * 1024;
+export const DEFAULT_MAX_XML_NODES: number = MAX_XML_NODES;
+/** Default {@link ParserOptions.maxXmlTagLength}. */
+export const DEFAULT_MAX_XML_TAG_LENGTH: number = MAX_XML_TAG_LENGTH;
+/**
+ * Default {@link ParserOptions.maxSmtpTlsReportSize}: no limit beyond the
+ * 32 MiB report cap.
+ *
+ * @deprecated See {@link ParserOptions.maxSmtpTlsReportSize}.
+ */
+export const DEFAULT_MAX_SMTP_TLS_REPORT_SIZE: number = 0;
 /** Default {@link ParserOptions.jobTimeout}: one hour. */
 export const DEFAULT_JOB_TIMEOUT = 3600;
 /** Default {@link ParserOptions.maxWorkerHeapMb}. */
 export const DEFAULT_MAX_WORKER_HEAP_MB = 2048;
 /** Default {@link ParserOptions.maxLookupsPerReport}. */
 export const DEFAULT_MAX_LOOKUPS_PER_REPORT = 100_000;
-/** Default {@link ParserOptions.maxFailedLookupsPerReport}. */
+/**
+ * Default {@link ParserOptions.maxFailedLookupsPerReport} (no longer used).
+ *
+ * @deprecated See {@link ParserOptions.maxFailedLookupsPerReport}.
+ */
 export const DEFAULT_MAX_FAILED_LOOKUPS_PER_REPORT = 256;
+/** Default {@link ParserOptions.maxFailedLookupTimePerReport}, in seconds. */
+export const DEFAULT_MAX_FAILED_LOOKUP_TIME_PER_REPORT: number =
+  MAX_FAILED_REVERSE_DNS_SECONDS_PER_REPORT;
 /** Default {@link ParserOptions.maxLookupTimePerReport}, in seconds. */
-export const DEFAULT_MAX_LOOKUP_TIME_PER_REPORT = 600;
+export const DEFAULT_MAX_LOOKUP_TIME_PER_REPORT: number =
+  MAX_REVERSE_DNS_SECONDS_PER_REPORT;
 
-/** The limits on an email's structure, applied while parsing it. */
+/** The limits on an email's structure, checked before parsing it. */
 export type EmailLimits = Pick<
   ParserOptions,
-  'maxMimeParts' | 'maxHeaderLines' | 'maxExpandedEmailSize'
+  | 'maxMimeParts'
+  | 'maxHeaderLines'
+  | 'maxPartDepth'
+  | 'maxBoundaryTests'
+  | 'maxHeaderFieldLength'
+  | 'maxAddressHeaderChars'
+  | 'maxExpandedEmailSize'
 >;
 
 /** The default {@link EmailLimits}. */
 export const DEFAULT_EMAIL_LIMITS: EmailLimits = Object.freeze({
   maxMimeParts: DEFAULT_MAX_MIME_PARTS,
   maxHeaderLines: DEFAULT_MAX_HEADER_LINES,
+  maxPartDepth: DEFAULT_MAX_PART_DEPTH,
+  maxBoundaryTests: DEFAULT_MAX_BOUNDARY_TESTS,
+  maxHeaderFieldLength: DEFAULT_MAX_HEADER_FIELD_LENGTH,
+  maxAddressHeaderChars: DEFAULT_MAX_ADDRESS_HEADER_CHARS,
   maxExpandedEmailSize: DEFAULT_MAX_EXPANDED_EMAIL_SIZE,
 });
 
@@ -324,13 +422,19 @@ export const DEFAULT_PARSER_OPTIONS: Readonly<ParserOptions> = Object.freeze({
   maxEmailSize: DEFAULT_MAX_EMAIL_SIZE,
   maxMimeParts: DEFAULT_MAX_MIME_PARTS,
   maxHeaderLines: DEFAULT_MAX_HEADER_LINES,
+  maxPartDepth: DEFAULT_MAX_PART_DEPTH,
+  maxBoundaryTests: DEFAULT_MAX_BOUNDARY_TESTS,
+  maxHeaderFieldLength: DEFAULT_MAX_HEADER_FIELD_LENGTH,
+  maxAddressHeaderChars: DEFAULT_MAX_ADDRESS_HEADER_CHARS,
   maxExpandedEmailSize: DEFAULT_MAX_EXPANDED_EMAIL_SIZE,
   maxLookupsPerReport: DEFAULT_MAX_LOOKUPS_PER_REPORT,
   maxFailedLookupsPerReport: DEFAULT_MAX_FAILED_LOOKUPS_PER_REPORT,
+  maxFailedLookupTimePerReport: DEFAULT_MAX_FAILED_LOOKUP_TIME_PER_REPORT,
   maxLookupTimePerReport: DEFAULT_MAX_LOOKUP_TIME_PER_REPORT,
   maxNormalizedRecords: DEFAULT_MAX_NORMALIZED_RECORDS,
   maxXmlDepth: DEFAULT_MAX_XML_DEPTH,
   maxXmlNodes: DEFAULT_MAX_XML_NODES,
+  maxXmlTagLength: DEFAULT_MAX_XML_TAG_LENGTH,
   maxSmtpTlsReportSize: DEFAULT_MAX_SMTP_TLS_REPORT_SIZE,
   jobTimeout: DEFAULT_JOB_TIMEOUT,
   maxWorkerHeapMb: DEFAULT_MAX_WORKER_HEAP_MB,

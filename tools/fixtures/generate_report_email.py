@@ -306,6 +306,104 @@ def email_cases() -> dict[str, str]:
             "Date: Tue, 02 Jan 2024 00:00:00 +0000\nSubject: x\n\nbody"
         ),
         "no-headers": "not a valid email",
+        **walk_cases(),
+    }
+
+
+# parsedmarc 11.2.2/11.3.0: the parts parse_report_email() reads, the
+# message limits of mailsuite 2.3.7 and the new error messages.
+WALK_HEAD = (
+    "From: a@example.net\nTo: b@example.com\nSubject: fail\n"
+    "Date: Mon, 9 Nov 2026 00:00:00 +0000\nMIME-Version: 1.0\n"
+    'Content-Type: multipart/report; report-type=feedback-report; boundary="r"\n\n'
+)
+WALK_LEGACY = (
+    "--r\nContent-Type: text/plain\n\n"
+    "A message claiming to be from you has failed the published DMARC "
+    "policy for your domain.\n\n  Sender Domain: example.com\n"
+    "  Sender IP Address: 192.0.2.9\n"
+    "  Received Date: Mon, 9 Nov 2026 00:00:00 +0000\n\ndetected.\n\n"
+    "From: x@example.com\nSubject: legacy\n\n"
+)
+WALK_FEEDBACK = (
+    "--r\nContent-Type: message/feedback-report\n\n"
+    "Feedback-Type: auth-failure\nVersion: 1\nAuth-Failure: dmarc\n"
+    "Source-IP: 192.0.2.1\nReported-Domain: example.com\n"
+    "Arrival-Date: Mon, 9 Nov 2026 00:00:00 +0000\n\n"
+)
+WALK_SAMPLE = (
+    "--r\nContent-Type: message/rfc822\n\nFrom: x@example.com\n"
+    "To: y@example.org\nSubject: arfsample\n"
+    "Date: Mon, 9 Nov 2026 00:00:00 +0000\n\nbody\n\n"
+)
+
+
+def _walk_sample_with(boundary: str, extra: str) -> str:
+    return (
+        "--r\nContent-Type: message/rfc822\n\nFrom: x@example.com\n"
+        "To: y@example.org\nSubject: arfsample\n"
+        "Date: Mon, 9 Nov 2026 00:00:00 +0000\nMIME-Version: 1.0\n"
+        f'Content-Type: multipart/mixed; boundary="{boundary}"\n\n'
+        f"--{boundary}\nContent-Type: text/plain\n\nhello\n\n"
+        f"{extra}--{boundary}--\n\n"
+    )
+
+
+def walk_cases() -> dict[str, str]:
+    aggregate = (SAMPLES / "aggregate" / "example.net!example.com!1529366400!1529452799.xml").read_bytes()
+    gz_aggregate = base64.encodebytes(gzip.compress(aggregate, mtime=0)).decode()
+    attachment = (
+        "--s\nContent-Type: application/gzip\nContent-Transfer-Encoding: base64\n"
+        f"Content-Disposition: attachment; filename=a.gz\n\n{gz_aggregate}\n"
+    )
+    feedback_with = lambda **fields: WALK_FEEDBACK.replace(  # noqa: E731
+        "Source-IP: 192.0.2.1", f"Source-IP: {fields.get('source_ip', '192.0.2.1')}"
+    ).replace(
+        "Arrival-Date: Mon, 9 Nov 2026 00:00:00 +0000",
+        f"Arrival-Date: {fields.get('arrival', 'Mon, 9 Nov 2026 00:00:00 +0000')}",
+    )
+    blocks = "\n" * 10_001
+    return {
+        "walk-legacy-then-feedback": WALK_HEAD + WALK_LEGACY + WALK_FEEDBACK + WALK_SAMPLE + "--r--\n",
+        "walk-feedback-then-legacy": WALK_HEAD + WALK_FEEDBACK + WALK_SAMPLE + WALK_LEGACY + "--r--\n",
+        "walk-legacy-then-feedback-without-sample": WALK_HEAD + WALK_LEGACY + WALK_FEEDBACK + "--r--\n",
+        "walk-legacy-sample-before-feedback": WALK_HEAD + WALK_LEGACY + WALK_SAMPLE + WALK_FEEDBACK + "--r--\n",
+        "walk-aggregate-inside-sample": WALK_HEAD + WALK_FEEDBACK + _walk_sample_with("s", attachment) + "--r--\n",
+        "walk-aggregate-inside-second-sample": (
+            WALK_HEAD + WALK_FEEDBACK + _walk_sample_with("q", "")
+            + _walk_sample_with("s", attachment) + "--r--\n"
+        ),
+        "walk-aggregate-beside-sample": (
+            WALK_HEAD + WALK_FEEDBACK + _walk_sample_with("q", "") + "--r\n"
+            + attachment[len("--s\n"):] + "--r--\n"
+        ),
+        "walk-nested-feedback-reports": (
+            WALK_HEAD.replace('multipart/report; report-type=feedback-report; boundary="r"', "message/feedback-report")
+            + "Subject: s\nContent-Type: message/feedback-report\n\n" * 3
+            + "Subject: s\nContent-Type: text/plain\n\nleaf\n"
+        ),
+        "walk-empty-multipart": (
+            "From: a@b.c\nSubject: empty\nContent-Type: multipart/mixed; boundary=b\n\n--b--\n"
+        ),
+        "limits-too-many-parts": (
+            "From: a@b.c\nSubject: parts\nContent-Type: message/delivery-status\n\n" + blocks
+        ),
+        "limits-sample-too-many-parts": (
+            WALK_HEAD + WALK_FEEDBACK
+            # A text part: only parse_failure_report() parses the sample.
+            + "--r\nContent-Type: text/rfc822-headers\n\nFrom: x@example.com\nSubject: s\n"
+            + "Content-Type: multipart/mixed; boundary=z\n\n"
+            + "--z\n\nx\n" * 10_000 + "--z--\n--r--\n"
+        ),
+        "failure-future-arrival-date": (
+            WALK_HEAD + feedback_with(arrival="Fri, 01 Jan 2100 00:00:00 +0000") + WALK_SAMPLE + "--r--\n"
+        ),
+        "failure-invalid-arrival-date": (
+            WALK_HEAD + feedback_with(arrival="not a date") + WALK_SAMPLE + "--r--\n"
+        ),
+        "failure-source-ip-zone-id": (
+            WALK_HEAD + feedback_with(source_ip="fe80::1%eth0") + WALK_SAMPLE + "--r--\n"
+        ),
     }
 
 

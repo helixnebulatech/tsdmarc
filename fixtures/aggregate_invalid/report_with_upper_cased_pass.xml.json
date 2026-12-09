@@ -1,6 +1,6 @@
 {
   "csv": "xml_schema,org_name,org_email,org_extra_contact_info,report_id,begin_date,end_date,normalized_timespan,errors,domain,adkim,aspf,p,sp,np,pct,fo,testing,discovery_method,source_ip_address,source_country,source_reverse_dns,source_base_domain,source_name,source_type,source_asn,source_as_name,source_as_domain,count,spf_aligned,dkim_aligned,dmarc_aligned,disposition,policy_override_reasons,policy_override_comments,envelope_from,header_from,envelope_to,dkim_domains,dkim_selectors,dkim_results,spf_domains,spf_scopes,spf_results\r\ndraft,example.com,postmaster@example.com,,aggr_report_example.com_20191202_1638,2019-11-29 00:00:00,2019-11-30 00:00:00,True,,example.com,r,r,reject,reject,,100,,,,23.104.41.189,US,,,Leaseweb,Web Host,395954,\"Leaseweb USA, Inc.\",leaseweb.com,1,True,True,True,none,,,example.com,example.com,,example.com,none,pass,example.com,mfrom,pass\r\n",
-  "parsedmarc": "11.2.1",
+  "parsedmarc": "11.3.0",
   "result": {
     "report": {
       "policy_published": {

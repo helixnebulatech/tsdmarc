@@ -4,8 +4,9 @@ Aprobado por el usuario el 24/10/2026: port **1:1** de parsedmarc a TypeScript, 
 
 ## Origen
 
-- parsedmarc 11.2.1, commit `7bbc405c01a1c4c37811b2a3746e8881c00cda39` → `upstream/parsedmarc` (no versionado, en `.gitignore`). El port inicial fue de la 11.0.5 (commit `050fa9b0cac8ffc78f0c16d3c377d90e0829e604`), actualizado después a la 11.1.0 (commit `5a6cf2175f395a8f58f13bf004a9d81e21e4e0b9`).
-- mailsuite 2.3.4, commit `3bd62831d137c9aa7884be33b83323ca3a1bd1de` → `upstream/mailsuite` (port inicial: 2.3.2, commit `b9a71d08093476b81f35066b471c672317d55bc4`; después 2.3.3, commit `4155f1f763065ea4f2e62fc0e86389ace4403ce0`). Solo se portan las partes que usa parsedmarc: `mailsuite.mailbox` (IMAP, Gmail, Microsoft Graph, Maildir) y `mailsuite.smtp.send_email`.
+- parsedmarc 11.3.0, commit `70a0ea0470d04649e33e6b09ce20da991d424f72` → `upstream/parsedmarc` (no versionado, en `.gitignore`). El port inicial fue de la 11.0.5 (commit `050fa9b0cac8ffc78f0c16d3c377d90e0829e604`), actualizado después a la 11.1.0 (commit `5a6cf2175f395a8f58f13bf004a9d81e21e4e0b9`) y a la 11.2.1 (commit `7bbc405c01a1c4c37811b2a3746e8881c00cda39`). La base IPinfo Lite incluida es la del commit `8c7e5f5b8b1057d3c0bfc5243b26b65fafdc5859` (posterior a la 11.3.0).
+- mailsuite 2.3.7, commit `baf64017b9c47b954f961a79605e019a42d44bea` → `upstream/mailsuite` (port inicial: 2.3.2, commit `b9a71d08093476b81f35066b471c672317d55bc4`; después 2.3.3, commit `4155f1f763065ea4f2e62fc0e86389ace4403ce0`, y 2.3.4, commit `3bd62831d137c9aa7884be33b83323ca3a1bd1de`). Solo se portan las partes que usa parsedmarc: `mailsuite.mailbox` (IMAP, Gmail, Microsoft Graph, Maildir), `mailsuite.smtp.send_email` y, de `mailsuite.utils`, `check_message_limits` y `create_email`.
+- mail-parser 4.9.0, commit `1e20feee87e18312f0977dbea3704869544bc0b4` → `upstream/mail-parser` (antes 4.8.0), y xmltodict 1.1.1 (antes 1.0.4): son las versiones del entorno de parsedmarc con el que se generan los fixtures.
 - No usar el nombre "parsedmarc" en los paquetes: la licencia Apache no da derechos de marca. Atribución en `NOTICE`.
 
 ## Tamaño
@@ -75,9 +76,9 @@ samples/  dashboards/  docs/  .changeset/  .github/
 
 | Python | TypeScript |
 | --- | --- |
-| xmltodict / lxml | parser propio: port de Expat + xmltodict y emulación de la recuperación de libxml2 (los mensajes de error de Expat forman parte de la salida de parsedmarc; fast-xml-parser no podía reproducirlos) |
-| mail-parser | port de mail-parser 4.8.0 y del paquete `email` de Python (postal-mime no permitía igualar la salida) |
-| zipfile / zlib | fflate + node:zlib (con límite de 100 MiB) |
+| xmltodict / lxml | parser propio: port de Expat + xmltodict 1.1.1 y emulación de la recuperación de libxml2 (los mensajes de error de Expat forman parte de la salida de parsedmarc; fast-xml-parser no podía reproducirlos) |
+| mail-parser | port de mail-parser 4.9.0 y del paquete `email` de Python (postal-mime no permitía igualar la salida) |
+| zipfile / zlib / bz2 / lzma / compression.zstd | ports propios de `zipfile` y de zlib, libbzip2, liblzma y libzstd en TypeScript (límite de 32 MiB por informe, como parsedmarc) |
 | dnspython (DoH/DoT) | node:dns + dns-packet (DoH vía fetch, DoT vía tls) |
 | maxminddb | maxmind |
 | publicsuffixlist + overrides | tldts + capa propia para `psl_overrides.txt` |
@@ -110,9 +111,9 @@ samples/  dashboards/  docs/  .changeset/  .github/
 
 ## Seguridad
 
-- Límite de 100 MiB al descomprimir ZIP/GZIP.
+- Límite de 32 MiB por informe descomprimido, como parsedmarc 11.3.0 (10 MiB para miembros bzip2/LZMA/Zstandard de un ZIP).
 - XML sin procesar entidades (sin XXE ni "billion laughs"); los informes agregados con DOCTYPE se rechazan, como en parsedmarc 11.1.0.
-- Límite de tamaño para emails.
+- Límite de tamaño para emails y los límites de estructura de mailsuite (`check_message_limits`).
 - Timeouts en todas las conexiones de red.
 - Verificación TLS activada por defecto.
 - Nunca escribir secretos en los logs.
@@ -122,7 +123,7 @@ samples/  dashboards/  docs/  .changeset/  .github/
 - **Vitest** (como el AI SDK), ejecutado en Node 24 y 26.
 - Tests de humo del código compilado (`dist/`) en Bun y Deno.
 - Mismo criterio que parsedmarc: mocks solo en la frontera con SDKs externos y comprobar lo que se envía. Sin tests de integración con contenedores.
-- **Fixtures de referencia:** la versión portada de parsedmarc (11.2.1, con mailsuite 2.3.4) instalada en un venv (Python 3.14 local) genera la salida JSON y CSV de las 35 muestras; los tests comparan contra ella. Un script en `tools/` las regenera.
+- **Fixtures de referencia:** la versión portada de parsedmarc (11.3.0, con mailsuite 2.3.7, mail-parser 4.9.0 y xmltodict 1.1.1) instalada en un venv (Python 3.14 local) genera la salida JSON y CSV de las 35 muestras; los tests comparan contra ella. Un script en `tools/` las regenera.
 
 ## CI y publicación (réplica de vercel/ai)
 
@@ -191,7 +192,8 @@ samples/  dashboards/  docs/  .changeset/  .github/
 - Auditoría de seguridad (noviembre de 2026): 125 hallazgos corregidos. Añade límites de parseo y de trabajo por informe (`ParserConfig` y claves INI nuevas), evita que un informe corte un lote o se dé por guardado sin estarlo, y `release.yml` publica tarballs ya compilados desde el entorno `Release`. Lo que se aparta de parsedmarc está en `architecture/README.md`.
 - Actualizado a parsedmarc 11.2.1 y mailsuite 2.3.4 (noviembre de 2026): salida Grafana Loki (`[loki]`, en el núcleo) con su dashboard, data streams en Elasticsearch/OpenSearch (`use_data_streams`, `@timestamp` en todos los documentos), STARTTLS obligatorio antes de enviar credenciales en IMAP/SMTP salvo `starttls = False` (se elimina `allow_plaintext_auth`, propia de tsdmarc), claves y metadatos de S3 saneados y terminados en hash (y los informes de fallo se guardan en S3), credenciales de URLs enmascaradas en los logs (`redactUrlCredentials()`), pre-flight DNS que muestra el error real del resolver, y dedup de agregados por emisor, Report-ID y dominio. Fixtures regenerados.
 - Segunda auditoría, hecha en paralelo sobre el commit inicial (noviembre de 2026): sus 35 hallazgos, revisados contra `main`, con las correcciones que faltaban portadas (tiempo de búsquedas por informe `max_lookup_time_per_report`, límite de lectura en IMAP, reanudación de agregados a medio guardar en Elasticsearch/OpenSearch, `@azure/identity` `^4.14.1` sin override de msal-node, entre otras).
+- Actualizado a parsedmarc 11.3.0, mailsuite 2.3.7 y mail-parser 4.9.0 (09/12/2026), pasando por la 11.2.2: límites de XML de parsedmarc (profundidad 100, 1.000.000 nodos, etiquetas de 65.536 caracteres), límite de 32 MiB por informe, campos de los agregados reducidos a texto (sin atributos; identificadores y razones proyectados), `count` entre 0 y 2^31-1, rangos de más de 366 días o fechas a más de 2 días en el futuro rechazados, normalización por días que deja el informe sin normalizar en vez de rechazarlo, validación de tipos en SMTP TLS (`mx-host`), límites de estructura de mailsuite (`max_part_depth`, `max_boundary_tests`, ...), `parse_timeout` y `[mailbox] attempts_file`, presupuesto de DNS inverso de 120 s/600 s por informe, caché del MMDB como la de parsedmarc, clave de dedup con SHA-256, PostgreSQL con `sslmode=require` por defecto y errores sin datos de la cadena de conexión, mappings de Elasticsearch/OpenSearch de parsedmarc y límite de 1.000.000 bytes por informe en Log Analytics. Varias desviaciones desaparecen porque parsedmarc ya hace lo mismo; la lista se renumeró (73 entradas). Fixtures y corpus diferenciales regenerados. Pendiente como fase aparte: mail-parser 4.14.0.
 - Desviaciones que quedan, documentadas en `architecture/README.md` («Differences from parsedmarc»).
 - Fuera de alcance: `resources/maps/*.py` y `test_maps.py`.
-- Repo privado en GitHub (`helixnebulatech/tsdmarc`), con commits firmados por SSH desde aquí. Nada publicado en npm.
+- Repo privado en GitHub (`helixnebulatech/tsdmarc`), con commits firmados por SSH desde aquí. Publicadas en npm las versiones 1.0.x (1.0.1 el 09/11/2026); la 1.0.2 espera al PR "Version Packages" (#9).
 - Decisiones de publicación (28/10/2026): el repo público será `helixnebulatech/tsdmarc` (enlaces, `repository` y la condición de `release.yml` ya apuntan ahí); primera versión `1.0.0` para los 13 paquetes (changeset `initial-release`); documentación en inglés con Astro Starlight (`apps/docs`), publicada en GitHub Pages más adelante; contacto del código de conducta por el formulario privado de GitHub.

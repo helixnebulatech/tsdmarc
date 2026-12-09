@@ -1,0 +1,84 @@
+{
+  "input": "cases/mime-params.eml",
+  "result": {
+    "attachments": [
+      {
+        "binary": true,
+        "charset": null,
+        "content-disposition": "attachment; filename*=utf-8%00''f%41.txt",
+        "content-id": "",
+        "content_transfer_encoding": "base64",
+        "filename": "fA.txt",
+        "mail_content_type": "application/octet-stream",
+        "payload": "YWJj",
+        "safe_filename": "fA.txt",
+        "sha256": "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+      },
+      {
+        "binary": true,
+        "charset": null,
+        "content-disposition": "",
+        "content-id": "",
+        "content_transfer_encoding": "base64",
+        "filename": "nAme.bin",
+        "mail_content_type": "application/octet-stream",
+        "payload": "YWJj",
+        "safe_filename": "nAme.bin",
+        "sha256": "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+      },
+      {
+        "binary": false,
+        "charset": null,
+        "content-disposition": "attachment; filename*=utf-8%00''inner.txt",
+        "content-id": "",
+        "content_transfer_encoding": "",
+        "filename": "inner.txt",
+        "mail_content_type": "multipart/mixed",
+        "payload": "Content-Type: text/plain\n\ninner",
+        "safe_filename": "inner.txt",
+        "sha256": "1351c4d8698dccc4dbe0850a048deb1796144283bc12e5690e00262ff9d332ad"
+      }
+    ],
+    "bcc": [],
+    "body": "bad charset parameter\n--- mail_boundary ---\ninner",
+    "cc": [],
+    "content-type": "multipart/mixed; boundary=b",
+    "date": null,
+    "defects": [
+      {
+        "mime-headers": [
+          "MimeHeaderDefect: part 1, invalid-charset-parameter: raw=('utf-8\\x00', '', 'abc')"
+        ]
+      },
+      {
+        "mime-headers": [
+          "MimeHeaderDefect: part 2, invalid-filename-charset: raw parameter=('utf-8\\x00', '', 'fA.txt')"
+        ]
+      },
+      {
+        "mime-headers": [
+          "MimeHeaderDefect: part 4, invalid-filename-charset: raw parameter=('utf-8\\x00', '', 'inner.txt')"
+        ]
+      }
+    ],
+    "defects_categories": ["MimeHeaderDefect"],
+    "filename_safe_subject": "mime params",
+    "from": {
+      "address": "a@example.com",
+      "display_name": null,
+      "domain": "example.com",
+      "local": "a"
+    },
+    "has_defects": true,
+    "headers": {
+      "Content-Type": "multipart/mixed; boundary=b",
+      "From": [["", "a@example.com"]],
+      "MIME-Version": "1.0",
+      "Subject": "mime params"
+    },
+    "mime-version": "1.0",
+    "reply_to": [],
+    "subject": "mime params",
+    "to": []
+  }
+}

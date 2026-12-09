@@ -575,14 +575,20 @@ describe('TestParseConfigGeneral', () => {
 
   it.each([
     ['max_normalized_records', 'maxNormalizedRecords', 250_000],
-    ['max_xml_depth', 'maxXmlDepth', 100_000],
-    ['max_xml_nodes', 'maxXmlNodes', 5_000_000],
-    ['max_smtp_tls_report_size', 'maxSmtpTlsReportSize', 10 * 1024 * 1024],
+    ['max_xml_depth', 'maxXmlDepth', 100],
+    ['max_xml_nodes', 'maxXmlNodes', 1_000_000],
+    ['max_xml_tag_length', 'maxXmlTagLength', 65_536],
+    ['max_smtp_tls_report_size', 'maxSmtpTlsReportSize', 0],
     ['max_header_lines', 'maxHeaderLines', 100_000],
+    ['max_part_depth', 'maxPartDepth', 100],
+    ['max_boundary_tests', 'maxBoundaryTests', 20_000_000],
+    ['max_header_field_length', 'maxHeaderFieldLength', 65_536],
+    ['max_address_header_chars', 'maxAddressHeaderChars', 262_144],
     ['max_expanded_email_size', 'maxExpandedEmailSize', 512 * 1024 * 1024],
     ['job_timeout', 'jobTimeout', 3600],
     ['max_lookups_per_report', 'maxLookupsPerReport', 100_000],
     ['max_failed_lookups_per_report', 'maxFailedLookupsPerReport', 256],
+    ['max_failed_lookup_time_per_report', 'maxFailedLookupTimePerReport', 120],
     ['max_lookup_time_per_report', 'maxLookupTimePerReport', 600],
     ['max_worker_heap_mb', 'maxWorkerHeapMb', 2048],
   ] as const)(
@@ -603,6 +609,20 @@ describe('TestParseConfigGeneral', () => {
       );
     },
   );
+
+  it('warns that max_failed_lookups_per_report is no longer used', async () => {
+    const logs = captureLogs();
+    try {
+      await parsed(
+        configWith('general', { max_failed_lookups_per_report: '10' }),
+      );
+    } finally {
+      logs.restore();
+    }
+    expect(logs.output).toContain(
+      'WARNING:tsdmarc:[general] max_failed_lookups_per_report is deprecated and no longer used; reverse DNS failures are limited by max_failed_lookup_time_per_report (seconds)',
+    );
+  });
 
   it.each([
     ['elasticsearch', 'elasticsearchMaxIndexesPerReport'],
@@ -651,29 +671,63 @@ describe('TestParseConfigGeneral', () => {
     expect(options.postgresqlQueryTimeout).toBe(30);
   });
 
-  it('says so when [postgresql] TLS options meet a connection_string', async () => {
-    const logs = captureLogs();
-    let options: CliOptions;
-    try {
-      options = await parsed(
+  // Ported from TestParseConfigPostgreSQL (GHSA-xvp7-7762-gx9g).
+  it.each([
+    [{ host: 'db.example.com' }],
+    [{ connection_string: 'host=db.example.com' }],
+  ])(
+    'test_postgresql_sslmode_and_sslrootcert_with_host_and_dsn (%j)',
+    async connection => {
+      const options = await parsed(
         configWith('postgresql', {
-          connection_string: 'postgresql://db.example.com/dmarc',
-          sslmode: 'verify-full',
-          query_timeout: '30',
+          ...connection,
+          sslmode: 'Verify-Full',
+          sslrootcert: '/etc/ssl/db-ca.pem',
+          sslcert: '/etc/ssl/client.crt',
+          sslkey: '/etc/ssl/client.key',
         }),
       );
-    } finally {
-      logs.restore();
-    }
-    expect(options.postgresqlQueryTimeout).toBe(30);
-    expect(
-      logs.records.some(
-        record =>
-          record.levelName === 'ERROR' &&
-          record.message.includes('sslmode') &&
-          record.message.includes('connection_string'),
+      expect(options.postgresqlSslmode).toBe('verify-full');
+      expect(options.postgresqlSslrootcert).toBe('/etc/ssl/db-ca.pem');
+      // tsdmarc's client-certificate keys apply the same way.
+      expect(options.postgresqlSslcert).toBe('/etc/ssl/client.crt');
+      expect(options.postgresqlSslkey).toBe('/etc/ssl/client.key');
+    },
+  );
+
+  it('test_postgresql_sslmode_unset_leaves_defaults', async () => {
+    const options = await parsed(
+      configWith('postgresql', { host: 'db.example.com' }),
+    );
+    expect(options.postgresqlSslmode).toBeNull();
+    expect(options.postgresqlSslrootcert).toBeNull();
+  });
+
+  it('test_postgresql_invalid_sslmode_raises', async () => {
+    await expect(
+      parsed(configWith('postgresql', { host: 'h', sslmode: 'on' })),
+    ).rejects.toThrow(
+      new ConfigurationError(
+        'postgresql sslmode must be one of disable, allow, prefer, require, verify-ca, verify-full',
       ),
-    ).toBe(true);
+    );
+  });
+
+  it('test_postgresql_sslrootcert_path_is_expanded', async () => {
+    vi.stubEnv('HOME', '/home/someone');
+    try {
+      const options = await parsed(
+        configWith('postgresql', {
+          host: 'h',
+          sslrootcert: '~/certs/db-ca.pem',
+        }),
+      );
+      expect(options.postgresqlSslrootcert).toBe(
+        path.join('/home/someone', 'certs', 'db-ca.pem'),
+      );
+    } finally {
+      vi.unstubAllEnvs();
+    }
   });
 
   it('ignores keys it does not know, as parsedmarc does', async () => {

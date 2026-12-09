@@ -19,7 +19,7 @@ import {
   HeaderParseError,
   type MessageDefect,
 } from './errors';
-import { asString, type FlattenCache } from './generator';
+import { asString } from './generator';
 import {
   collapseRfc2231Value,
   decodeParams,
@@ -313,9 +313,9 @@ export class Message {
   defects: MessageDefect[] = [];
   private defaultType = 'text/plain';
 
-  /** `msg.as_string()`; see {@link FlattenCache} for `cache`. */
-  asString(cache: FlattenCache | null = null): string {
-    return asString(this, cache);
+  /** `msg.as_string()`. */
+  asString(): string {
+    return asString(this);
   }
 
   /** `str(msg)`. */

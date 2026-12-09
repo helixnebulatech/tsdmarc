@@ -3,7 +3,7 @@ title: Introduction
 description: What tsdmarc is, what it does, and how it relates to parsedmarc.
 ---
 
-tsdmarc is a TypeScript library and command-line tool for parsing DMARC reports. It is a **1:1 port of [parsedmarc](https://github.com/domainaware/parsedmarc) 11.2.1** (Python, by Sean Whalen and contributors) and of the parts of [mailsuite](https://github.com/seanthegeek/mailsuite) 2.3.4 that parsedmarc uses to talk to mailboxes and send email.
+tsdmarc is a TypeScript library and command-line tool for parsing DMARC reports. It is a **1:1 port of [parsedmarc](https://github.com/domainaware/parsedmarc) 11.3.0** (Python, by Sean Whalen and contributors) and of the parts of [mailsuite](https://github.com/seanthegeek/mailsuite) 2.3.7 that parsedmarc uses to talk to mailboxes and send email.
 
 Used with Elasticsearch and Kibana, OpenSearch and Grafana, Splunk, PostgreSQL and Grafana, or Grafana Loki, it works as a self-hosted, open source alternative to commercial DMARC report processing services.
 

@@ -2,7 +2,15 @@
 // offline and compare with parsedmarc's output (fixtures/), as a consumer
 // would, under whichever runtime executes this file.
 import assert from 'node:assert/strict';
-import { readdirSync, readFileSync, statSync } from 'node:fs';
+import {
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from 'node:fs';
+import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -29,6 +37,41 @@ for (const name of packages) {
 }
 
 const tsdmarc = await import('tsdmarc');
+
+// parse_timeout stops a worker stuck in CPU-bound code (Worker.terminate()
+// differs between runtimes), and the attempts file's synchronous writes work.
+const scratch = mkdtempSync(path.join(tmpdir(), 'tsdmarc-smoke-'));
+try {
+  const busyModule = path.join(scratch, 'busy.mjs');
+  writeFileSync(
+    busyModule,
+    'export function busy(ms) { const end = Date.now() + ms; while (Date.now() < end) {} return ms; }',
+  );
+  const started = Date.now();
+  const timed = [];
+  for await (const result of tsdmarc.parallelMap(
+    { module: busyModule, name: 'busy' },
+    [60_000, 5],
+    1,
+    {
+      parseTimeout: 0.5,
+      timeoutResult: (job, seconds) => ['timed out', job, seconds],
+    },
+  )) {
+    timed.push(result);
+  }
+  assert.deepEqual(timed, [['timed out', 60_000, 0.5], 5]);
+  assert.ok(Date.now() - started < 30_000, 'parse_timeout did not stop the job');
+
+  const attemptsPath = path.join(scratch, 'state', 'attempts.json');
+  const store = new tsdmarc.AttemptStore(attemptsPath);
+  assert.equal(store.record('k'), 1);
+  assert.equal(new tsdmarc.AttemptStore(attemptsPath).count('k'), 1);
+  store.clear('k');
+  assert.equal(new tsdmarc.AttemptStore(attemptsPath).count('k'), 0);
+} finally {
+  rmSync(scratch, { recursive: true, force: true });
+}
 
 function walk(directory) {
   return readdirSync(directory).flatMap(entry => {

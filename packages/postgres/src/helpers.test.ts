@@ -1,18 +1,20 @@
 // Port of TestPostgreSQLHelpers (tests/test_postgres.py), plus the libpq
 // connection-string parsing.
 
-import { captureLogs } from 'tsdmarc';
 import { describe, expect, it } from 'vitest';
 
-import { parseConnectionString, parseKeywordValueString } from './dsn';
+import {
+  hasUnencodedAt,
+  isUri,
+  parseConnectionString,
+  parseKeywordValueString,
+} from './dsn';
 import {
   contactInfoToText,
   ensureUtcSuffix,
-  inetOrNull,
-  int4,
   naiveLocalToTimestamptz,
   normalizeArrivalDate,
-  normalizeTimestamp,
+  withoutNul,
 } from './helpers';
 
 function withTimezone<T>(timezone: string, fn: () => T): T {
@@ -254,12 +256,14 @@ describe('libpq connection strings', () => {
   });
 });
 
-describe('values PostgreSQL would refuse (one would fail the whole batch)', () => {
-  it('passes non-strings through ensureUtcSuffix', () => {
-    const value = 5 as unknown as string;
-    expect(ensureUtcSuffix(value)).toBe(5);
-    expect(normalizeTimestamp(value)).toBe(5);
-  });
+// Ported from TestEnsureUtcSuffixNonString (GHSA-4272-4r8g-6c5h).
+describe('TestEnsureUtcSuffixNonString', () => {
+  it.each([[5], [1.5], [['2024-01-01']]])(
+    'test_non_string_is_returned_unchanged (%j)',
+    value => {
+      expect(ensureUtcSuffix(value as unknown as string)).toEqual(value);
+    },
+  );
 
   it('never throws converting contact_info', () => {
     expect(contactInfoToText({ toString: 1 })).toBe("{'toString': 1}");
@@ -267,89 +271,118 @@ describe('values PostgreSQL would refuse (one would fail the whole batch)', () =
       "{'toString': 1}, a",
     );
   });
+});
 
-  it('leaves timestamps PostgreSQL reads as they were', () => {
-    expect(normalizeTimestamp('2024-09-03T00:00:00Z')).toBe(
-      '2024-09-03T00:00:00Z',
-    );
-    expect(normalizeTimestamp('2024-09-03T23:59:59-07:00')).toBe(
-      '2024-09-03T23:59:59-07:00',
-    );
-    expect(normalizeTimestamp('2024-09-03 00:00:00')).toBe(
-      '2024-09-03 00:00:00+00',
-    );
-    expect(normalizeTimestamp(null)).toBeNull();
+// Ported from TestNulReplacement.test_strip_nul_replaces_nested_strings_and_keys:
+// bound values (TEXT[] items included) through withoutNul(); JSONB text
+// through jsonWithoutNul() (tested in index.test.ts).
+describe('TestNulReplacement', () => {
+  it('replaces NUL in strings and in the items of string arrays', () => {
+    expect(withoutNul('a\u0000b')).toBe('a\uFFFDb');
+    expect(withoutNul(['a\u0000b', '\u0000\u0000', null])).toEqual([
+      'a\uFFFDb',
+      '\uFFFD\uFFFD',
+      null,
+    ]);
+    expect(withoutNul(3)).toBe(3);
+    expect(withoutNul(null)).toBeNull();
+    expect(withoutNul(true)).toBe(true);
   });
+});
 
-  it('rewrites in UTC what only dateutil reads, reading naive as UTC', () => {
-    withTimezone('America/New_York', () => {
-      expect(normalizeTimestamp('2024-09-03T00:00:00+16:00')).toBe(
-        '2024-09-02 08:00:00+00',
-      );
-      expect(normalizeTimestamp('Jan 5 2024 10:00')).toBe(
-        '2024-01-05 10:00:00+00',
-      );
-    });
-  });
+/**
+ * Ported from tests/test_postgres.py `_AT_RULE_CASES`: the text after
+ * `postgresql://`, whether `hasUnencodedAt()` refuses it, and the part of
+ * the password libpq parses into another component (`null` for a string
+ * libpq parses as written).
+ */
+const AT_RULE_CASES: readonly [string, boolean, string | null][] = [
+  ['u:SECRETX/x@db.invalid/d', true, 'SECRETX'],
+  ['127.0.0.1:SECRETX/x@db.invalid/d', true, 'SECRETX'],
+  ['u:pa?sslmode=SECRETX/x@db.invalid/d', true, 'SECRETX'],
+  ['u:SECRETX/x?sslrootcert=a@b', true, 'SECRETX'],
+  ['u:pa@ss-SECRETX,@db.invalid/d', true, 'SECRETX'],
+  ['u:s3c@pw@db.example/d', true, 'pw@'],
+  ['u:s3c@pw:x@db.example/d', true, 'x@db'],
+  ['u:s3c@pw/x@db.example/d', true, 'x@db'],
+  ['u:s3c@p,w@db.example/d', true, 'p,w'],
+  ['u:a@b?sslmode=require@db/d', true, 'require@'],
+  ['u:a@b?sslrootcert=SECRET@db', true, 'SECRET'],
+  ['u/x:SECRETX@db.invalid/d', true, 'SECRETX'],
+  ['u:/SECRETX@db.invalid/d', true, 'SECRETX'],
+  ['u:12345/x@db.invalid/d', true, '12345'],
+  // Not recognized, because each reads like a legitimate string: an empty
+  // or all-digit password before a "/", with the "@" only in a query value
+  // (host "u", port 12345 or none), and an "@", "?" and "/" in a password
+  // (host "pw" and an sslmode after a "?", like a certificate path after
+  // one).
+  ['u:12345/x?sslrootcert=a@b', false, '12345'],
+  ['u:/x?sslrootcert=SECRET@b', false, 'SECRET'],
+  ['u:s3c@pw?sslmode=SECRET/x@db', false, 'SECRET'],
+  ['u:p%40w@db/d', false, null],
+  ['u@db/d', false, null],
+  ['db.invalid/d?sslrootcert=/home/a@b/ca.pem', false, null],
+  ['db.invalid:5432/d?sslrootcert=/home/a@b/ca.pem', false, null],
+  ['u:p@db.invalid/d?sslrootcert=/home/a@b/ca.pem', false, null],
+  ['u:p@db.invalid?sslrootcert=/home/a@b/ca.pem', false, null],
+  ['/d?host=/tmp', false, null],
+  ['?host=/tmp&sslrootcert=/a@b/c', false, null],
+  ['u:pw@%40sock/d', false, null],
+  ['u:p@db.invalid/d%40x', false, null],
+  ['[::1]:5432/d', false, null],
+  ['[::1]:5432/d?sslrootcert=/a@b/c', false, null],
+  // An empty port is no port to libpq (host "db", sslrootcert "/a@b").
+  ['db:/d?sslrootcert=/a@b', false, null],
+  ['h1:,h2:5433/d?sslrootcert=/a@b', false, null],
+  ['[::1]:/d?sslrootcert=/a@b', false, null],
+  ['u:p@[::1]:5432/d', false, null],
+  ['u:pa?x@db/d', false, null],
+  ['u:p@h1:5432,h2:5433/d', false, null],
+  ['db.invalid', false, null],
+];
 
-  it('leaves what nothing can parse to PostgreSQL', () => {
-    expect(normalizeTimestamp('not a date')).toBe('not a date+00');
-  });
+describe('TestPostgreSQLTLS: unencoded "@" or "/" in a URI', () => {
+  it.each(AT_RULE_CASES)(
+    'test_unencoded_at_rule_table: %s',
+    (rest, refused, fragment) => {
+      expect(hasUnencodedAt(`postgresql://${rest}`)).toBe(refused);
+      if (refused) {
+        expect(fragment).not.toBeNull();
+      }
+    },
+  );
 
-  it.each([
-    ['192.0.2.1'],
-    ['2001:db8::1'],
-    ['::ffff:192.0.2.1'],
-    ['192.0.2.0/24'],
-    ['2001:db8::/32'],
-  ])('keeps the address %s', value => {
-    expect(inetOrNull(value, 'sending_mta_ip')).toBe(value);
-  });
+  // test_real_parser_agrees_with_the_rule_table, against tsdmarc's port of
+  // libpq's URI parser (psycopg's conninfo_to_dict in parsedmarc).
+  it.each(AT_RULE_CASES)(
+    'test_real_parser_agrees_with_the_rule_table: %s',
+    (rest, _refused, fragment) => {
+      const parameters = parseConnectionString(`postgresql://${rest}`);
+      const others = [...parameters]
+        .filter(([key]) => key !== 'user' && key !== 'password')
+        .map(([, value]) => value);
+      if (fragment !== null) {
+        expect(others.some(value => value.includes(fragment))).toBe(true);
+        return;
+      }
+      for (const key of ['host', 'port', 'dbname']) {
+        const value = parameters.get(key) ?? '';
+        expect(!value.includes('@') || rest.includes('%40')).toBe(true);
+      }
+      const port = parameters.get('port') ?? '';
+      expect(
+        port
+          .split(',')
+          .filter(Boolean)
+          .every(entry => /^\d+$/u.test(entry)),
+      ).toBe(true);
+    },
+  );
 
-  it.each([
-    ['mx.example.com'],
-    ['192.0.2.1/33'],
-    ['2001:db8::/129'],
-    ['fe80::1%eth0'],
-    ['1.2.3.4 '],
-    [''],
-    [5],
-  ])('stores NULL for %j, with a warning', value => {
-    const logs = captureLogs();
-    try {
-      expect(inetOrNull(value, 'sending_mta_ip')).toBeNull();
-    } finally {
-      logs.restore();
-    }
-    expect(logs.output[0]).toContain('storing NULL in sending_mta_ip');
-  });
-
-  it('sanitizes the value in the warning', () => {
-    const logs = captureLogs();
-    try {
-      inetOrNull('x\nFORGED', 'receiving_ip');
-    } finally {
-      logs.restore();
-    }
-    expect(logs.output.join('')).toContain('x\\nFORGED');
-  });
-
-  it('clamps counts to INTEGER, only past its range', () => {
-    const logs = captureLogs();
-    try {
-      expect(int4(2_147_483_647, 'c')).toBe(2_147_483_647);
-      expect(int4(-2_147_483_648, 'c')).toBe(-2_147_483_648);
-      expect(int4(null, 'c')).toBeNull();
-      expect(logs.output).toEqual([]);
-      expect(int4(2_147_483_648, 'c')).toBe(2_147_483_647);
-      expect(int4(-2_147_483_649, 'c')).toBe(-2_147_483_648);
-      expect(int4(2n ** 70n, 'message_count')).toBe(2_147_483_647);
-    } finally {
-      logs.restore();
-    }
-    expect(logs.output.at(-1)).toContain(
-      'storing 2147483647 in message_count: 1180591620717411303424 is out of range',
-    );
+  it('recognizes the URI form whatever the case or leading whitespace', () => {
+    expect(isUri(' PostgreSQL://u:s3c@pw@db.example/d')).toBe(true);
+    expect(isUri('postgres://h')).toBe(true);
+    expect(isUri('host=db password=postgresql://')).toBe(false);
   });
 });
 

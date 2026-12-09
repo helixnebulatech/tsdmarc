@@ -3,17 +3,21 @@
 
 import { resolveParserConfig, type ParserConfigInput } from './config';
 import { csvSafe, rowsToCsv, type CsvOptions, type CsvRow } from './csv';
-import { InvalidFailureReport } from './errors';
-import { errorText, excOrigin, KeyError } from './internal/py';
+import { InvalidFailureReport, MessageLimitExceeded } from './errors';
+import { errorText, excOrigin, KeyError, PyValueError } from './internal/py';
 import { setOwn } from './internal/set-own';
+import { isValueOrOverflowError } from './internal/value-error';
 import { logger } from './log';
+import { checkNotFuture } from './report-limits';
 import { camelToSnake, snakeToCamel } from './serialize';
 import type { FailureReport, ParsedEmail } from './types';
 import type { PyDateTime } from './utils/datetime';
 import { parseEmail } from './utils/email';
 import { getIpAddressInfo } from './utils/ip-info';
 import { PY_WS_CLASS, pyStrip } from './utils/py-str';
+import { sanitizeForLog } from './utils/sanitize';
 import { humanTimestampToDatetime } from './utils/timestamps';
+import { stripZoneId } from './utils/zone-id';
 
 /**
  * Content types of the MIME part that carries a failure report's sample
@@ -223,14 +227,35 @@ async function buildFailureReport(
   }
   normalizeDeliveryResult(parsed);
 
-  const arrivalUtc = humanTimestampToDatetime(
-    String(parsed.get('arrival_date')),
-    { toUtc: true },
-  );
+  let arrivalUtc: PyDateTime;
+  try {
+    arrivalUtc = humanTimestampToDatetime(String(parsed.get('arrival_date')), {
+      toUtc: true,
+    });
+  } catch (error) {
+    if (!isValueOrOverflowError(error)) {
+      throw error;
+    }
+    throw new InvalidFailureReport(
+      `Invalid Arrival-Date: ${sanitizeForLog(errorText(error))}`,
+      { cause: error },
+    );
+  }
+  try {
+    checkNotFuture(arrivalUtc, 'Arrival-Date');
+  } catch (error) {
+    if (error instanceof PyValueError) {
+      throw new InvalidFailureReport(error.message, { cause: error });
+    }
+    throw error;
+  }
   parsed.set('arrival_date_utc', arrivalUtc.strftime('%Y-%m-%d %H:%M:%S'));
 
   const sourceIp = String(required(parsed, 'source_ip'));
-  const ipAddress = sourceIp.split(PY_WHITESPACE)[0] ?? '';
+  const ipAddress = stripZoneId(
+    sourceIp.split(PY_WHITESPACE)[0] ?? '',
+    'Source-IP',
+  );
   parsed.set('source', await getIpAddressInfo(ipAddress, { config }));
   parsed.delete('source_ip');
 
@@ -298,6 +323,12 @@ export async function parseFailureReport(
       throw new InvalidFailureReport(`Missing value: ${error.message}`, {
         cause: error,
       });
+    }
+    if (error instanceof MessageLimitExceeded) {
+      throw new InvalidFailureReport(
+        `Sample message rejected: ${error.message}`,
+        { cause: error },
+      );
     }
     throw new InvalidFailureReport(
       `Unexpected error: ${errorText(error)}${excOrigin(error)}`,

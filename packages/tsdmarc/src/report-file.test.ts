@@ -32,7 +32,14 @@ import {
   SEEN_AGGREGATE_REPORT_IDS,
 } from './config';
 import { DEFAULT_DNS_MAX_RETRIES, DEFAULT_DNS_TIMEOUT } from './constants';
-import { EmailTooLargeError, InvalidIPinfoAPIKey, ParserError } from './errors';
+import {
+  EmailTooLargeError,
+  InvalidAggregateReport,
+  InvalidDMARCReport,
+  InvalidIPinfoAPIKey,
+  InvalidSMTPTLSReport,
+  ParserError,
+} from './errors';
 import { extractReport, MAX_DECOMPRESSED_REPORT_SIZE } from './extract';
 import { parsedFailureReportsToCsv } from './failure';
 import { excOrigin } from './internal/py';
@@ -345,6 +352,55 @@ describe('TestParseReportFile', () => {
     expect(error.cause).toBeInstanceOf(Error);
   });
 
+  it('testParseReportFileRejectsOversizedXmlWithoutTheEmailParser', async () => {
+    const content = new TextEncoder().encode(
+      `<feedback>${'<x/>'.repeat(10 * 2 ** 20)}</feedback>`,
+    );
+    const start = cpuStart();
+    const error = await errorOf(parseReportFile(content, { offline: true }));
+    expect(cpuMsSince(start)).toBeLessThan(2000);
+    // Refused before any of it is parsed.
+    expect(error.message).toBe('the report is larger than 32 MiB');
+  });
+
+  it('testParseReportFileCapsTextForTheEmailParser', async () => {
+    const content = new TextEncoder().encode(
+      `From: a@example.com\n\n${'x'.repeat(MAX_DECOMPRESSED_REPORT_SIZE + 1)}`,
+    );
+    const error = await errorOf(parseReportFile(content, { offline: true }));
+    expect(error.message).toBe('the report is larger than 32 MiB');
+  });
+
+  it('testParseReportFileSkipsParsersThatCannotMatch', async () => {
+    // "<": not JSON, not an email; the cause is a fresh aggregate error.
+    const xml = await errorOf(
+      parseReportFile(new TextEncoder().encode('<feedback></feedback>'), {
+        offline: true,
+      }),
+    );
+    expect(xml.message).toMatch(/^Invalid aggregate report: /u);
+    expect(xml.cause).toBeInstanceOf(InvalidAggregateReport);
+    expect((xml.cause as Error).message).toBe(
+      xml.message.slice('Invalid aggregate report: '.length),
+    );
+    expect((xml.cause as Error).cause).toBeUndefined();
+    // "{": not an email.
+    const json = await errorOf(
+      parseReportFile(new TextEncoder().encode('{"a": 1}'), { offline: true }),
+    );
+    expect(json.cause).toBeInstanceOf(InvalidSMTPTLSReport);
+    expect(json.message).toBe(
+      'Invalid SMTP TLS report: Missing required field: organization-name]',
+    );
+    // Anything else ends with the email parser's error.
+    const other = await errorOf(
+      parseReportFile(new TextEncoder().encode('this is not a report'), {
+        offline: true,
+      }),
+    );
+    expect(other.cause).toBeInstanceOf(InvalidDMARCReport);
+  });
+
   describe('unexpected error origin', () => {
     let savedLevel: number;
     beforeEach(() => {
@@ -651,9 +707,9 @@ describe('TestGetDmarcReportsFromMboxParallel', () => {
     ).toBe(true);
   });
 
-  it('skips a message with a bare ParserError, unlike parsedmarc', async () => {
-    // A message whose Date header can't be parsed is a bare ParserError,
-    // which parsedmarc lets abort the whole mbox, losing the other reports.
+  it('skips a message with an invalid Date header, like parsedmarc 11.3.0', async () => {
+    // parsedmarc 11.2 raised a bare ParserError for it, which aborted the
+    // whole mbox; it is an InvalidDMARCReport now.
     const twilight = readFileSync(
       samplePath('aggregate/twilight.eml'),
       'utf-8',
@@ -670,10 +726,8 @@ describe('TestGetDmarcReportsFromMboxParallel', () => {
         nProcs,
       });
       expect(results.aggregateReports).toHaveLength(1);
-      expect(capture.output).toContainEqual(
-        expect.stringMatching(
-          /^WARNING:tsdmarc:Skipping message 1: ParserError: .*not-a-real-date/u,
-        ),
+      expect(capture.output).toContain(
+        'WARNING:tsdmarc:Invalid Date header: Unknown string format: not-a-real-date',
       );
     }
   });
@@ -730,7 +784,7 @@ describe('TestGetDmarcReportsFromMboxParallel', () => {
       '--B\nContent-Type: message/rfc822\n\nFrom: a@b\nX-A: a\u001Cb\n\nbody\n--B--\n';
     for (const [name, poison, cause] of [
       ['header', header, 'folded header contains newline'],
-      ['nested', nested, 'maximum recursion depth'],
+      ['nested', nested, 'Message exceeds max_depth (100)'],
     ] as const) {
       const mboxPath = writeMbox(
         `poison-${name}.mbox`,
@@ -744,6 +798,15 @@ describe('TestGetDmarcReportsFromMboxParallel', () => {
           nProcs,
         });
         expect(results.aggregateReports).toHaveLength(1);
+        if (name === 'nested') {
+          // Rejected by the message limits before any parser recurses: an
+          // InvalidDMARCReport, logged like parsedmarc logs it.
+          expect(capture.output).toContain(
+            `WARNING:tsdmarc:Message rejected: ${cause}`,
+          );
+          continue;
+        }
+        // A bare ParserError: parsedmarc lets it abort the whole mbox.
         const warning = capture.output.find(line =>
           line.startsWith('WARNING:tsdmarc:Skipping message 1: ParserError: '),
         );
@@ -904,22 +967,34 @@ describe('TestCentralizedConfig', () => {
   });
 });
 
-describe('report file size limit (not in parsedmarc)', () => {
-  it('refuses a file over the limit without reading it', async () => {
+// Port of tests/test_init.py::TestParseReportFileSizeCap (parsedmarc 11.3.0).
+describe('TestParseReportFileSizeCap', () => {
+  const CAP = MAX_DECOMPRESSED_REPORT_SIZE;
+  const MESSAGE = 'the report is larger than 32 MiB';
+
+  it('testPathOverTheCapIsRejectedWithoutOpeningIt', async () => {
     // A sparse file: its size is all that's checked.
     const filePath = path.join(directory, 'huge.eml');
     writeFileSync(filePath, '');
-    truncateSync(filePath, MAX_DECOMPRESSED_REPORT_SIZE + 1);
+    truncateSync(filePath, CAP + 1);
     const error = await errorOf(
       parseReportFile(filePath, { config: createParserConfig(OFFLINE) }),
     );
-    expect(error).toBeInstanceOf(EmailTooLargeError);
-    expect(error.message).toBe(
-      `File of ${MAX_DECOMPRESSED_REPORT_SIZE + 1} bytes exceeds the ${MAX_DECOMPRESSED_REPORT_SIZE} byte size limit (max_email_size)`,
-    );
+    expect(error).toBeInstanceOf(ParserError);
+    expect(error.message).toBe(MESSAGE);
   });
 
-  it('refuses a stream over the limit once it has read that much', async () => {
+  it('testBytesOverTheCapAreRejected', async () => {
+    for (const input of [new Uint8Array(CAP + 1), new ArrayBuffer(CAP + 1)]) {
+      // oxlint-disable-next-line no-await-in-loop -- one after the other
+      const error = await errorOf(
+        parseReportFile(input, { config: createParserConfig(OFFLINE) }),
+      );
+      expect(error.message).toBe(MESSAGE);
+    }
+  });
+
+  it('testFileObjectOverTheCapStopsReading', async () => {
     const chunk = new Uint8Array(1024 * 1024);
     let read = 0;
     const stream = new Readable({
@@ -931,25 +1006,54 @@ describe('report file size limit (not in parsedmarc)', () => {
     const error = await errorOf(
       parseReportFile(stream, { config: createParserConfig(OFFLINE) }),
     );
-    expect(error).toBeInstanceOf(EmailTooLargeError);
-    expect(error.message).toBe(
-      `Stream of more than ${MAX_DECOMPRESSED_REPORT_SIZE} bytes exceeds the byte size limit (max_email_size)`,
-    );
-    expect(read).toBeLessThan(150);
+    expect(error).toBeInstanceOf(ParserError);
+    expect(error.message).toBe(MESSAGE);
+    expect(read).toBeLessThan(50);
     // The caller's stream is left for the caller to close.
     expect(stream.destroyed).toBe(false);
     stream.destroy();
   });
 
-  it('reads a stream up to the limit, and any without a limit', async () => {
+  it('testShortReadingStreamIsReadToItsEnd', async () => {
+    const xml = readFileSync(
+      samplePath('aggregate/!example.com!1538204542!1538463818.xml'),
+    );
+    const hundredBytesAtATime = async function* (): AsyncGenerator<Uint8Array> {
+      for (let offset = 0; offset < xml.length; offset += 100) {
+        yield new Uint8Array(xml.subarray(offset, offset + 100));
+      }
+    };
+    expect(
+      await parseReportFile(hundredBytesAtATime(), {
+        config: createParserConfig(OFFLINE),
+      }),
+    ).toMatchObject({ reportType: 'aggregate' });
+  });
+
+  it('testInputOfExactlyTheCapIsNotRejectedForSize', async () => {
+    const filePath = path.join(directory, 'cap.eml');
+    writeFileSync(filePath, '');
+    truncateSync(filePath, CAP);
+    const stream = async function* (): AsyncGenerator<Uint8Array> {
+      yield new Uint8Array(CAP);
+    };
+    for (const input of [filePath, new Uint8Array(CAP), stream()]) {
+      // oxlint-disable-next-line no-await-in-loop -- one after the other
+      const error = await errorOf(
+        parseReportFile(input, { config: createParserConfig(OFFLINE) }),
+      );
+      expect(error).toBeInstanceOf(ParserError);
+      expect(error.message).not.toBe(MESSAGE);
+    }
+  });
+
+  it('reads a stream up to the cap', async () => {
     const xml = readFileSync(
       samplePath('aggregate/!example.com!1538204542!1538463818.xml'),
     );
     const padded = async function* (): AsyncGenerator<Uint8Array> {
       yield new Uint8Array(xml);
-      yield new Uint8Array(MAX_DECOMPRESSED_REPORT_SIZE - xml.length).fill(
-        0x0a,
-      );
+      yield new Uint8Array(CAP - xml.length).fill(0x0a);
     };
     expect(
       await parseReportFile(padded(), { config: createParserConfig(OFFLINE) }),
@@ -958,11 +1062,11 @@ describe('report file size limit (not in parsedmarc)', () => {
       yield* padded();
       yield new Uint8Array(1).fill(0x0a);
     };
-    expect(
-      await parseReportFile(beyond(), {
+    await expect(
+      parseReportFile(beyond(), {
         config: createParserConfig({ ...OFFLINE, maxEmailSize: 0 }),
       }),
-    ).toMatchObject({ reportType: 'aggregate' });
+    ).rejects.toThrow(MESSAGE);
   });
 
   it('still parses report emails as files, where the email limit applies', async () => {

@@ -2,7 +2,7 @@
 // `parse_report_file()`, `_looks_like_email()`, `_describe_parse_failure()`
 // and `get_dmarc_reports_from_mbox()`.
 
-import { readFile, stat } from 'node:fs/promises';
+import { open, stat } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
 
 import { parseAggregateReportXml } from './aggregate';
@@ -12,7 +12,7 @@ import {
   type ParserConfigInput,
 } from './config';
 import {
-  EmailTooLargeError,
+  type EmailTooLargeError,
   emailTooLargeError,
   findEnrichmentError,
   InvalidAggregateReport,
@@ -28,8 +28,14 @@ import {
 import { MAGIC_GZIP, MAGIC_ZIP, startsWith } from './internal/magic';
 import { errorText, excOrigin } from './internal/py';
 import { logger } from './log';
-import { parallelMap, parseReportEmailTask } from './parallel';
+import {
+  checkParseTimeout,
+  emailTimeoutResult,
+  parallelMap,
+  parseReportEmailTask,
+} from './parallel';
 import { classifyParsedEmail, parseReportEmail } from './report-email';
+import { exceedsSizeCap, sizeCapText } from './report-limits';
 import { parseSmtpTlsReportJson } from './smtp-tls';
 import type {
   AggregateReport,
@@ -76,29 +82,40 @@ function codePointPrefix(text: string, count: number): string {
 }
 
 /**
+ * The start of `content` (512 characters at most) without leading
+ * whitespace, to sniff its format (parsedmarc's `_leading_text`).
+ */
+function leadingText(content: string | Uint8Array): string {
+  return pyLStrip(
+    typeof content === 'string'
+      ? codePointPrefix(content, SNIFF_LENGTH)
+      : decodeUtf8(content.subarray(0, SNIFF_LENGTH), 'replace'),
+  );
+}
+
+const messageOf = (error: Error | string): string =>
+  typeof error === 'string' ? error : error.message;
+
+/**
  * The reason a `parseReportFile()` call failed: only the parser for the
  * format the content resembles produced a meaningful error, so sniff the
  * leading non-whitespace text (parsedmarc's `_describe_parse_failure`).
  */
 export function describeParseFailure(
   content: string | Uint8Array,
-  aggregateError: Error,
-  smtpTlsError: Error,
-  emailError: Error,
+  aggregateError: Error | string,
+  smtpTlsError: Error | string,
+  emailError: Error | string,
 ): string {
-  const sniff = pyLStrip(
-    typeof content === 'string'
-      ? codePointPrefix(content, SNIFF_LENGTH)
-      : decodeUtf8(content.subarray(0, SNIFF_LENGTH), 'replace'),
-  );
+  const sniff = leadingText(content);
   if (sniff.startsWith('<')) {
-    return `Invalid aggregate report: ${aggregateError.message}`;
+    return `Invalid aggregate report: ${messageOf(aggregateError)}`;
   }
   if (sniff.startsWith('{')) {
-    return `Invalid SMTP TLS report: ${smtpTlsError.message}`;
+    return `Invalid SMTP TLS report: ${messageOf(smtpTlsError)}`;
   }
   if (looksLikeEmail(sniff)) {
-    return `Invalid report email: ${emailError.message}`;
+    return `Invalid report email: ${messageOf(emailError)}`;
   }
   return 'Not a recognized report format (not a DMARC aggregate XML report, an SMTP TLS JSON report, or a DMARC report email)';
 }
@@ -117,51 +134,101 @@ export interface ParseReportFileOptions extends ParserConfigInput {
   keepAlive?: (() => unknown) | null;
 }
 
-/**
- * The largest report file read: the email size limit, but never below the
- * 100 MiB decompression cap (a bare XML report can be that large). `null`
- * when `maxEmailSize` is 0 (no limit).
- */
-function maxReportFileSize(config: ParserConfig): number | null {
-  return config.maxEmailSize > 0
-    ? Math.max(config.maxEmailSize, MAX_DECOMPRESSED_REPORT_SIZE)
-    : null;
+/** An input over {@link MAX_DECOMPRESSED_REPORT_SIZE}, with the content check's message. */
+function tooLarge(): ParserError {
+  return new ParserError(sizeCapText(new Uint8Array()));
 }
 
-/** Read the whole content; a text stream fails like Python's `bytes` check. */
-async function readContent(
-  input: ReportFileInput,
-  maxSize: number | null,
+/**
+ * Read a file up to `limit` bytes (`_read_up_to`): a file that grows after
+ * its size was checked is still read no further than `limit`. The first
+ * buffer is sized from the file (one byte more, to see growth), so a small
+ * report doesn't allocate the whole cap.
+ */
+async function readFileUpTo(
+  filePath: string,
+  limit: number,
 ): Promise<Uint8Array> {
+  const handle = await open(filePath, 'r');
+  try {
+    const { size: fileSize } = await handle.stat();
+    const chunks: Uint8Array[] = [];
+    let total = 0;
+    let chunkSize = Math.min(limit, fileSize + 1);
+    while (total < limit) {
+      const chunk = new Uint8Array(Math.min(chunkSize, limit - total));
+      let filled = 0;
+      while (filled < chunk.length) {
+        // oxlint-disable-next-line no-await-in-loop -- one read after another
+        const { bytesRead } = await handle.read(
+          chunk,
+          filled,
+          chunk.length - filled,
+          null,
+        );
+        if (bytesRead === 0) {
+          break;
+        }
+        filled += bytesRead;
+      }
+      if (filled > 0) {
+        chunks.push(chunk.subarray(0, filled));
+        total += filled;
+      }
+      if (filled < chunk.length) {
+        break;
+      }
+      // The file grew since stat(): keep reading in larger chunks.
+      chunkSize = Math.max(chunkSize, 64 * 1024);
+    }
+    if (chunks.length === 1) {
+      return chunks[0] as Uint8Array;
+    }
+    const result = new Uint8Array(total);
+    let offset = 0;
+    for (const chunk of chunks) {
+      result.set(chunk, offset);
+      offset += chunk.length;
+    }
+    return result;
+  } finally {
+    await handle.close();
+  }
+}
+
+/**
+ * Read the content, refusing an input over
+ * {@link MAX_DECOMPRESSED_REPORT_SIZE} before holding it in memory: a path
+ * by its size, bytes by their length, a stream as soon as it passes the cap
+ * (left open for the caller). A text stream fails like Python's `bytes`
+ * check.
+ */
+async function readContent(input: ReportFileInput): Promise<Uint8Array> {
+  const cap = MAX_DECOMPRESSED_REPORT_SIZE;
   if (typeof input === 'string' || input instanceof URL) {
     const filePath = typeof input === 'string' ? input : fileURLToPath(input);
     logger.debug(`Parsing ${filePath}`);
-    if (maxSize !== null) {
-      const { size } = await stat(filePath);
-      if (size > maxSize) {
-        throw new EmailTooLargeError(
-          `File of ${size} bytes exceeds the ${maxSize} byte size limit (max_email_size)`,
-        );
-      }
+    if ((await stat(filePath)).size > cap) {
+      throw tooLarge();
     }
-    return new Uint8Array(await readFile(filePath));
+    return readFileUpTo(filePath, cap + 1);
   }
-  if (input instanceof Uint8Array) {
-    return input;
-  }
-  if (input instanceof ArrayBuffer) {
-    return new Uint8Array(input);
+  if (input instanceof Uint8Array || input instanceof ArrayBuffer) {
+    if (input.byteLength > cap) {
+      throw tooLarge();
+    }
+    return input instanceof Uint8Array ? input : new Uint8Array(input);
   }
   // A caller-supplied stream is read but never closed or cancelled, not even
-  // when over the limit: `for await` would call the iterator's `return()`.
+  // when over the cap: `for await` would call the iterator's `return()`.
   const stream = input as AsyncIterable<Uint8Array | string>;
   const iterator = stream[Symbol.asyncIterator]();
   const chunks: Uint8Array[] = [];
   let size = 0;
-  for (;;) {
+  while (size <= cap) {
     const { done, value: chunk } = await iterator.next();
     if (done) {
-      return new Uint8Array(Buffer.concat(chunks));
+      break;
     }
     if (typeof chunk === 'string') {
       // Python: `str.startswith(bytes)` on a text-mode file's content.
@@ -170,13 +237,21 @@ async function readContent(
       );
     }
     size += chunk.byteLength;
-    if (maxSize !== null && size > maxSize) {
-      throw new EmailTooLargeError(
-        `Stream of more than ${maxSize} bytes exceeds the byte size limit (max_email_size)`,
-      );
-    }
     chunks.push(chunk);
   }
+  if (size > cap) {
+    throw tooLarge();
+  }
+  return new Uint8Array(Buffer.concat(chunks));
+}
+
+/**
+ * A report error caused by an unusable IP database or IPinfo token: not the
+ * input's fault, so it is rethrown with its cause chain instead of becoming
+ * the input's parse failure (the CLI stops on it; not in parsedmarc).
+ */
+function isEnrichmentFailure(error: unknown): boolean {
+  return findEnrichmentError(error) !== null;
 }
 
 /** parsedmarc's `parse_aggregate_report_file()` on already-read content. */
@@ -202,8 +277,12 @@ async function parseAggregateContent(
  * email or bare report).
  *
  * A path is opened and closed here; a caller-supplied stream is read but
- * left for the caller to close. When no format matches, the
- * {@link ParserError} explains why, based on what the content looks like.
+ * left for the caller to close. An input over 32 MiB is refused before it
+ * is read into memory (`ParserError: the report is larger than 32 MiB`).
+ * Only the parsers the content's first character allows are tried (`<`: no
+ * SMTP TLS or email parser, `{`: no email parser); when none matches, the
+ * {@link ParserError} explains why, and its cause is a fresh error of the
+ * format the content resembles.
  */
 export async function parseReportFile(
   input: ReportFileInput,
@@ -211,48 +290,85 @@ export async function parseReportFile(
 ): Promise<ParsedReport> {
   const { keepAlive = null, ...configOptions } = options;
   const config = resolveParserConfig(configOptions);
-  const raw = await readContent(input, maxReportFileSize(config));
+  const raw = await readContent(input);
+  if (raw.byteLength > MAX_DECOMPRESSED_REPORT_SIZE) {
+    throw tooLarge();
+  }
   const content: string | Uint8Array =
     startsWith(raw, MAGIC_ZIP) || startsWith(raw, MAGIC_GZIP)
       ? extractReport(raw)
       : raw;
 
+  // Only each parser's message is kept, so the final error can explain why
+  // the input is invalid.
+  let aggregateMessage = '';
+  let smtpTlsMessage = '';
+  let emailMessage = '';
   try {
     return {
       reportType: 'aggregate',
       report: await parseAggregateContent(content, config, keepAlive),
     };
-  } catch (aggregateError) {
-    if (!(aggregateError instanceof InvalidAggregateReport)) {
-      throw aggregateError;
+  } catch (error) {
+    if (
+      !(error instanceof InvalidAggregateReport) ||
+      isEnrichmentFailure(error)
+    ) {
+      throw error;
     }
+    aggregateMessage = error.message;
+  }
+  const leading = leadingText(content);
+  if (leading.startsWith('<')) {
+    // JSON never begins with "<".
+    smtpTlsMessage = 'not JSON';
+  } else {
     try {
       return {
         reportType: 'smtp_tls',
         report: parseSmtpTlsReportJson(content, config),
       };
-    } catch (smtpTlsError) {
-      if (!(smtpTlsError instanceof InvalidSMTPTLSReport)) {
-        throw smtpTlsError;
+    } catch (error) {
+      if (!(error instanceof InvalidSMTPTLSReport)) {
+        throw error;
       }
+      smtpTlsMessage = error.message;
+    }
+  }
+  // An RFC 822 message begins with a header line, never "<" or "{".
+  if (!(leading.startsWith('<') || leading.startsWith('{'))) {
+    if (exceedsSizeCap(content)) {
+      // The email parser has no size cap of its own.
+      emailMessage = sizeCapText(content);
+    } else {
       try {
         return await parseReportEmail(content, { config, keepAlive });
-      } catch (emailError) {
-        if (!(emailError instanceof InvalidDMARCReport)) {
-          throw emailError;
+      } catch (error) {
+        if (
+          !(error instanceof InvalidDMARCReport) ||
+          isEnrichmentFailure(error)
+        ) {
+          throw error;
         }
-        throw new ParserError(
-          describeParseFailure(
-            content,
-            aggregateError,
-            smtpTlsError,
-            emailError,
-          ),
-          { cause: emailError },
-        );
+        emailMessage = error.message;
       }
     }
   }
+  const message = describeParseFailure(
+    content,
+    aggregateMessage,
+    smtpTlsMessage,
+    emailMessage,
+  );
+  let cause: Error;
+  if (leading.startsWith('<')) {
+    cause = new InvalidAggregateReport(aggregateMessage);
+  } else if (leading.startsWith('{')) {
+    cause = new InvalidSMTPTLSReport(smtpTlsMessage);
+  } else {
+    cause = new InvalidDMARCReport(emailMessage);
+  }
+  throw new ParserError(message, { cause });
 }
 
 /**
@@ -291,11 +407,13 @@ function mboxMessageTooLarge(
 }
 
 /**
- * An mbox message that failed to parse is logged and skipped. Unlike
- * parsedmarc, where any `ParserError` but `InvalidDMARCReport` ends the run
- * and loses the reports already parsed, whatever the rest of the file holds:
- * one bad attachment is such an error. A worker that crashed or timed out on
- * a message is skipped the same way. An {@link EnrichmentError} (an unusable
+ * An mbox message that failed to parse is logged and skipped. parsedmarc
+ * skips only `InvalidDMARCReport` and `InvalidSMTPTLSReport` (their message
+ * is logged as is, here too), and any other `ParserError` ends the run and
+ * loses the reports already parsed; tsdmarc skips every error, with its
+ * type. A message that ran past `parseTimeout` is a `ParseTimeoutError`, an
+ * `InvalidDMARCReport`. A worker that crashed or ran past `jobTimeout` on a
+ * message is skipped the same way. An {@link EnrichmentError} (an unusable
  * IP database, a revoked IPinfo token) ends the run instead: it would skip
  * every message.
  */
@@ -305,7 +423,10 @@ function handleMboxError(error: unknown, index: number): void {
   if (enrichmentError !== null) {
     throw enrichmentError;
   }
-  if (error instanceof InvalidDMARCReport) {
+  if (
+    error instanceof InvalidDMARCReport ||
+    error instanceof InvalidSMTPTLSReport
+  ) {
     logger.warning(sanitizeForLog(error.message));
     return;
   }
@@ -324,6 +445,13 @@ export interface GetDmarcReportsFromMboxOptions extends ParserConfigInput {
    * `config`). Reading, dedup and result assembly stay in the caller.
    */
   nProcs?: number;
+  /**
+   * Stop parsing a message after this many seconds and skip it with a
+   * warning, as an invalid message (`0`, the default: no limit). When set,
+   * messages are parsed in worker threads even with `nProcs` 1. A negative
+   * or non-finite value throws `ValueError`. Not part of `config`.
+   */
+  parseTimeout?: number;
 }
 
 /**
@@ -337,7 +465,8 @@ export async function getDmarcReportsFromMbox(
   input: string,
   options: GetDmarcReportsFromMboxOptions = {},
 ): Promise<ParsingResults> {
-  const { nProcs = 1, ...configOptions } = options;
+  const { nProcs = 1, parseTimeout = 0, ...configOptions } = options;
+  checkParseTimeout(parseTimeout);
   const config = resolveParserConfig(configOptions);
   const aggregateReports: AggregateReport[] = [];
   const failureReports: FailureReport[] = [];
@@ -358,7 +487,7 @@ export async function getDmarcReportsFromMbox(
     const totalMessages = messageKeys.length;
     logger.debug(`Found ${totalMessages} messages in ${input}`);
 
-    if (nProcs > 1 && totalMessages > 1) {
+    if (parseTimeout > 0 || (nProcs > 1 && totalMessages > 1)) {
       // Positions of the messages sent to workers, oldest first.
       const positions: number[] = [];
       async function* jobs(): AsyncGenerator<Uint8Array> {
@@ -380,6 +509,8 @@ export async function getDmarcReportsFromMbox(
       >(parseReportEmailTask(config), jobs(), nProcs, {
         onJobError: error =>
           error instanceof Error ? error : new Error(String(error)),
+        parseTimeout,
+        timeoutResult: emailTimeoutResult,
       })) {
         const index = positions.shift() ?? 0;
         if (result instanceof Error) {

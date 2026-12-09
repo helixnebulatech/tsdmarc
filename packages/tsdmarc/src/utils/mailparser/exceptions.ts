@@ -1,4 +1,4 @@
-// Port of the mail-parser 4.8.0 exceptions (`mailparser/exceptions.py`)
+// Port of the mail-parser 4.9.0 exceptions (`mailparser/exceptions.py`)
 // that the string parser can raise.
 
 /** mail-parser's `MailParserError`: base of its exceptions. */

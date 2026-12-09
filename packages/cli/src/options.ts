@@ -6,9 +6,14 @@ import {
   DEFAULT_JOB_TIMEOUT,
   DEFAULT_MAX_EMAIL_SIZE,
   DEFAULT_MAX_EXPANDED_EMAIL_SIZE,
+  DEFAULT_MAX_FAILED_LOOKUP_TIME_PER_REPORT,
   DEFAULT_MAX_FAILED_LOOKUPS_PER_REPORT,
   DEFAULT_MAX_LOOKUP_TIME_PER_REPORT,
   DEFAULT_MAX_HEADER_LINES,
+  DEFAULT_MAX_ADDRESS_HEADER_CHARS,
+  DEFAULT_MAX_BOUNDARY_TESTS,
+  DEFAULT_MAX_HEADER_FIELD_LENGTH,
+  DEFAULT_MAX_PART_DEPTH,
   DEFAULT_MAX_LOOKUPS_PER_REPORT,
   DEFAULT_MAX_MIME_PARTS,
   DEFAULT_MAX_NORMALIZED_RECORDS,
@@ -16,6 +21,7 @@ import {
   DEFAULT_MAX_WORKER_HEAP_MB,
   DEFAULT_MAX_XML_DEPTH,
   DEFAULT_MAX_XML_NODES,
+  DEFAULT_MAX_XML_TAG_LENGTH,
 } from 'tsdmarc';
 
 /** Values from the command line. */
@@ -87,6 +93,8 @@ export interface CliOptions {
   mailboxCheckTimeout: number | null;
   mailboxMaxUnsavedRetries: number | null;
   mailboxSince: string | null;
+  /** `[mailbox] attempts_file`, path expanded (`null`: no record). */
+  mailboxAttemptsFile: string | null;
   imapHost: string | null;
   imapSkipCertificateVerification: boolean;
   imapSsl: boolean;
@@ -248,26 +256,55 @@ export interface CliOptions {
   maxEmailSize: number;
   /** `[general] max_mime_parts` (0: no limit; not in parsedmarc). */
   maxMimeParts: number;
-  /** `[general] max_header_lines` (0: no limit; not in parsedmarc). */
+  /** `[general] max_header_lines` (0: no limit; mailsuite's `max_header_lines`). */
   maxHeaderLines: number;
+  /** `[general] max_part_depth` (0: no limit; mailsuite's `max_depth`). */
+  maxPartDepth: number;
+  /** `[general] max_boundary_tests` (0: no limit; mailsuite's `max_boundary_tests`). */
+  maxBoundaryTests: number;
+  /** `[general] max_header_field_length` (0: no limit; mailsuite's `max_header_field_length`). */
+  maxHeaderFieldLength: number;
+  /** `[general] max_address_header_chars` (0: no limit; mailsuite's `max_address_header_chars`). */
+  maxAddressHeaderChars: number;
   /** `[general] max_expanded_email_size` (0: no limit; not in parsedmarc). */
   maxExpandedEmailSize: number;
-  /** `[general] max_normalized_records` (0: no limit; not in parsedmarc). */
+  /** `[general] max_normalized_records` (0: no limit; parsedmarc's constant). */
   maxNormalizedRecords: number;
-  /** `[general] max_xml_depth` (0: no limit; not in parsedmarc). */
+  /** `[general] max_xml_depth` (0: no limit; parsedmarc's constant). */
   maxXmlDepth: number;
-  /** `[general] max_xml_nodes` (0: no limit; not in parsedmarc). */
+  /** `[general] max_xml_nodes` (0: no limit; parsedmarc's constant). */
   maxXmlNodes: number;
-  /** `[general] max_smtp_tls_report_size` (0: no limit; not in parsedmarc). */
+  /** `[general] max_xml_tag_length` (0: no limit; parsedmarc's constant). */
+  maxXmlTagLength: number;
+  /**
+   * `[general] max_smtp_tls_report_size` (0: only the 32 MiB report cap;
+   * not in parsedmarc).
+   *
+   * @deprecated parsedmarc 11.3.0 caps every report at 32 MiB.
+   */
   maxSmtpTlsReportSize: number;
   /** `[general] max_lookups_per_report` (0: no limit; not in parsedmarc). */
   maxLookupsPerReport: number;
-  /** `[general] max_failed_lookups_per_report` (0: no limit; not in parsedmarc). */
+  /**
+   * `[general] max_failed_lookups_per_report` (no longer used).
+   *
+   * @deprecated See `ParserOptions.maxFailedLookupsPerReport`.
+   */
   maxFailedLookupsPerReport: number;
-  /** `[general] max_lookup_time_per_report` in seconds (0: no limit; not in parsedmarc). */
+  /**
+   * `[general] max_failed_lookup_time_per_report` in seconds (0: no limit;
+   * parsedmarc's fixed `MAX_FAILED_REVERSE_DNS_SECONDS_PER_REPORT`).
+   */
+  maxFailedLookupTimePerReport: number;
+  /**
+   * `[general] max_lookup_time_per_report` in seconds (0: no limit;
+   * parsedmarc's fixed `MAX_REVERSE_DNS_SECONDS_PER_REPORT`).
+   */
   maxLookupTimePerReport: number;
   /** `[general] job_timeout` in seconds (0: no limit; not in parsedmarc). */
   jobTimeout: number;
+  /** `[general] parse_timeout` in seconds (0: no limit). */
+  parseTimeout: number;
   /** `[general] max_worker_heap_mb` (0: the runtime's; not in parsedmarc). */
   maxWorkerHeapMb: number;
   /** `[elasticsearch] max_indexes_per_report` (not in parsedmarc). */
@@ -280,9 +317,9 @@ export interface CliOptions {
   postgresqlPassword: string | null;
   postgresqlDatabase: string | null;
   postgresqlConnectionString: string | null;
-  /** `[postgresql] sslmode` (not in parsedmarc). */
+  /** `[postgresql] sslmode`, lowercased and validated. */
   postgresqlSslmode: string | null;
-  /** `[postgresql] sslrootcert`: a CA file or `system` (not in parsedmarc). */
+  /** `[postgresql] sslrootcert`: a CA file, or `system`. */
   postgresqlSslrootcert: string | null;
   /** `[postgresql] sslcert` (not in parsedmarc). */
   postgresqlSslcert: string | null;
@@ -359,6 +396,7 @@ export function createOptions(args: Partial<CliArgs> = {}): CliOptions {
     mailboxCheckTimeout: 30,
     mailboxMaxUnsavedRetries: 2,
     mailboxSince: null,
+    mailboxAttemptsFile: null,
     imapHost: null,
     imapSkipCertificateVerification: false,
     imapSsl: true,
@@ -507,15 +545,22 @@ export function createOptions(args: Partial<CliArgs> = {}): CliOptions {
     maxEmailSize: DEFAULT_MAX_EMAIL_SIZE,
     maxMimeParts: DEFAULT_MAX_MIME_PARTS,
     maxHeaderLines: DEFAULT_MAX_HEADER_LINES,
+    maxPartDepth: DEFAULT_MAX_PART_DEPTH,
+    maxBoundaryTests: DEFAULT_MAX_BOUNDARY_TESTS,
+    maxHeaderFieldLength: DEFAULT_MAX_HEADER_FIELD_LENGTH,
+    maxAddressHeaderChars: DEFAULT_MAX_ADDRESS_HEADER_CHARS,
     maxExpandedEmailSize: DEFAULT_MAX_EXPANDED_EMAIL_SIZE,
     maxNormalizedRecords: DEFAULT_MAX_NORMALIZED_RECORDS,
     maxXmlDepth: DEFAULT_MAX_XML_DEPTH,
     maxXmlNodes: DEFAULT_MAX_XML_NODES,
+    maxXmlTagLength: DEFAULT_MAX_XML_TAG_LENGTH,
     maxSmtpTlsReportSize: DEFAULT_MAX_SMTP_TLS_REPORT_SIZE,
     maxLookupsPerReport: DEFAULT_MAX_LOOKUPS_PER_REPORT,
     maxFailedLookupsPerReport: DEFAULT_MAX_FAILED_LOOKUPS_PER_REPORT,
+    maxFailedLookupTimePerReport: DEFAULT_MAX_FAILED_LOOKUP_TIME_PER_REPORT,
     maxLookupTimePerReport: DEFAULT_MAX_LOOKUP_TIME_PER_REPORT,
     jobTimeout: DEFAULT_JOB_TIMEOUT,
+    parseTimeout: 0,
     maxWorkerHeapMb: DEFAULT_MAX_WORKER_HEAP_MB,
     elasticsearchMaxIndexesPerReport: null,
     opensearchMaxIndexesPerReport: null,

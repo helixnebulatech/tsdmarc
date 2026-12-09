@@ -22,7 +22,7 @@ For each IP lookup, `tsdmarc` uses the first of:
 `loadIpDb()` is what downloads the database. The CLI calls it at startup; library code calls it when it wants an up-to-date copy. It selects the first of:
 
 1. `localFilePath` (CLI: `ip_db_path`), if the file exists.
-2. A fresh download from parsedmarc's repository (or `url`, CLI: `ipinfo_url`), cached per user in `$XDG_CACHE_HOME/tsdmarc`, `~/.cache/tsdmarc` or `%LOCALAPPDATA%\tsdmarc`. Skipped with `offline` or `alwaysUseLocalFile` (CLI: `offline`, `always_use_local_files`).
+2. A fresh download from parsedmarc's repository (or `url`, CLI: `ipinfo_url`), cached per user in `$XDG_CACHE_HOME/tsdmarc`, `~/.cache/tsdmarc` or `%LOCALAPPDATA%\tsdmarc\cache` (a temporary directory for the run when that directory is unsafe to use). Skipped with `offline` or `alwaysUseLocalFile` (CLI: `offline`, `always_use_local_files`).
 3. A previously cached download.
 4. This package.
 

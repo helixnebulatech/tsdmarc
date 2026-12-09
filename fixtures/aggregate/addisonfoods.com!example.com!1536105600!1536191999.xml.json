@@ -1,6 +1,6 @@
 {
   "csv": "xml_schema,org_name,org_email,org_extra_contact_info,report_id,begin_date,end_date,normalized_timespan,errors,domain,adkim,aspf,p,sp,np,pct,fo,testing,discovery_method,source_ip_address,source_country,source_reverse_dns,source_base_domain,source_name,source_type,source_asn,source_as_name,source_as_domain,count,spf_aligned,dkim_aligned,dmarc_aligned,disposition,policy_override_reasons,policy_override_comments,envelope_from,header_from,envelope_to,dkim_domains,dkim_selectors,dkim_results,spf_domains,spf_scopes,spf_results\r\n1.0,addisonfoods.com,postmaster@addisonfoods.com,,3ceb5548498640beaeb47327e202b0b9,2018-09-05 00:00:00,2018-09-05 23:59:59,False,,example.com,r,r,none,none,,100,0,,,109.203.100.17,GB,,,Node4,MSP,31727,Node4 Limited,node4.co.uk,1,False,False,False,none,,,example.com,example.com,,toptierhighticket.club,default,pass,,,\r\n",
-  "parsedmarc": "11.2.1",
+  "parsedmarc": "11.3.0",
   "result": {
     "report": {
       "policy_published": {

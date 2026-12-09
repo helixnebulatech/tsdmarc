@@ -258,7 +258,10 @@ function parseUri(uri: string, prefix: string): Map<string, string> {
   const hostPort = pathStart === -1 ? rest : rest.slice(0, pathStart);
   const path = pathStart === -1 ? '' : rest.slice(pathStart + 1);
 
-  const [host, port] = splitHostPort(hostPort, uri);
+  // Like libpq, a host list gives comma-separated `host` and `port` values.
+  const entries = hostPort.split(',').map(entry => splitHostPort(entry, uri));
+  const host = entries.map(([entryHost]) => entryHost).join(',');
+  const port = entries.map(([, entryPort]) => entryPort).join(',');
   if (host !== '') {
     parameters.set('host', uriDecode(host));
   }
@@ -270,6 +273,99 @@ function parseUri(uri: string, prefix: string): Map<string, string> {
   }
   parseUriQuery(query, parameters);
   return parameters;
+}
+
+const ASCII_DIGITS = /^[0-9]+$/u;
+const LEADING_WHITESPACE = /^\s+/u;
+
+/**
+ * Whether a connection string is in libpq's URI form (parsedmarc's
+ * `_is_uri()`). libpq itself recognizes only the exact lowercase prefixes at
+ * the very start; this also ignores case and leading whitespace: such a
+ * string fails libpq's keyword/value parse anyway, so treating it as a URI
+ * only refuses it with a different fixed message.
+ */
+export function isUri(connectionString: string): boolean {
+  const start = connectionString.replace(LEADING_WHITESPACE, '').toLowerCase();
+  return URI_PREFIXES.some(prefix => start.startsWith(prefix));
+}
+
+/**
+ * Whether one `host[:port]` entry of a URI authority has no port, an empty
+ * one (`db:`, which libpq parses as no port) or an all-digit one. A
+ * bracketed IPv6 address is skipped first, so its colons are not taken for a
+ * port separator (parsedmarc's `_port_is_numeric()`).
+ */
+function portIsNumeric(hostPort: string): boolean {
+  let entry = hostPort.trim();
+  if (entry.startsWith('[')) {
+    const close = entry.indexOf(']');
+    entry = close === -1 ? '' : entry.slice(close + 1);
+  }
+  if (!entry.includes(':')) {
+    return true;
+  }
+  const port = entry.slice(entry.lastIndexOf(':') + 1);
+  return port === '' || ASCII_DIGITS.test(port);
+}
+
+/** Python's `str.partition()`. */
+function partition(text: string, separator: string): [string, string, string] {
+  const index = text.indexOf(separator);
+  return index === -1
+    ? [text, '', '']
+    : [text.slice(0, index), separator, text.slice(index + separator.length)];
+}
+
+/**
+ * Whether a URI connection string looks like its user name or password holds
+ * an unencoded `@` or `/` (parsedmarc's `_has_unencoded_at()`).
+ *
+ * The scan mirrors libpq's URI parser: the userinfo runs from `://` to the
+ * first `@` or `/`; when `@` comes first, the host list runs to the next `/`
+ * or `?` and the database name from that `/` to the next `?`. So the rest of
+ * a password containing an unencoded `@` lands in the host, the port, the
+ * database name or a query parameter, and a password containing an unencoded
+ * `/` ends the authority early. The string is refused when, with userinfo,
+ * the text from it to the next `/` holds another `@`, or the database name
+ * holds an `@`; and, without userinfo, when the database name holds an `@`,
+ * or an `@` follows an authority whose port is not a number. An `@` in a
+ * query value after a `/` (a certificate path) is not refused, and neither
+ * are two shapes that read like legitimate strings (an empty or all-digit
+ * password before a `/` with the `@` only in a query value, and a password
+ * with an `@`, then a `?`, then a `/`).
+ *
+ * This refusal names the common mistake; it does not keep the password out
+ * of the logs: every value parsed from a connection string is withheld from
+ * the startup warning and the connection errors, whatever its shape.
+ */
+export function hasUnencodedAt(connectionString: string): boolean {
+  const rest = partition(connectionString, '://')[2];
+  const first = rest.search(/[@/]/u);
+  if (first === -1) {
+    return false;
+  }
+  if (rest.charAt(first) === '@') {
+    const [segment, slash, tail] = partition(rest.slice(first + 1), '/');
+    if (segment.includes('@')) {
+      return true;
+    }
+    // A "?" before the "/" puts that "/" in a query value.
+    return (
+      slash !== '' &&
+      !segment.includes('?') &&
+      partition(tail, '?')[0].includes('@')
+    );
+  }
+  const [authority, question] = partition(rest.slice(0, first), '?');
+  const tail = rest.slice(first + 1);
+  if (question === '' && partition(tail, '?')[0].includes('@')) {
+    return true;
+  }
+  return (
+    tail.includes('@') &&
+    !authority.split(',').every(entry => portIsNumeric(entry))
+  );
 }
 
 /**

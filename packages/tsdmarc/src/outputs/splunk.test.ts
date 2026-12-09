@@ -576,11 +576,12 @@ describe('saveFailureReportsToSplunk', () => {
 });
 
 describe('saveSmtpTlsReportsToSplunk', () => {
-  // HEC answers for the whole request, so a bare NaN from one reporter would
-  // fail the other events of the POST. Numbers stay allowed in the optional
-  // failure-details fields, which outputs store as text.
+  // HEC answers for the whole request, so a bare NaN would fail the other
+  // events of the POST. The parser now rejects numbers in the optional
+  // failure-details fields (parsedmarc 11.3.0), so only a hand-built report
+  // can carry one.
   it.each(['NaN', 'Infinity', '-Infinity', '1e999'])(
-    'sends strict JSON for a reporter-supplied %s',
+    'sends strict JSON for a hand-built %s',
     async literal => {
       const report = parseSmtpTlsReportJson(
         JSON.stringify({
@@ -607,8 +608,14 @@ describe('saveSmtpTlsReportsToSplunk', () => {
               ],
             },
           ],
-        }).replace('"PLACEHOLDER"', literal),
+        }),
       );
+      const details = report.policies[0]?.failureDetails?.[0] as unknown as
+        | Record<string, unknown>
+        | undefined;
+      if (details !== undefined) {
+        details.failureReasonCode = Number(literal);
+      }
       await client().saveSmtpTlsReportsToSplunk([report, smtpTlsReport()]);
       const events = sentEvents();
       expect(events).toHaveLength(2);
@@ -658,6 +665,45 @@ describe('saveSmtpTlsReportsToSplunk', () => {
       expect(warnings[0]).not.toContain('\n');
     },
   );
+
+  // Port of TestSmtpTlsTimestampErrorIsSplunkError (GHSA-4272-4r8g-6c5h),
+  // adapted: parsedmarc 11.3 raises SplunkError for a begin_date that does
+  // not convert, which loses the batch's SMTP TLS events; tsdmarc sends the
+  // report without `time` (Differences from parsedmarc), and never a
+  // non-SplunkError.
+  it.each([5, 'not a date'])(
+    'sends a report whose begin_date %j does not convert, without a time',
+    async beginDate => {
+      const bad = { ...smtpTlsReport(), beginDate } as unknown as SMTPTLSReport;
+      await expect(
+        client().saveSmtpTlsReportsToSplunk([bad]),
+      ).resolves.toBeUndefined();
+      const events = sentEvents();
+      expect(events).toHaveLength(1);
+      expect(events[0]).not.toHaveProperty('time');
+    },
+  );
+
+  it('logs the skipped verification before the begin_date warning', async () => {
+    const hec = new HECClient('http://h:8088', 't', 'dmarc', {
+      verify: false,
+    });
+    const bad = {
+      ...smtpTlsReport(),
+      beginDate: 'not a date',
+    } as unknown as SMTPTLSReport;
+    await hec.saveSmtpTlsReportsToSplunk(bad);
+    expect(
+      logs.output.filter(
+        line =>
+          line.includes('Skipping certificate verification') ||
+          line.includes('without an event time'),
+      ),
+    ).toEqual([
+      'DEBUG:tsdmarc:Skipping certificate verification for Splunk HEC',
+      'WARNING:tsdmarc:Sending SMTP TLS report to Splunk without an event time: invalid begin_date not a date',
+    ]);
+  });
 
   it('normalizes a single report to a list', async () => {
     await client().saveSmtpTlsReportsToSplunk(smtpTlsReport());

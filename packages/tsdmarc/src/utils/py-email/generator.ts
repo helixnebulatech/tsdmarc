@@ -4,8 +4,7 @@
 
 import { randomBytes } from 'node:crypto';
 
-import { EmailTooLargeError } from '../../errors';
-import { pyRepr } from '../py-str';
+import { pyLen, pyRepr } from '../py-str';
 import { charsetName, hasSurrogates } from './charset';
 import { HeaderWriteError } from './errors';
 import { encodeHeaderValue } from './header';
@@ -20,62 +19,85 @@ type Munge = readonly [cte: string, contentType: string];
 const NL = '\n';
 const CR_LINE_END = /\r\n?/gu;
 const NEWLINE_WITHOUT_FWSP = /\r\n[^ \t]|\r[^ \n\t]|\n[^ \t]/u;
-// oxlint-disable-next-line no-control-regex -- the whole Latin-1 range
-const BEYOND_LATIN_1 = /[^\u0000-\u00ff]/u;
 
 /**
- * Flattened text of messages already written, shared by the `asString()`
- * calls of one walk over a message tree. Without it, flattening the first
- * part of every multipart on the way down a deeply nested message rewrites
- * the same subtree again at every level.
- *
- * Python holds one flattened level at a time; this cache holds them all, and
- * reading a rope makes the engine keep a flat copy of it. So `maxTotal`
- * (`maxExpandedEmailSize`, 0 for no limit) bounds the text of all levels
- * together, size × depth, which the size of the email does not. Text with a
- * character outside Latin-1 takes two bytes per character in the engine,
- * so its characters count twice: the limit is on memory, not on a count
- * the sender can double by choosing the characters.
+ * Where the characters the generator writes are counted: mail-parser's
+ * `SerializationBudget` counts every write to every buffer, in Python code
+ * points, and every message flattened (`_BudgetGenerator`). `spend()`
+ * throws when a write does not fit.
  */
-export class FlattenCache {
-  private readonly texts = new Map<Message, string>();
-  private readonly maxTotal: number;
-  private total = 0;
+export interface WriteBudget {
+  spend: (characters: number, nodes: number) => void;
+}
 
-  constructor(maxTotal = 0) {
-    this.maxTotal = maxTotal;
+/**
+ * One generator buffer (Python's `StringIO`): the pieces written to it and,
+ * with a budget, how many code points they hold.
+ */
+class Output {
+  readonly pieces: string[] = [];
+  size = 0;
+  readonly budget: WriteBudget | null;
+
+  constructor(budget: WriteBudget | null) {
+    this.budget = budget;
   }
 
-  get(message: Message): string | undefined {
-    return this.texts.get(message);
-  }
-
-  add(message: Message, text: string): void {
-    this.total += BEYOND_LATIN_1.test(text) ? 2 * text.length : text.length;
-    if (this.maxTotal > 0 && this.total > this.maxTotal) {
-      throw new EmailTooLargeError(
-        `Flattening the email's nested parts exceeds the ${this.maxTotal} character limit (max_expanded_email_size)`,
-      );
+  /** `write(text)`; `length` is its length in code points, when known. */
+  write(text: string, length?: number): void {
+    if (this.budget !== null) {
+      const characters = length ?? pyLen(text);
+      this.budget.spend(characters, 0);
+      this.size += characters;
     }
-    this.texts.set(message, text);
-  }
-
-  /** Let go of a text no later `asString()` will ask for. */
-  delete(message: Message): void {
-    this.texts.delete(message);
+    this.pieces.push(text);
   }
 }
+
+/** Count the writes of `_write_lines()`: each line, then NL, the last line if not empty. */
+function spendLines(output: Output, text: string): void {
+  const { budget } = output;
+  if (budget === null) {
+    return;
+  }
+  let start = 0;
+  let index = 0;
+  while (index < text.length) {
+    const code = text.charCodeAt(index);
+    if (code !== LF_CODE && code !== CR_CODE) {
+      index += 1;
+      continue;
+    }
+    const line = pyLen(text.slice(start, index));
+    budget.spend(line, 0);
+    budget.spend(NL.length, 0);
+    output.size += line + NL.length;
+    index += code === CR_CODE && text.charCodeAt(index + 1) === LF_CODE ? 2 : 1;
+    start = index;
+  }
+  if (start < text.length) {
+    const last = pyLen(text.slice(start));
+    budget.spend(last, 0);
+    output.size += last;
+  }
+}
+
+const LF_CODE = 0x0a;
+const CR_CODE = 0x0d;
 
 // Python joins `text.splitlines()` with NL, the last line only followed by
 // NL if not empty: the same as rewriting the other line endings.
-function writeLines(output: string[], text: string): void {
+function writeLines(output: Output, text: string): void {
   if (!text) {
     return;
   }
-  output.push(text.includes('\r') ? text.replace(CR_LINE_END, NL) : text);
+  spendLines(output, text);
+  output.pieces.push(
+    text.includes('\r') ? text.replace(CR_LINE_END, NL) : text,
+  );
 }
 
-function writeHeaders(output: string[], message: Message): void {
+function writeHeaders(output: Output, message: Message): void {
   for (const [name, value] of message.rawItems()) {
     const folded = `${name}: ${encodeHeaderValue(name, value)}${NL}`;
     // compat32 sets verify_generated_headers.
@@ -84,12 +106,12 @@ function writeHeaders(output: string[], message: Message): void {
         `folded header contains newline: ${pyRepr(folded)}`,
       );
     }
-    output.push(folded);
+    output.write(folded);
   }
-  output.push(NL);
+  output.write(NL);
 }
 
-function handleText(output: string[], message: Message): Munge | null {
+function handleText(output: Output, message: Message): Munge | null {
   let payload = message.getPayload();
   if (payload === null) {
     return null;
@@ -115,37 +137,34 @@ function handleText(output: string[], message: Message): Munge | null {
   return munge;
 }
 
-function handleMultipart(
-  output: string[],
-  message: Message,
-  cache: FlattenCache | null,
-): void {
+function handleMultipart(output: Output, message: Message): void {
   const subparts = message.getPayload();
   if (typeof subparts === 'string') {
-    output.push(subparts);
+    output.write(subparts);
     return;
   }
-  const texts = (subparts ?? []).map(part => flatten(part, cache));
+  const texts = (subparts ?? []).map(part => flattenSized(part, output.budget));
   let boundary = message.getBoundary();
   if (!boundary) {
     // Only `boundary=""` gets here: Python makes up a random boundary and
     // writes it into the Content-Type header.
-    boundary = makeBoundary(texts.join(NL));
+    boundary = makeBoundary(texts.map(([text]) => text).join(NL));
     message.setBoundary(boundary);
   }
   if (message.preamble !== null) {
     writeLines(output, message.preamble);
-    output.push(NL);
+    output.write(NL);
   }
-  output.push(`--${boundary}${NL}`);
+  output.write(`--${boundary}${NL}`);
   const [first, ...rest] = texts;
   if (first !== undefined) {
-    output.push(first);
+    output.write(...first);
   }
   for (const text of rest) {
-    output.push(`${NL}--${boundary}${NL}`, text);
+    output.write(`${NL}--${boundary}${NL}`);
+    output.write(...text);
   }
-  output.push(`${NL}--${boundary}--${NL}`);
+  output.write(`${NL}--${boundary}--${NL}`);
   if (message.epilogue !== null) {
     writeLines(output, message.epilogue);
   }
@@ -176,65 +195,59 @@ function makeBoundary(text: string): string {
   }
 }
 
-function handleDeliveryStatus(
-  output: string[],
-  message: Message,
-  cache: FlattenCache | null,
-): void {
+function handleDeliveryStatus(output: Output, message: Message): void {
   const blocks: string[] = [];
   const payload = message.getPayload();
   for (const part of Array.isArray(payload) ? payload : []) {
-    const text = flatten(part, cache);
+    const [text] = flattenSized(part, output.budget);
     const lines = text.split(NL);
     blocks.push(lines.at(-1) === '' ? lines.slice(0, -1).join(NL) : text);
   }
-  output.push(blocks.join(NL));
+  output.write(blocks.join(NL));
 }
 
-function handleMessage(
-  output: string[],
-  message: Message,
-  cache: FlattenCache | null,
-): void {
+function handleMessage(output: Output, message: Message): void {
   const { payload } = message;
   if (Array.isArray(payload)) {
     const first = payload[0];
     if (first === undefined) {
       throw new RangeError('list index out of range');
     }
-    output.push(flatten(first, cache));
+    output.write(...flattenSized(first, output.budget));
   } else if (payload !== null) {
-    output.push(payload);
+    output.write(payload);
   }
 }
 
-function dispatch(
-  output: string[],
-  message: Message,
-  cache: FlattenCache | null,
-): Munge | null {
+function dispatch(output: Output, message: Message): Munge | null {
   const main = message.getContentMaintype();
   const sub = message.getContentSubtype();
   if (main === 'multipart') {
-    handleMultipart(output, message, cache);
+    handleMultipart(output, message);
   } else if (main === 'message' && sub === 'delivery-status') {
-    handleDeliveryStatus(output, message, cache);
+    handleDeliveryStatus(output, message);
   } else if (main === 'message') {
-    handleMessage(output, message, cache);
+    handleMessage(output, message);
   } else {
     return handleText(output, message);
   }
   return null;
 }
 
-/** Flatten one message: headers, blank line, body. */
-function flatten(message: Message, cache: FlattenCache | null): string {
-  const cached = cache?.get(message);
-  if (cached !== undefined) {
-    return cached;
+/**
+ * Flatten one message: headers, blank line, body. With a budget, also its
+ * length in code points; Python writes the body to a buffer of its own,
+ * then the headers and that buffer to the output, every write counted.
+ */
+function flattenSized(
+  message: Message,
+  budget: WriteBudget | null,
+): [text: string, length: number] {
+  if (budget !== null) {
+    budget.spend(0, 1);
   }
-  const body: string[] = [];
-  const munge = dispatch(body, message, cache);
+  const body = new Output(budget);
+  const munge = dispatch(body, message);
   let headers = message;
   if (munge !== null) {
     headers = message.copy();
@@ -245,26 +258,32 @@ function flatten(message: Message, cache: FlattenCache | null): string {
     }
     headers.replaceHeader('content-type', munge[1]);
   }
-  const output: string[] = [];
+  const output = new Output(budget);
   writeHeaders(output, headers);
+  // `self._fp.write(sfp.getvalue())`.
+  budget?.spend(body.size, 0);
   // The body is appended with `+`, not joined: engines keep the sub-parts'
   // text as shared pieces (ropes) instead of copying it at every level.
-  let text = output.join('');
-  for (const piece of body) {
+  let text = output.pieces.join('');
+  for (const piece of body.pieces) {
     text += piece;
   }
-  cache?.add(message, text);
-  return text;
+  return [text, output.size + body.size];
+}
+
+/** `msg.as_string()` (compat32, no Unix From line). */
+export function asString(message: Message): string {
+  return flattenSized(message, null)[0];
 }
 
 /**
- * `msg.as_string()` (compat32, no Unix From line). Calls that share a
- * `cache` reuse each other's flattened parts; only share it while the
- * messages are not modified.
+ * mail-parser's `bounded_flatten()`: `msg.as_string()` with every write and
+ * every message flattened charged to `budget`, which throws when one does
+ * not fit. Returns the text and its length in code points.
  */
-export function asString(
+export function boundedAsString(
   message: Message,
-  cache: FlattenCache | null = null,
-): string {
-  return flatten(message, cache);
+  budget: WriteBudget,
+): [text: string, length: number] {
+  return flattenSized(message, budget);
 }

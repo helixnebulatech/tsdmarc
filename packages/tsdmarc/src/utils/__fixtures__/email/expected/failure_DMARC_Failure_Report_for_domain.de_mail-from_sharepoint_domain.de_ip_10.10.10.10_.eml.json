@@ -33,12 +33,12 @@
         "Memo;\n name=Form",
         "CN=Servername/O=DOMAIN;\n type=501; flags=44; name=$UpdatedBy",
         "CN=Servername/O=DOMAIN,\n\tCN=DE9899SL4/O=DOMAIN;\n type=501; flags=0; name=RouteServers",
-        "01-Oct-2018 11:20:27 CEDT/01-Oct-2018 11:20:27 CEDT, 01-Oct-2018 11:20:27 CEDT/01-Oct-2018 11:20:27 CEDT; type=401; flags=0; name=RouteTimes",
+        "01-Oct-2018 11:20:27 CEDT/01-Oct-2018 11:20:27 CEDT, 01-Oct-2018 11:20:27 CEDT/01-Oct-2018 11:20:27 CEDT;\n type=401; flags=0; name=RouteTimes",
         "587285BA:CB01D107-C1258319:00334FCF;\n type=4; name=$Orig",
         ";\n type=501; name=Categories",
         ";\n type=401; name=$Revisions",
         "Mon, 1 Oct 2018 11:20:27 +0200;\n type=400; name=DeliveredDate",
-        "This is an email abuse report for an email message received from IP 10.2.30.102 on Mon, 01 Oct 2018; flags=6; name=$Abstract",
+        "This is an email abuse report for an email message received from IP 10.2.30.102 on Mon, 01 Oct 2018;\n flags=6; name=$Abstract",
         "587285BA:CB01D107-C1258319:00334FCF;\n type=4; name=$TUA",
         "1;\n name=$NoteHasNativeMIME"
       ]
@@ -86,12 +86,12 @@
       "Memo;\n name=Form",
       "CN=Servername/O=DOMAIN;\n type=501; flags=44; name=$UpdatedBy",
       "CN=Servername/O=DOMAIN,\n\tCN=DE9899SL4/O=DOMAIN;\n type=501; flags=0; name=RouteServers",
-      "01-Oct-2018 11:20:27 CEDT/01-Oct-2018 11:20:27 CEDT, 01-Oct-2018 11:20:27 CEDT/01-Oct-2018 11:20:27 CEDT; type=401; flags=0; name=RouteTimes",
+      "01-Oct-2018 11:20:27 CEDT/01-Oct-2018 11:20:27 CEDT, 01-Oct-2018 11:20:27 CEDT/01-Oct-2018 11:20:27 CEDT;\n type=401; flags=0; name=RouteTimes",
       "587285BA:CB01D107-C1258319:00334FCF;\n type=4; name=$Orig",
       ";\n type=501; name=Categories",
       ";\n type=401; name=$Revisions",
       "Mon, 1 Oct 2018 11:20:27 +0200;\n type=400; name=DeliveredDate",
-      "This is an email abuse report for an email message received from IP 10.2.30.102 on Mon, 01 Oct 2018; flags=6; name=$Abstract",
+      "This is an email abuse report for an email message received from IP 10.2.30.102 on Mon, 01 Oct 2018;\n flags=6; name=$Abstract",
       "587285BA:CB01D107-C1258319:00334FCF;\n type=4; name=$TUA",
       "1;\n name=$NoteHasNativeMIME"
     ]

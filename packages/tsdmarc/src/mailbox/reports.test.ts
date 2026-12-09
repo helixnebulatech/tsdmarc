@@ -37,11 +37,13 @@ import { captureLogs, DEBUG, ERROR, type LogCapture, WARNING } from '../log';
 import type * as ParallelModule from '../parallel';
 import type { ParallelTask } from '../parallel';
 import type * as ReportEmailModule from '../report-email';
+import { getDmarcReportsFromMbox } from '../report-file';
 import { samplePath } from '../test/fixtures';
 import type { ParsedReport, ParsingResults } from '../types';
 import { ValueError } from '../utils/email';
 import { configureIpinfoApi } from '../utils/ip-info';
 import { HeaderWriteError, RecursionError } from '../utils/py-email/errors';
+import { attemptKey, MAX_PARSE_ATTEMPTS } from './attempts';
 import {
   type FetchMessageOptions,
   type FetchMessagesOptions,
@@ -68,7 +70,19 @@ const emailJob = vi.hoisted(() => ({ name: null as string | null }));
 
 const parsedEmail = vi.hoisted(() => ({
   fixed: null as ParsedReport | null,
+  /** Called with each email parsed on the calling thread. */
+  onParse: null as ((content: unknown) => void) | null,
 }));
+
+/** Each `parallelMap()` call: its worker count, parseTimeout and jobs. */
+const parallelCalls = vi.hoisted(
+  () =>
+    [] as {
+      nProcs: number;
+      parseTimeout: number;
+      jobs: unknown[];
+    }[],
+);
 
 // Stands in for parsing where a test needs a lot of reports quickly.
 vi.mock('../report-email', async importOriginal => {
@@ -77,8 +91,10 @@ vi.mock('../report-email', async importOriginal => {
     ...actual,
     parseReportEmail: async (
       ...args: Parameters<typeof actual.parseReportEmail>
-    ): Promise<ParsedReport> =>
-      parsedEmail.fixed ?? (await actual.parseReportEmail(...args)),
+    ): Promise<ParsedReport> => {
+      parsedEmail.onParse?.(args[0]);
+      return parsedEmail.fixed ?? (await actual.parseReportEmail(...args));
+    },
   };
 });
 
@@ -87,6 +103,24 @@ vi.mock('../parallel', async importOriginal => {
   const actual = await importOriginal<typeof ParallelModule>();
   return {
     ...actual,
+    parallelMap: <J, R>(
+      ...args: Parameters<typeof actual.parallelMap<J, R>>
+    ): AsyncGenerator<R> => {
+      const [task, jobs, nProcs, options = {}] = args;
+      const seen: unknown[] = [];
+      parallelCalls.push({
+        nProcs,
+        parseTimeout: options.parseTimeout ?? 0,
+        jobs: seen,
+      });
+      async function* noted(): AsyncGenerator<J> {
+        for await (const job of jobs) {
+          seen.push(job);
+          yield job;
+        }
+      }
+      return actual.parallelMap(task, noted(), nProcs, options);
+    },
     parseReportEmailTask: (config: ParserConfig): ParallelTask =>
       emailJob.name === null
         ? actual.parseReportEmailTask(config)
@@ -118,11 +152,14 @@ beforeEach(() => {
   // be dropped, and a stale retry count would move messages early.
   SEEN_AGGREGATE_REPORT_IDS.clear();
   FAILED_SAVE_ATTEMPTS.clear();
+  parallelCalls.length = 0;
 });
 
 afterEach(() => {
   capture?.restore();
   capture = null;
+  parsedEmail.onParse = null;
+  emailJob.name = null;
   FAILED_SAVE_ATTEMPTS.clear();
   vi.useRealTimers();
   rmSync(tmp, { recursive: true, force: true });
@@ -1425,8 +1462,9 @@ describe('poison messages', () => {
 
   for (const nProcs of [1, 2]) {
     it(`moves messages the parser rejects to Invalid and goes on (nProcs ${nProcs})`, async () => {
-      // GHSA-qxwv-2vwj-v828: parseReportEmail() turns the RecursionError and
-      // HeaderWriteError of re-serializing a part into a ParserError.
+      // GHSA-qxwv-2vwj-v828: parseReportEmail() turns the HeaderWriteError
+      // of re-serializing a part into a ParserError; the message limits
+      // (parsedmarc 11.3.0) reject the deep nesting before parsing it.
       const conn = new FakeConnection('gmail', {
         a: deeplyNestedMessage(260),
         b: HEADER_WRITE_POISON,
@@ -1443,9 +1481,11 @@ describe('poison messages', () => {
         ['b', 'Archive/Invalid'],
         ['c', 'Archive/Aggregate'],
       ]);
-      expect(capture.output).toContain(
-        'WARNING:tsdmarc:Unable to parse message with subject "x": maximum recursion depth exceeded',
-      );
+      expect(
+        capture.output.some(line =>
+          line.includes('Message rejected: Message exceeds max_depth (100)'),
+        ),
+      ).toBe(true);
       expect(
         capture.output.some(line =>
           line.startsWith(
@@ -1485,13 +1525,14 @@ describe('poison messages', () => {
         expect(await count(conn, 'INBOX')).toBe(0);
         expect(await count(conn, 'Archive/Invalid')).toBe(2);
         expect(await count(conn, 'Archive/Aggregate')).toBe(1);
-        expect(
-          capture.output.filter(line =>
-            line.startsWith(
-              'WARNING:tsdmarc:Unable to parse message with subject',
-            ),
-          ),
-        ).toHaveLength(2);
+        for (const expected of [
+          'WARNING:tsdmarc:Unable to parse message with subject',
+          'Message rejected: Message exceeds max_depth (100)',
+        ]) {
+          expect(
+            capture.output.filter(line => line.includes(expected)),
+          ).toHaveLength(1);
+        }
         expect(
           capture.output.some(line => line.includes('Mailbox error')),
         ).toBe(false);
@@ -1619,7 +1660,10 @@ describe('TestGetDmarcReportsFromMailboxContentErrors', () => {
 
   for (const nProcs of [1, 2]) {
     it(`test_unparseable_content_moves_message_to_invalid (nProcs ${nProcs})`, async () => {
-      for (const poison of [HEADER_WRITE_POISON, deeplyNestedMessage(400)]) {
+      for (const [poison, expected] of [
+        [HEADER_WRITE_POISON, 'Unable to parse message'],
+        [deeplyNestedMessage(400), 'Message rejected'],
+      ] as const) {
         SEEN_AGGREGATE_REPORT_IDS.clear();
         const conn = new FakeConnection('imap', {
           '1': poison,
@@ -1636,9 +1680,7 @@ describe('TestGetDmarcReportsFromMailboxContentErrors', () => {
           [1, 'Archive/Invalid'],
           [2, 'Archive/Aggregate'],
         ]);
-        expect(
-          capture.output.some(line => line.includes('Unable to parse message')),
-        ).toBe(true);
+        expect(capture.output.some(line => line.includes(expected))).toBe(true);
       }
     });
 
@@ -2320,5 +2362,588 @@ describe('TestAggregateReportIdentityDomainScopePendingSave', () => {
       'a.example': 3,
       'b.example': 5,
     });
+  });
+});
+
+// --- parse_timeout (test_init.py's TestParseTimeoutDisposal) ----------------
+
+const SLOW_HEADER = 'X-Slow: 1\n';
+const JUNK_TEXT =
+  'From: noise@example.com\nSubject: not a report\n\nplain text\n';
+
+describe('TestParseTimeoutDisposal', () => {
+  it('test_mailbox_message_that_times_out_moves_to_invalid', async () => {
+    capture = captureLogs(undefined, WARNING);
+    emailJob.name = 'hangOrParseEmailJob';
+    const conn = new FakeConnection('imap', {
+      1: SLOW_HEADER + aggregateEmail({ reportId: 'slow' }),
+      2: aggregateEmail({ reportId: 'fine' }),
+    });
+    const result = await getDmarcReportsFromMailbox(conn, {
+      offline: true,
+      nProcs: 1,
+      parseTimeout: 1,
+    });
+    expect(result.aggregateReports).toHaveLength(1);
+    expect(conn.folders.get('INBOX')).toEqual([]);
+    expect(conn.folders.get('Archive/Invalid')).toEqual([1]);
+    expect(conn.folders.get('Archive/Aggregate')).toEqual([2]);
+    expect(capture.output).toContain(
+      'WARNING:tsdmarc:Parsing the message took longer than parse_timeout (1 seconds) and was stopped',
+    );
+    expect(capture.output).toContain(
+      'WARNING:tsdmarc:A parsing job ran longer than parse_timeout (1 seconds) and was stopped; restarting the worker processes',
+    );
+    expect(
+      parallelCalls.map(({ nProcs, parseTimeout }) => [nProcs, parseTimeout]),
+    ).toEqual([[1, 1]]);
+  });
+
+  it('deletes a timed-out message with deleteInvalid', async () => {
+    emailJob.name = 'hangOrParseEmailJob';
+    const conn = new FakeConnection('imap', {
+      1: SLOW_HEADER + aggregateEmail({ reportId: 'slow' }),
+    });
+    capture = captureLogs(undefined, WARNING);
+    await getDmarcReportsFromMailbox(conn, {
+      offline: true,
+      parseTimeout: 0.5,
+      deleteInvalid: true,
+    });
+    expect(conn.deleted).toEqual([1]);
+    expect(conn.folders.get('Archive/Invalid')).toEqual([]);
+  });
+
+  it('test_mailbox_without_timeout_and_one_process_parses_in_process', async () => {
+    emailJob.name = 'hangOrParseEmailJob';
+    const conn = new FakeConnection('imap', {
+      2: SLOW_HEADER + aggregateEmail({ reportId: 'fine' }),
+    });
+    const result = await getDmarcReportsFromMailbox(conn, {
+      offline: true,
+      nProcs: 1,
+    });
+    expect(result.aggregateReports).toHaveLength(1);
+    expect(parallelCalls).toEqual([]);
+  });
+
+  it('a jobTimeout that comes first holds the message back instead', async () => {
+    emailJob.name = 'hangOrParseEmailJob';
+    const conn = new FakeConnection('imap', {
+      1: SLOW_HEADER + aggregateEmail({ reportId: 'slow' }),
+    });
+    capture = captureLogs(undefined, WARNING);
+    await getDmarcReportsFromMailbox(conn, {
+      config: createParserConfig({ offline: true, jobTimeout: 0.5 }),
+      parseTimeout: 30,
+      maxUnsavedRetries: 0,
+    });
+    expect(conn.folders.get('Archive/Invalid')).toEqual([]);
+    expect(conn.moved).toEqual([[1, 'Archive/Unsaved']]);
+    expect(capture.output.join('\n')).toContain(
+      'Timed out parsing message UID 1',
+    );
+  });
+
+  it('test_mbox_message_that_times_out_is_skipped_with_a_warning', async () => {
+    emailJob.name = 'hangOrParseEmailJob';
+    const mboxPath = path.join(tmp, 'reports.mbox');
+    const fromLine = 'From MAILER-DAEMON Thu Jan  1 00:00:00 2026\n';
+    writeFileSync(
+      mboxPath,
+      `${fromLine}${SLOW_HEADER}${aggregateEmail({ reportId: 'slow' })}\n${fromLine}${aggregateEmail({ reportId: 'fine' })}\n`,
+    );
+    capture = captureLogs(undefined, WARNING);
+    const result = await getDmarcReportsFromMbox(mboxPath, {
+      offline: true,
+      nProcs: 1,
+      parseTimeout: 1,
+    });
+    expect(result.aggregateReports).toHaveLength(1);
+    expect(capture.output).toContain(
+      'WARNING:tsdmarc:Parsing the message took longer than parse_timeout (1 seconds) and was stopped',
+    );
+    expect(
+      parallelCalls.map(({ nProcs, parseTimeout }) => [nProcs, parseTimeout]),
+    ).toEqual([[1, 1]]);
+  });
+
+  it('mbox: an InvalidSMTPTLSReport is logged as is, like parsedmarc', async () => {
+    emailJob.name = 'invalidSmtpTlsEmailJob';
+    const mboxPath = path.join(tmp, 'reports.mbox');
+    const fromLine = 'From MAILER-DAEMON Thu Jan  1 00:00:00 2026\n';
+    writeFileSync(
+      mboxPath,
+      `${fromLine}${JUNK_TEXT}\n${fromLine}${JUNK_TEXT}\n`,
+    );
+    capture = captureLogs(undefined, WARNING);
+    await getDmarcReportsFromMbox(mboxPath, { offline: true, nProcs: 2 });
+    expect(capture.output).toEqual([
+      'WARNING:tsdmarc:Missing required field: policies',
+      'WARNING:tsdmarc:Missing required field: policies',
+    ]);
+  });
+
+  it('getDmarcReportsFromMbox validates parseTimeout', async () => {
+    await expect(
+      getDmarcReportsFromMbox(path.join(tmp, 'none.mbox'), {
+        parseTimeout: -1,
+      }),
+    ).rejects.toThrow(
+      new ValueError(
+        'parse_timeout must be a finite number of seconds >= 0, got -1.0',
+      ),
+    );
+  });
+
+  it('test_invalid_parse_timeout_raises_before_fetching_or_watching', async () => {
+    for (const parseTimeout of [-1, Number.NaN, Number.POSITIVE_INFINITY]) {
+      const conn = new FakeConnection('imap', { 1: 'x' });
+      await expect(
+        getDmarcReportsFromMailbox(conn, { parseTimeout }),
+      ).rejects.toThrow(/parse_timeout/u);
+      expect(conn.fetchMessagesCalls).toEqual([]);
+      await expect(
+        watchInbox(conn, () => undefined, { parseTimeout }),
+      ).rejects.toThrow(/parse_timeout/u);
+      expect(conn.watchCalls).toEqual([]);
+    }
+    // Before the connection check, as in parsedmarc.
+    await expect(
+      getDmarcReportsFromMailbox(null as unknown as MailboxConnection, {
+        parseTimeout: -1,
+      }),
+    ).rejects.toThrow(/parse_timeout/u);
+  });
+});
+
+// --- attempts_file (test_init.py's TestCrashedMessageAttempts) --------------
+
+const CRASH_HEADER = 'X-Crash: 1\n';
+
+/** A FakeConnection whose moves to the Invalid folder fail. */
+class FailingInvalidMoveConnection extends FakeConnection {
+  override moveMessage(messageId: MessageId, folder: string): Promise<void> {
+    if (folder.endsWith('/Invalid')) {
+      return Promise.reject(new Error('server said no'));
+    }
+    return super.moveMessage(messageId, folder);
+  }
+}
+
+/** A FakeConnection that receives message 2 after the first listing. */
+class ArrivalConnection extends FakeConnection {
+  private arrived = false;
+
+  constructor(
+    inbox: Record<string, string>,
+    private readonly extraContent: string,
+  ) {
+    super('imap', inbox);
+  }
+
+  override async fetchMessages(
+    folder: string,
+    options?: FetchMessagesOptions,
+  ): Promise<MessageId[]> {
+    const result = await super.fetchMessages(folder, options);
+    if (!this.arrived) {
+      this.arrived = true;
+      this.folders.get('INBOX')?.push('2');
+      this.contents.set('2', this.extraContent);
+    }
+    return result;
+  }
+}
+
+/** A FakeConnection whose watch runs one check. */
+class SingleCheckFakeConnection extends FakeConnection {
+  override async watch(options: WatchOptions): Promise<void> {
+    await options.checkCallback(this);
+  }
+}
+
+/** A FakeConnection naming its mailbox, as IMAP does. */
+class IdentifiedConnection extends FakeConnection {
+  override get mailboxIdentity(): string {
+    return 'user@imap.example:993';
+  }
+}
+
+describe('TestCrashedMessageAttempts', () => {
+  let attemptsFile: string;
+  const aggregate = (): string => sample(AGGREGATE);
+  const smtpTls = (): string => sample(SMTP_TLS);
+  const failure = (): string => sample(FAILURE);
+
+  beforeEach(() => {
+    attemptsFile = path.join(tmp, 'attempts.json');
+  });
+
+  function seed(
+    messageId: MessageId,
+    content: string,
+    count: number,
+    identity = '',
+  ): void {
+    writeFileSync(
+      attemptsFile,
+      JSON.stringify({
+        version: 1,
+        attempts: {
+          [attemptKey('INBOX', messageId, content, identity)]: {
+            count,
+            last: new Date().toISOString(),
+          },
+        },
+      }),
+    );
+  }
+
+  function attempts(): Record<string, { count: number; last: string }> {
+    return (
+      JSON.parse(readFileSync(attemptsFile, 'utf8')) as {
+        attempts: Record<string, { count: number; last: string }>;
+      }
+    ).attempts;
+  }
+
+  async function runWith(
+    conn: MailboxConnection,
+    options: GetDmarcReportsFromMailboxOptions = {},
+  ): Promise<ParsingResults> {
+    SEEN_AGGREGATE_REPORT_IDS.clear();
+    return await getDmarcReportsFromMailbox(conn, {
+      offline: true,
+      attemptsFile,
+      ...options,
+    });
+  }
+
+  it('test_attempt_is_recorded_before_the_parse_and_cleared_after', async () => {
+    const content = aggregate();
+    const key = attemptKey('INBOX', 1, content);
+    const seen: unknown[] = [];
+    parsedEmail.onParse = () => {
+      seen.push(attempts()[key]);
+    };
+    const conn = new FakeConnection('imap', { 1: content });
+    const result = await runWith(conn);
+    expect(result.aggregateReports).toHaveLength(1);
+    expect(seen).toHaveLength(1);
+    expect(seen[0]).toMatchObject({ count: 1 });
+    expect(attempts()).toEqual({});
+    expect(conn.folders.get('Archive/Aggregate')).toEqual([1]);
+  });
+
+  it('test_unparseable_message_clears_its_attempt', async () => {
+    const conn = new FakeConnection('imap', { 1: JUNK_TEXT });
+    capture = captureLogs(undefined, WARNING);
+    await runWith(conn);
+    expect(conn.folders.get('Archive/Invalid')).toEqual([1]);
+    expect(attempts()).toEqual({});
+  });
+
+  for (const nProcs of [1, 2]) {
+    it(`test_message_at_the_cap_is_moved_to_invalid_without_parsing (nProcs ${nProcs})`, async () => {
+      const crashed = aggregate();
+      const healthy = smtpTls();
+      seed(1, crashed, 2);
+      const parsed: unknown[] = [];
+      parsedEmail.onParse = content => {
+        parsed.push(content);
+      };
+      const conn = new FakeConnection('imap', { 1: crashed, 2: healthy });
+      capture = captureLogs(undefined, ERROR);
+      const result = await runWith(conn, { nProcs });
+      expect(result.aggregateReports).toEqual([]);
+      expect(result.smtpTlsReports).toHaveLength(1);
+      expect(conn.folders.get('INBOX')).toEqual([]);
+      expect(conn.folders.get('Archive/Invalid')).toEqual([1]);
+      expect(conn.folders.get('Archive/SMTP-TLS')).toEqual([2]);
+      expect(capture.output).toContain(
+        'ERROR:tsdmarc:Message UID 1 in INBOX has 2 unfinished parse attempts; the limit is 2. Moving it to Archive/Invalid without parsing it',
+      );
+      expect(parsed).not.toContain(crashed);
+      if (nProcs === 1) {
+        expect(parsed).toEqual([healthy]);
+      }
+      expect(attempts()).toEqual({});
+    });
+
+    it(`test_message_at_the_cap_is_deleted_with_delete_invalid (nProcs ${nProcs})`, async () => {
+      const content = aggregate();
+      seed(1, content, 2);
+      const conn = new FakeConnection('imap', { 1: content, 2: smtpTls() });
+      capture = captureLogs(undefined, ERROR);
+      await runWith(conn, { nProcs, deleteInvalid: true });
+      expect(conn.folders.get('INBOX')).toEqual([]);
+      expect(conn.deleted).toEqual([1]);
+      expect(conn.folders.get('Archive/Aggregate')).toEqual([]);
+      expect(capture.output.join('\n')).toContain(
+        'has 2 unfinished parse attempts; the limit is 2. Deleting it without parsing it',
+      );
+      expect(attempts()).toEqual({});
+    });
+
+    it(`test_test_mode_records_and_clears_but_moves_nothing (nProcs ${nProcs})`, async () => {
+      const crashed = aggregate();
+      seed(1, crashed, 2);
+      const conn = new FakeConnection('imap', {
+        1: crashed,
+        2: smtpTls(),
+        3: JUNK_TEXT,
+      });
+      capture = captureLogs(undefined, WARNING);
+      const result = await runWith(conn, { test: true, nProcs });
+      expect(result.aggregateReports).toEqual([]);
+      expect(result.smtpTlsReports).toHaveLength(1);
+      expect(conn.folders.get('INBOX')).toEqual(['1', '2', '3']);
+      expect(conn.folders.has('Archive/Invalid')).toBe(false);
+      expect(capture.output).toContain(
+        'ERROR:tsdmarc:Message UID 1 in INBOX has 2 unfinished parse attempts; the limit is 2. Leaving it in place without parsing it (test mode)',
+      );
+      const key = attemptKey('INBOX', 1, crashed);
+      expect(Object.keys(attempts())).toEqual([key]);
+      expect(attempts()[key]?.count).toBe(2);
+    });
+
+    it(`test_set_aside_count_does_not_grow_on_later_runs (nProcs ${nProcs})`, async () => {
+      const crashed = aggregate();
+      const key = attemptKey('INBOX', 1, crashed);
+      seed(1, crashed, 2);
+      for (let run = 0; run < 3; run += 1) {
+        const conn = new FakeConnection('imap', { 1: crashed });
+        capture?.restore();
+        capture = captureLogs(undefined, ERROR);
+        await runWith(conn, { test: true, nProcs });
+        expect(capture.output.join('\n')).toContain(
+          'has 2 unfinished parse attempts; the limit is 2.',
+        );
+        expect(attempts()[key]?.count).toBe(2);
+      }
+    });
+
+    it(`test_failed_disposal_keeps_the_entry (nProcs ${nProcs})`, async () => {
+      const content = aggregate();
+      const key = attemptKey('INBOX', 1, content);
+      seed(1, content, 2);
+      const conn = new FailingInvalidMoveConnection('imap', {
+        1: content,
+        2: smtpTls(),
+      });
+      capture = captureLogs(undefined, ERROR);
+      await runWith(conn, { nProcs });
+      expect(conn.folders.get('INBOX')).toEqual(['1']);
+      expect(attempts()[key]?.count).toBe(2);
+      expect(capture.output.join('\n')).toContain(
+        'Error moving invalid message UID 1',
+      );
+    });
+
+    it(`test_suspect_parse_is_bounded_by_parse_timeout (nProcs ${nProcs})`, async () => {
+      emailJob.name = 'hangOrParseEmailJob';
+      const slow = SLOW_HEADER + aggregateEmail({ reportId: 'slow' });
+      seed(1, slow, 1);
+      const conn = new FakeConnection('imap', {
+        1: slow,
+        2: aggregate(),
+        3: smtpTls(),
+      });
+      capture = captureLogs(undefined, WARNING);
+      const result = await runWith(conn, { nProcs, parseTimeout: 1 });
+      expect(parallelCalls).toHaveLength(2);
+      expect(parallelCalls[0]?.jobs).not.toContain(slow);
+      expect(parallelCalls[1]).toEqual({
+        nProcs: 1,
+        parseTimeout: 1,
+        jobs: [slow],
+      });
+      expect(capture.output.join('\n')).toContain(
+        'longer than parse_timeout (1 seconds)',
+      );
+      expect(conn.folders.get('Archive/Invalid')).toEqual([1]);
+      expect(result.aggregateReports).toHaveLength(1);
+      expect(result.smtpTlsReports).toHaveLength(1);
+      expect(conn.folders.get('INBOX')).toEqual([]);
+      expect(attempts()).toEqual({});
+    });
+  }
+
+  it('test_message_below_the_cap_is_parsed_again', async () => {
+    const content = aggregate();
+    seed(1, content, 1);
+    const conn = new FakeConnection('imap', { 1: content });
+    const result = await runWith(conn);
+    expect(result.aggregateReports).toHaveLength(1);
+    expect(conn.folders.get('Archive/Aggregate')).toEqual([1]);
+    expect(attempts()).toEqual({});
+  });
+
+  it('test_failed_save_is_not_counted_as_a_crash', async () => {
+    const conn = new FakeConnection('imap', { 1: aggregate() });
+    for (let run = 0; run < MAX_PARSE_ATTEMPTS + 2; run += 1) {
+      capture?.restore();
+      capture = captureLogs(undefined, ERROR);
+      await runWith(conn, { saveCallback: fail, maxUnsavedRetries: 10 });
+      expect(attempts()).toEqual({});
+    }
+    expect(conn.folders.get('INBOX')).toEqual(['1']);
+    expect(conn.folders.get('Archive/Invalid')).toEqual([]);
+  });
+
+  it('test_parallel_path_records_each_attempt_before_submitting_it', async () => {
+    emailJob.name = 'requireRecordedAttemptJob';
+    const header = `X-Attempts-File: ${attemptsFile}\n`;
+    const conn = new FakeConnection('imap', {
+      1: header + aggregate(),
+      2: header + smtpTls(),
+    });
+    const result = await runWith(conn, { nProcs: 2 });
+    expect(result.aggregateReports).toHaveLength(1);
+    expect(result.smtpTlsReports).toHaveLength(1);
+    expect(conn.folders.get('Archive/Invalid')).toEqual([]);
+    expect(attempts()).toEqual({});
+  });
+
+  it('test_parallel_path_parses_a_suspect_alone: in a fresh worker, even without parse_timeout', async () => {
+    const suspect = aggregate();
+    seed(1, suspect, 1);
+    const conn = new FakeConnection('imap', {
+      1: suspect,
+      2: smtpTls(),
+      3: failure(),
+    });
+    capture = captureLogs(undefined, WARNING);
+    const result = await runWith(conn, { nProcs: 2 });
+    expect(capture.output).toContain(
+      'WARNING:tsdmarc:Message UID 1 in INBOX was being parsed when tsdmarc last stopped without finishing; parsing it on its own after the rest of the batch',
+    );
+    // parsedmarc parses it in its own process without parse_timeout.
+    expect(parallelCalls).toHaveLength(2);
+    expect(parallelCalls[0]?.jobs).not.toContain(suspect);
+    expect(parallelCalls[1]).toEqual({
+      nProcs: 1,
+      parseTimeout: 0,
+      jobs: [suspect],
+    });
+    expect(result.aggregateReports).toHaveLength(1);
+    expect(result.smtpTlsReports).toHaveLength(1);
+    expect(result.failureReports).toHaveLength(1);
+    expect(conn.folders.get('INBOX')).toEqual([]);
+    expect(attempts()).toEqual({});
+  });
+
+  it('test_batch_size_zero_recursion_forwards_the_attempts_file', async () => {
+    const crashed = smtpTls();
+    seed(2, crashed, 2);
+    const conn = new ArrivalConnection({ 1: aggregate() }, crashed);
+    capture = captureLogs(undefined, ERROR);
+    const result = await runWith(conn, { batchSize: 0 });
+    expect(result.aggregateReports).toHaveLength(1);
+    expect(result.smtpTlsReports).toEqual([]);
+    expect(conn.folders.get('Archive/Invalid')).toEqual([2]);
+  });
+
+  it('test_watch_inbox_forwards_the_attempts_file', async () => {
+    const crashed = aggregate();
+    seed(1, crashed, 2);
+    const conn = new SingleCheckFakeConnection('imap', { 1: crashed });
+    await conn.createFolder('Archive/Invalid');
+    capture = captureLogs(undefined, ERROR);
+    await watchInbox(conn, () => undefined, { offline: true, attemptsFile });
+    expect(conn.folders.get('Archive/Invalid')).toEqual([1]);
+    expect(attempts()).toEqual({});
+  });
+
+  it('test_no_attempts_file_keeps_no_record', async () => {
+    const content = aggregate();
+    seed(1, content, 5);
+    const conn = new FakeConnection('imap', { 1: content });
+    const result = await getDmarcReportsFromMailbox(conn, { offline: true });
+    expect(result.aggregateReports).toHaveLength(1);
+    expect(conn.folders.get('Archive/Aggregate')).toEqual([1]);
+    expect(attempts()[attemptKey('INBOX', 1, content)]?.count).toBe(5);
+  });
+
+  it('a crashed worker leaves its attempt: the second crash sets the message aside', async () => {
+    emailJob.name = 'crashOrParseEmailJob';
+    const crashing = CRASH_HEADER + aggregateEmail({ reportId: 'crash' });
+    const key = attemptKey('INBOX', 1, crashing);
+    const conn = new FakeConnection('imap', {
+      1: crashing,
+      2: aggregateEmail({ reportId: 'fine' }),
+    });
+    capture = captureLogs(undefined, WARNING);
+    // maxUnsavedRetries 0 would move it to Unsaved at once without the file.
+    const options = { nProcs: 2, maxUnsavedRetries: 0 };
+
+    await runWith(conn, options);
+    expect(conn.folders.get('INBOX')).toEqual(['1']);
+    expect(conn.folders.get('Archive/Aggregate')).toEqual([2]);
+    expect(conn.folders.get('Archive/Unsaved')).toBeUndefined();
+    expect(attempts()[key]?.count).toBe(1);
+    expect(capture.output.join('\n')).toContain(
+      'Worker failed parsing message UID 1',
+    );
+
+    // A suspect now: parsed alone after the others, crashes again. (A
+    // message alone in the folder takes the sequential path, so each run
+    // gets a new report beside it.)
+    conn.folders.get('INBOX')?.push('3');
+    conn.contents.set('3', aggregateEmail({ reportId: 'three' }));
+    await runWith(conn, options);
+    expect(conn.folders.get('INBOX')).toEqual(['1']);
+    expect(conn.folders.get('Archive/Aggregate')).toEqual([2, 3]);
+    expect(attempts()[key]?.count).toBe(2);
+
+    conn.folders.get('INBOX')?.push('4');
+    conn.contents.set('4', aggregateEmail({ reportId: 'four' }));
+    await runWith(conn, options);
+    expect(conn.folders.get('INBOX')).toEqual([]);
+    expect(conn.folders.get('Archive/Invalid')).toEqual([1]);
+    expect(attempts()).toEqual({});
+  }, 60_000);
+
+  it('an enrichment failure clears the attempts still in flight', async () => {
+    emailJob.name = 'revokedTokenEmailJob';
+    const conn = new FakeConnection('imap', {
+      1: aggregate(),
+      2: smtpTls(),
+      3: failure(),
+    });
+    await expect(runWith(conn, { nProcs: 2 })).rejects.toBeInstanceOf(
+      InvalidIPinfoAPIKey,
+    );
+    expect(attempts()).toEqual({});
+    expect(conn.folders.get('INBOX')).toEqual(['1', '2', '3']);
+  });
+
+  it('a jobTimeout clears the attempt and holds the message back', async () => {
+    const conn = new FakeConnection('imap', {
+      1: aggregateEmail({ records: 45 }),
+    });
+    capture = captureLogs(undefined, WARNING);
+    await runWith(conn, {
+      config: createParserConfig({ offline: true, jobTimeout: 0.000_001 }),
+      maxUnsavedRetries: 0,
+    });
+    expect(conn.moved).toEqual([[1, 'Archive/Unsaved']]);
+    expect(attempts()).toEqual({});
+  });
+
+  it('keys entries by the mailbox identity too', async () => {
+    const content = aggregate();
+    // Another account's count for the same folder, UID and content.
+    seed(1, content, 2);
+    const conn = new IdentifiedConnection('imap', { 1: content });
+    const result = await runWith(conn);
+    expect(result.aggregateReports).toHaveLength(1);
+
+    seed(1, content, 2, conn.mailboxIdentity);
+    const again = new IdentifiedConnection('imap', { 1: content });
+    capture = captureLogs(undefined, ERROR);
+    await runWith(again);
+    expect(again.folders.get('Archive/Invalid')).toEqual([1]);
   });
 });

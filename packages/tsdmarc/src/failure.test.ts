@@ -302,6 +302,77 @@ Test body`;
       InvalidFailureReport,
     );
   });
+
+  it('testOverlongArrivalDateIsInvalidFailureReport', async () => {
+    const report = makeFeedbackReport({ 'Arrival-Date': '1'.repeat(200) });
+    expect(report).toContain('Arrival-Date: 111');
+    const error = (await parse(report).catch(
+      (caught: unknown) => caught,
+    )) as Error;
+    expect(error).toBeInstanceOf(InvalidFailureReport);
+    expect(error.message).toContain('Arrival-Date');
+    expect(error.message).not.toContain('Unexpected error');
+  });
+
+  it('testSourceIPZoneIDIsStripped', async () => {
+    for (const sourceIp of ['fe80::1%eth0', 'fe80::1%25eth0', 'fe80::1%']) {
+      capture = captureLogs(undefined, WARNING);
+      // oxlint-disable-next-line no-await-in-loop -- one after the other
+      const report = await parse(makeFeedbackReport({ 'Source-IP': sourceIp }));
+      expect(report.source.ipAddress).toBe('fe80::1');
+      expect(capture.output).toContain(
+        `WARNING:tsdmarc:Removed the IPv6 zone ID from Source-IP: ${sourceIp}`,
+      );
+      capture.restore();
+      capture = undefined;
+    }
+  });
+
+  it('testSourceIPNotAnIPAfterStrippingIsInvalid', async () => {
+    for (const sourceIp of ['not-an-ip%eth0', '%']) {
+      // oxlint-disable-next-line no-await-in-loop -- one after the other
+      await expect(
+        parse(makeFeedbackReport({ 'Source-IP': sourceIp })),
+      ).rejects.toThrow(InvalidFailureReport);
+    }
+  });
+
+  it('testFailureInTheFutureIsRejected', async () => {
+    const error = (await parse(
+      makeFeedbackReport({ 'Arrival-Date': 'Fri, 01 Jan 2100 00:00:00 +0000' }),
+    ).catch((caught: unknown) => caught)) as Error;
+    expect(error).toBeInstanceOf(InvalidFailureReport);
+    expect(error.message).toBe(
+      'Arrival-Date 2100-01-01T00:00:00+00:00 is more than 2 days in the future',
+    );
+  });
+
+  it('testFailureTomorrowIsAccepted', async () => {
+    const tomorrow = new Date(Date.now() + 86_400_000);
+    tomorrow.setUTCMilliseconds(0);
+    const report = await parse(
+      makeFeedbackReport({ 'Arrival-Date': tomorrow.toUTCString() }),
+    );
+    expect(report.arrivalDateUtc).toBe(
+      tomorrow.toISOString().slice(0, 19).replace('T', ' '),
+    );
+  });
+
+  it('test_failure_report_sample_over_a_limit', async () => {
+    // Each blank-line-separated block of a message/delivery-status body is
+    // a part, so 200,000 blank lines pass the part limit.
+    const sample = `From: a@example.com\nSubject: s\nContent-Type: message/delivery-status\n\n${'\n'.repeat(200_000)}`;
+    const error = (await parseFailureReport(
+      makeFeedbackReport(),
+      sample,
+      defaultMsgDate(),
+      { offline: true },
+    ).catch((caught: unknown) => caught)) as Error;
+    expect(error).toBeInstanceOf(InvalidFailureReport);
+    expect(error.message).toBe(
+      'Sample message rejected: Message exceeds max_parts (10000)',
+    );
+  });
 });
 
 // Ports of the failure-CSV methods of parsedmarc's tests/test_init.py Test.
@@ -403,7 +474,7 @@ describe('edge cases', () => {
     expect(report.source.ipAddress).toBe('192.0.2.1');
   });
 
-  it('wraps the cause of unexpected errors', async () => {
+  it('names an Arrival-Date that is not a date (parsedmarc 11.3.0)', async () => {
     const error = (await parseFailureReport(
       'Source-IP: 192.0.2.1\nArrival-Date: not a date',
       sample,
@@ -412,8 +483,20 @@ describe('edge cases', () => {
     ).catch((caught: unknown) => caught)) as Error;
     expect(error).toBeInstanceOf(InvalidFailureReport);
     expect(error.message).toBe(
-      'Unexpected error: Unknown string format: not a date',
+      'Invalid Arrival-Date: Unknown string format: not a date',
     );
+    expect(error.cause).toBeInstanceOf(Error);
+  });
+
+  it('wraps the cause of unexpected errors', async () => {
+    const error = (await parseFailureReport(
+      'Source-IP: not-an-ip\nArrival-Date: Mon, 1 Jan 2024 00:00:00 +0000',
+      sample,
+      msgDate,
+      { offline: true },
+    ).catch((caught: unknown) => caught)) as Error;
+    expect(error).toBeInstanceOf(InvalidFailureReport);
+    expect(error.message).toMatch(/^Unexpected error: /u);
     expect(error.cause).toBeInstanceOf(Error);
   });
 

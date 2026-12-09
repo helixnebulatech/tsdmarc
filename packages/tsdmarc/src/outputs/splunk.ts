@@ -69,9 +69,10 @@ function schemeAndNetloc(url: string): string {
 }
 
 /**
- * The event time of an SMTP TLS report, or `null` when its `start-datetime`
- * is no date: the parser keeps that value as the sender wrote it (any JSON
- * type), and one such report must not cost the batch its Splunk events.
+ * The event time of an SMTP TLS report, or `null` when its `begin_date` is
+ * no date: the parser refuses such a `start-datetime` (as parsedmarc 11.3.0
+ * does), but a hand-built report can hold one, and one such report must not
+ * cost the batch its Splunk events.
  */
 function smtpTlsEventTime(report: SMTPTLSReport): number | null {
   try {
@@ -252,6 +253,9 @@ export class HECClient {
       return;
     }
 
+    // Logged before the events are built, as parsedmarc 11.3 does since it
+    // moved the SMTP TLS loop into its `try`.
+    this.#logSkippedVerification();
     const jsonLines: string[] = [];
     for (const report of reportList) {
       const data: JsonObject = { ...this.#commonData, sourcetype: 'smtp:tls' };
@@ -262,12 +266,21 @@ export class HECClient {
       data.event = snake(report);
       jsonLines.push(`${pyJsonDumps(data, HEC_JSON)}\n`);
     }
-    await this.#post(jsonLines);
+    await this.#post(jsonLines, { verificationLogged: true });
   }
 
-  async #post(jsonLines: string[]): Promise<void> {
+  #logSkippedVerification(): void {
     if (!this.verify) {
       logger.debug('Skipping certificate verification for Splunk HEC');
+    }
+  }
+
+  async #post(
+    jsonLines: string[],
+    { verificationLogged = false } = {},
+  ): Promise<void> {
+    if (!verificationLogged) {
+      this.#logSkippedVerification();
     }
     let response: unknown;
     try {

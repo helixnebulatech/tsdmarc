@@ -103,11 +103,19 @@ export function pySplitWhitespace(text: string, maxsplit = -1): string[] {
   return parts;
 }
 
-/** Python's `len(s)`: the number of code points. */
+/** Python's `len(s)`: the number of code points (a lone surrogate is one). */
 export function pyLen(text: string): number {
-  let count = 0;
-  for (const _char of text) {
-    count += 1;
+  let count = text.length;
+  for (let index = 0; index < text.length - 1; index += 1) {
+    const code = text.charCodeAt(index);
+    // A high surrogate followed by a low one is a single code point.
+    if (code >= 0xd8_00 && code <= 0xdb_ff) {
+      const next = text.charCodeAt(index + 1);
+      if (next >= 0xdc_00 && next <= 0xdf_ff) {
+        count -= 1;
+        index += 1;
+      }
+    }
   }
   return count;
 }

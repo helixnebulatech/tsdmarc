@@ -19,6 +19,7 @@ import os
 import sys
 import time
 from pathlib import Path
+from datetime import datetime, timedelta, timezone
 from typing import Any
 from urllib.parse import parse_qsl, urlsplit
 
@@ -296,6 +297,19 @@ def main() -> int:
     offset = t._aggregate_report()
     offset["report_metadata"]["begin_date"] = "2024-01-15 01:00:00+01:00"
     add("aggregate/offset dates", "aggregate", offset)
+    # One report over 40 days: at most 31 dated indexes, the rest of the
+    # records go to the first one (parsedmarc 11.2.2).
+    capped = t._aggregate_report()
+    template = capped["records"][0]
+    capped["records"] = []
+    for day in range(40):
+        record = copy.deepcopy(template)
+        begin = datetime(2024, 1, 1, tzinfo=timezone.utc) + timedelta(days=day)
+        record["interval_begin"] = begin.strftime("%Y-%m-%d %H:%M:%S")
+        record["interval_end"] = (begin + timedelta(days=1)).strftime("%Y-%m-%d %H:%M:%S")
+        capped["records"].append(record)
+    add("aggregate/index cap", "aggregate", capped)
+    add("aggregate/index cap monthly", "aggregate", capped, {"monthly_indexes": True})
 
     failure = t._failure_report()
     add("failure/helper", "failure", failure)
@@ -333,6 +347,20 @@ def main() -> int:
     missing = t._failure_report()
     del missing["feedback_type"]
     add("failure/missing feedback_type", "failure", missing)
+    empty_name = t._failure_report()
+    empty_name["parsed_sample"]["headers"][""] = "orphan value"
+    add("failure/header with an empty name", "failure", empty_name)
+    dotted = t._failure_report()
+    dotted["parsed_sample"]["headers"] = {
+        "From": [["", "sender@example.com"]], "Subject.x": "v", "X.Y.Z": "w",
+    }
+    add("failure/dotted header names", "failure", dotted)
+    no_address = t._failure_report()
+    no_address["parsed_sample"]["headers"].update({"From": [], "To": [], "Reply-To": []})
+    add("failure/empty address headers", "failure", no_address)
+    bad_date = t._failure_report()
+    bad_date["parsed_sample"]["date"] = "not a date"
+    add("failure/unparseable sample date", "failure", bad_date)
 
     smtp = t._smtp_tls_report()
     add("smtp_tls/helper", "smtp_tls", smtp)
@@ -389,10 +417,18 @@ def main() -> int:
     other("create_indexes custom", elastic.create_indexes, ["idx"],
           settings={"number_of_shards": 3, "refresh_interval": "5s"})
     other("create_indexes existing", elastic.create_indexes, ["idx"], setup=exists("idx"))
+    other("create_indexes mappings", elastic.create_indexes, ["idx"],
+          mappings={"date_detection": False})
+    other("create_indexes empty settings mappings", elastic.create_indexes, ["idx"],
+          settings={}, mappings={"date_detection": False})
+    other("create_indexes failure mappings", elastic.create_indexes, ["idx"],
+          mappings=elastic._FAILURE_MAPPINGS)
 
     other("create_data_streams default", elastic.create_data_streams, ["dmarc_aggregate"])
     other("create_data_streams custom", elastic.create_data_streams, ["smtp_tls"],
           settings={"number_of_shards": 3, "refresh_interval": "5s"})
+    other("create_data_streams mappings", elastic.create_data_streams, ["s"],
+          mappings={"date_detection": False, "properties": {"x": {"type": "long"}}})
     other("create_data_streams existing", elastic.create_data_streams, ["dmarc_failure"],
           setup={"data_streams": ["dmarc_failure"]})
     other("create_data_streams collision", elastic.create_data_streams, ["dmarc_failure"],

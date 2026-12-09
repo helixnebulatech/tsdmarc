@@ -4,20 +4,21 @@ Copyright 2026 tsdmarc contributors
 This product is a TypeScript port of parsedmarc
 (https://github.com/domainaware/parsedmarc), Copyright Sean Whalen and
 parsedmarc contributors, licensed under the Apache License, Version 2.0.
-Ported from parsedmarc 11.2.1, commit 7bbc405c01a1c4c37811b2a3746e8881c00cda39.
+Ported from parsedmarc 11.3.0, commit 70a0ea0470d04649e33e6b09ce20da991d424f72.
 
-The mailbox connection and SMTP code is a port of mailsuite
+The mailbox connection, SMTP and message limit code is a port of mailsuite
 (https://github.com/seanthegeek/mailsuite), Copyright Sean Whalen,
 licensed under the Apache License, Version 2.0.
-Ported from mailsuite 2.3.4, commit 3bd62831d137c9aa7884be33b83323ca3a1bd1de.
+Ported from mailsuite 2.3.7, commit baf64017b9c47b954f961a79605e019a42d44bea.
 
 All source files were translated from Python to TypeScript; this is a
 modification of the original works within the meaning of section 4(b) of
 the Apache License.
 
 Third-party data files in resources/:
-- ipinfo_lite.mmdb: IPinfo Lite, (c) IPinfo (https://ipinfo.io/lite),
-  licensed under CC BY-SA 4.0.
+- ipinfo_lite.mmdb (in @tsdmarc/ipinfo-lite): IPinfo Lite, (c) IPinfo
+  (https://ipinfo.io/lite), licensed under CC BY-SA 4.0, as shipped with
+  parsedmarc at commit 8c7e5f5b8b1057d3c0bfc5243b26b65fafdc5859.
 - base_reverse_dns_map.csv: from parsedmarc, derived in part from IPinfo
   Lite data, licensed under CC BY-SA 4.0.
 
@@ -27,15 +28,17 @@ TypeScript to reproduce parsedmarc's output exactly):
   (https://libexpat.github.io/), Copyright (c) 1997-2000 Thai Open Source
   Software Center Ltd and Copyright (c) 2000-2026 Expat development team,
   licensed under the MIT License.
-- xml/xmltodict.ts: port of xmltodict (https://github.com/martinblech/xmltodict),
-  Copyright (c) 2012 Martin Blech, licensed under the MIT License.
+- xml/xmltodict.ts: port of xmltodict 1.1.1
+  (https://github.com/martinblech/xmltodict), Copyright (c) 2012 Martin
+  Blech, licensed under the MIT License.
 - xml/recover.ts: emulates the observable recovery behavior of libxml2
   (https://gitlab.gnome.org/GNOME/libxml2), MIT License.
 - utils/py-email/, utils/py-codecs*.ts, utils/py-binascii.ts, utils/py-str.ts,
-  csv.ts, utils/csv-reader.ts, utils/url-split.ts: ports of parts of the
-  CPython standard library (https://github.com/python/cpython), Copyright (c)
-  2001 Python Software Foundation, licensed under the PSF License Agreement.
-- utils/mailparser/: port of mail-parser 4.8.0
+  utils/py-ipaddress.ts, csv.ts, utils/csv-reader.ts, utils/url-split.ts:
+  ports of parts of the CPython standard library
+  (https://github.com/python/cpython), Copyright (c) 2001 Python Software
+  Foundation, licensed under the PSF License Agreement.
+- utils/mailparser/: port of mail-parser 4.9.0
   (https://github.com/SpamScope/mail-parser), Copyright Fedele Mantuano,
   licensed under the Apache License, Version 2.0.
 - utils/dns*.ts: port of parts of dnspython (https://www.dnspython.org/),

@@ -281,7 +281,7 @@ describe('parseSmtpTlsReportJson', () => {
     );
   });
 
-  it('rejects a report over maxSmtpTlsReportSize before parsing it', () => {
+  it('still applies the deprecated maxSmtpTlsReportSize when set', () => {
     const text = JSON.stringify(valid);
     const parse = (input: string | Uint8Array, limit: number) =>
       parseSmtpTlsReportJson(input, { maxSmtpTlsReportSize: limit });
@@ -294,9 +294,10 @@ describe('parseSmtpTlsReportJson', () => {
     );
     expect(parse(text, text.length).reportId).toBe('report-123');
     expect(parse(text, 0).reportId).toBe('report-123');
+    // The default adds no limit to the 32 MiB cap.
     expect(() =>
       parseSmtpTlsReportJson(`[${'{},'.repeat(4_000_000)}{}]`),
-    ).toThrow('exceeds the 10485760 byte limit');
+    ).toThrow('Missing required field: organization-name]');
   });
 
   it('accepts a report at the depth limit and rejects one past it', () => {
@@ -335,10 +336,9 @@ describe('parseSmtpTlsReportJson', () => {
     expect(() => parseSmtpTlsReportJson(withCount(4301))).toThrow(
       InvalidSMTPTLSReport,
     );
-    expect(
-      parseSmtpTlsReportJson(withCount(4300)).policies[0]
-        ?.successfulSessionCount,
-    ).toBe(BigInt('1'.repeat(4300)));
+    expect(() => parseSmtpTlsReportJson(withCount(4300))).toThrow(
+      'total-successful-session-count must be between 0 and 2147483647',
+    );
   });
 
   it('parses a valid report, from text or bytes', () => {
@@ -448,28 +448,46 @@ describe('review findings: Python semantics', () => {
       ],
       'report-id': 'r',
       ...overrides,
-    }).replace(
+    });
+
+  it('rejects counts beyond 32 bits, exact big integers included', () => {
+    const big = report().replace(
       '"total-successful-session-count":1',
       '"total-successful-session-count":18446744073709551616',
     );
-
-  it('keeps big integers as Python does', () => {
-    const parsed = parseSmtpTlsReportJson(report());
-    expect(parsed.policies[0]?.successfulSessionCount).toBe(
-      18_446_744_073_709_551_616n,
+    expect(() => parseSmtpTlsReportJson(big)).toThrow(
+      new InvalidSMTPTLSReport(
+        'total-successful-session-count must be between 0 and 2147483647',
+      ),
     );
   });
 
-  // parsedmarc accepts these, and they then fail in the outputs (deviation).
+  // Expected messages from parsedmarc 11.3.0.
   it.each([
-    ['organization-name', { 'organization-name': 5 }, 'must be a string'],
-    ['report-id', { 'report-id': { a: 1 } }, 'must be a string'],
-    ['contact-info', { 'contact-info': { a: 1 } }, 'must be a string'],
-    ['contact-info item', { 'contact-info': [1] }, 'must be a string'],
+    [
+      'organization-name',
+      { 'organization-name': 5 },
+      'organization-name must be a string, not int',
+    ],
+    [
+      'report-id',
+      { 'report-id': { a: 1 } },
+      'report-id must be a string, not dict',
+    ],
+    [
+      'contact-info',
+      { 'contact-info': { a: 1 } },
+      'contact-info must be a list of strings',
+    ],
+    [
+      'contact-info item',
+      { 'contact-info': [1] },
+      'contact-info must be a list of strings',
+    ],
     [
       'start-datetime',
       { 'date-range': { 'end-datetime': 'x', 'start-datetime': 5 } },
-      'must be a string',
+      'start-datetime must be a string, not int',
     ],
     [
       'end-datetime',
@@ -479,7 +497,7 @@ describe('review findings: Python semantics', () => {
           'start-datetime': '2024-01-01T00:00:00Z',
         },
       },
-      'is not a valid date-time',
+      'end-datetime is not a valid date-time: not a date',
     ],
     [
       'long start-datetime',
@@ -489,13 +507,12 @@ describe('review findings: Python semantics', () => {
           'start-datetime': `12:34.${'1'.repeat(1000)}`,
         },
       },
-      'is not a valid date-time',
+      'start-datetime is longer than 64 characters',
     ],
   ])('rejects a bad %s', (_field, overrides, message) => {
     expect(() => parseSmtpTlsReportJson(report(overrides))).toThrow(
-      InvalidSMTPTLSReport,
+      new InvalidSMTPTLSReport(message),
     );
-    expect(() => parseSmtpTlsReportJson(report(overrides))).toThrow(message);
   });
 
   it.each([
@@ -505,6 +522,8 @@ describe('review findings: Python semantics', () => {
     ['count', {}, { 'total-failure-session-count': 1.5 }],
     ['count', {}, { 'total-successful-session-count': '3' }],
     ['count', {}, { 'total-successful-session-count': true }],
+    ['policy-type', { 'policy-type': ['sts'] }, {}],
+    ['mx-host', { 'mx-host': 5 }, {}],
   ])('rejects a bad policy %s', (_field, info, summary) => {
     const policy = {
       policy: { 'policy-domain': 'd', 'policy-type': 'sts', ...info },
@@ -536,23 +555,49 @@ describe('review findings: Python semantics', () => {
     expect(() =>
       parseSmtpTlsFailureDetails({ ...details, 'additional-information': [1] }),
     ).toThrow(InvalidSMTPTLSReport);
+    // Optional fields are strings only (parsedmarc 11.3.0).
+    expect(() =>
+      parseSmtpTlsFailureDetails({ ...details, 'failure-reason-code': 451 }),
+    ).toThrow(
+      new InvalidSMTPTLSReport('failure-reason-code must be a string, not int'),
+    );
     expect(
-      parseSmtpTlsFailureDetails({ ...details, 'failure-reason-code': 451 })
-        .failureReasonCode,
-    ).toBe(451);
+      parseSmtpTlsFailureDetails({ ...details, 'failed-session-count': null })
+        .failedSessionCount,
+    ).toBeNull();
   });
 
-  it('prints an invalid policy type with str()', () => {
+  it('checks the policy type is a string before it is a known one', () => {
     for (const [value, text] of [
-      [{ summary: 'tlsa' }, "{'summary': 'tlsa'}"],
-      [null, 'None'],
-      [[1], '[1]'],
-      [true, 'True'],
+      [{ summary: 'tlsa' }, 'dict'],
+      [null, 'NoneType'],
+      [[1], 'list'],
+      [true, 'bool'],
     ] as const) {
       expect(() => parseSmtpTlsReportJson(report({}, value))).toThrow(
-        `Invalid policy type ${text}`,
+        new InvalidSMTPTLSReport(`policy-type must be a string, not ${text}`),
       );
     }
+    expect(() => parseSmtpTlsReportJson(report({}, 'bogus\n'))).toThrow(
+      new InvalidSMTPTLSReport('Invalid policy type bogus\\n'),
+    );
+  });
+
+  it('tells a JSON float from an int, like json.loads', () => {
+    for (const value of ['0.0', '5.0', '1e3', 'NaN', '-Infinity']) {
+      const text = report().replace(
+        '"total-failure-session-count":0',
+        `"total-failure-session-count":${value}`,
+      );
+      expect(() => parseSmtpTlsReportJson(text), value).toThrow(
+        new InvalidSMTPTLSReport(
+          'total-failure-session-count must be an integer, not float',
+        ),
+      );
+    }
+    expect(() => parseSmtpTlsReportJson(report({ policies: 1.5 }))).toThrow(
+      "policies must be a list, not <class 'float'>",
+    );
   });
 
   it('keeps a UTF-8 BOM and rejects it like json.loads', () => {

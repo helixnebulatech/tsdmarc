@@ -1,6 +1,6 @@
 {
   "csv": "organization_name,begin_date,end_date,report_id,result_type,successful_session_count,failed_session_count,policy_domain,policy_type,policy_strings,mx_host_patterns,sending_mta_ip,receiving_ip,receiving_mx_hostname,receiving_mx_helo,additional_info_uri,failure_reason_code\r\nReporter Example,2024-06-01T00:00:00Z,2024-06-01T23:59:59Z,2024-06-01T00:00:00Z_example.com,,0,1,example.com,sts,version: STSv1|mode: enforce|mx: example.com|max_age: 86400,,,,,,,\r\nReporter Example,2024-06-01T00:00:00Z,2024-06-01T23:59:59Z,2024-06-01T00:00:00Z_example.com,sts-policy-fetch-error,,1,,,version: STSv1|mode: enforce|mx: example.com|max_age: 86400,,,,,,,no-policy-served\r\n",
-  "parsedmarc": "11.2.1",
+  "parsedmarc": "11.3.0",
   "result": {
     "report": {
       "begin_date": "2024-06-01T00:00:00Z",

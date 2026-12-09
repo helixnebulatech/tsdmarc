@@ -1,6 +1,6 @@
 {
   "csv": "xml_schema,org_name,org_email,org_extra_contact_info,report_id,begin_date,end_date,normalized_timespan,errors,domain,adkim,aspf,p,sp,np,pct,fo,testing,discovery_method,source_ip_address,source_country,source_reverse_dns,source_base_domain,source_name,source_type,source_asn,source_as_name,source_as_domain,count,spf_aligned,dkim_aligned,dmarc_aligned,disposition,policy_override_reasons,policy_override_comments,envelope_from,header_from,envelope_to,dkim_domains,dkim_selectors,dkim_results,spf_domains,spf_scopes,spf_results\r\n1.0,example.org,noreply-dmarc-support@example.org,https://support.example.org/dmarc,20240125141224705995,2024-01-25 05:12:24,2024-01-25 12:28:53,False,,example.com,r,r,quarantine,quarantine,,100,1,,,198.51.100.123,,,,,,,,,2,False,True,True,none,none,none,example.edu,example.com,example.net,example.com,example,pass,example.edu,mfrom,pass\r\n",
-  "parsedmarc": "11.2.1",
+  "parsedmarc": "11.3.0",
   "result": {
     "report": {
       "policy_published": {

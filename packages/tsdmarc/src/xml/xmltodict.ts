@@ -1,16 +1,23 @@
-// xmltodict.parse() with its default options (xmltodict 1.0.4), on top of the
-// Expat port: the same dicts, lists, `@attr` / `#text` keys, whitespace
-// stripping and errors as parsedmarc gets from Python. This module is the
+// xmltodict.parse() (xmltodict 1.1.1; 1.0.4 behaves the same for these
+// options) on top of the Expat port: the same dicts, lists, `@attr` /
+// `#text` keys, whitespace stripping and errors as parsedmarc gets from
+// Python. parsedmarc parses aggregate reports with `xml_attribs=False`. This module is the
 // entry point of the XML layer; recoverXml() emulates parsedmarc's lxml
 // fallback for malformed reports.
 
 import { pyStrip } from '../utils/py-str';
 import { expatParse } from './expat';
+import { depthLimitError, nodeLimitError } from './limits';
 import { TextBuffer } from './text-buffer';
 import { assertEncodableUtf8 } from './unicode';
 
 export { ExpatError } from './expat';
-export { recoverXml, type RecoveredXml } from './recover';
+export { XmlLimitError } from './limits';
+export {
+  recoverXml,
+  type RecoveredXml,
+  type RecoverXmlOptions,
+} from './recover';
 export { XmlUnicodeEncodeError } from './unicode';
 
 /** A value in xmltodict's output. */
@@ -47,15 +54,6 @@ export class XmlDoctypeFound extends Error {
   }
 }
 
-/**
- * The document is over `maxDepth` or `maxNodes`. Not in Python: there, memory
- * only runs out at the machine's limit and raises; a full V8 heap ends the
- * process. Unlike a syntax error, this is final: recovery must not try again.
- */
-export class XmlLimitError extends Error {
-  override name = 'XmlLimitError';
-}
-
 export interface ParseXmlOptions {
   /**
    * Abort on any DOCTYPE with {@link XmlDoctypeFound}, as parsedmarc's
@@ -67,6 +65,12 @@ export interface ParseXmlOptions {
   maxDepth?: number;
   /** Most elements and attributes in the document; `0` or absent: no limit. */
   maxNodes?: number;
+  /**
+   * Keep attributes as `@name` keys (xmltodict's `xml_attribs`, default
+   * true). parsedmarc passes false: an element with attributes becomes its
+   * text, and the attributes still count against `maxNodes`.
+   */
+  xmlAttribs?: boolean;
 }
 
 function createObject(): XmlObject {
@@ -106,13 +110,14 @@ function raiseDoctypeFound(): never {
 
 /**
  * Parse XML exactly like Python's `xmltodict.parse(text,
- * expat=_NoDoctypeExpat)` with otherwise default options, as parsedmarc calls
- * it. Throws {@link XmlDoctypeFound} on a DOCTYPE (unless `rejectDoctype` is
+ * expat=_NoDoctypeExpat, xml_attribs=...)` with otherwise default options, as
+ * parsedmarc calls it. Throws {@link XmlDoctypeFound} on a DOCTYPE (unless `rejectDoctype` is
  * false), {@link ExpatError} for malformed XML (with Expat's message, line
  * and column), {@link XmlValueError} when the document declares entities, and
  * {@link XmlUnicodeEncodeError} for lone surrogates, and
- * {@link XmlLimitError} past `maxDepth` or `maxNodes`. Linear in the input
- * size. Nesting never overflows the call stack, but every open element costs
+ * {@link XmlLimitError} past `maxDepth` or `maxNodes` (checked in that order
+ * when an element starts, as parsedmarc's `_LimitedExpatParser` does).
+ * Linear in the input size. Nesting never overflows the call stack, but every open element costs
  * about 170 bytes of heap, so untrusted text needs the limits.
  */
 export function parseXmlToDict(
@@ -124,20 +129,12 @@ export function parseXmlToDict(
     options.rejectDoctype === false ? undefined : raiseDoctypeFound;
   const maxDepth = options.maxDepth || Number.POSITIVE_INFINITY;
   const maxNodes = options.maxNodes || Number.POSITIVE_INFINITY;
+  const xmlAttribs = options.xmlAttribs !== false;
   const stack: Frame[] = [];
   let nodes = 0;
   let item: XmlObject | null = null;
   let data = new TextBuffer();
-  const countNode = (): void => {
-    nodes += 1;
-    if (nodes > maxNodes) {
-      throw new XmlLimitError(
-        `XML has more than ${maxNodes} elements and attributes`,
-      );
-    }
-  };
   expatParse(text, {
-    attribute: countNode,
     characterData(chunk: string): void {
       data.push(chunk);
     },
@@ -166,13 +163,17 @@ export function parseXmlToDict(
     },
     startDoctypeDecl,
     startElement(_name: string, attributes: string[]): void {
-      countNode();
       if (stack.length >= maxDepth) {
-        throw new XmlLimitError(`XML nests more than ${maxDepth} elements`);
+        throw depthLimitError(maxDepth);
+      }
+      nodes += 1 + attributes.length / 2;
+      if (nodes > maxNodes) {
+        throw nodeLimitError(maxNodes);
       }
       stack.push({ data, item });
       let attrs: XmlObject | null = null;
-      for (let index = 0; index < attributes.length; index += 2) {
+      const attributeCount = xmlAttribs ? attributes.length : 0;
+      for (let index = 0; index < attributeCount; index += 2) {
         attrs ??= createObject();
         attrs[`@${attributes[index]}`] = attributes[index + 1] ?? '';
       }

@@ -1,4 +1,4 @@
-// Port of mail-parser 4.8.0 Received-header parsing (`received.py` and the
+// Port of mail-parser 4.9.0 Received-header parsing (`received.py` and the
 // `parse_received` / `receiveds_parsing` / `receiveds_format` helpers of
 // `utils.py`).
 
@@ -25,7 +25,6 @@ const SENDGRID_DATE = new RegExp(
   'iuy',
 );
 const DIGIT = /^\p{Nd}$/u;
-const ENVELOPE_FROM = /<([^>]+)>/u;
 
 /** A recovery diagnostic of the Received parser. */
 export interface ReceivedDiagnostic {
@@ -211,15 +210,128 @@ export function splitReceived(
   return [clauses, date];
 }
 
-const REGEX_SPECIAL = /[.*+?^${}()|[\]\\]/gu;
+type EnvelopeMarker = 'envelope-from' | 'envelope-sender';
+
+// `re.compile(re.escape(name) + r"\s+<", re.I | re.ASCII)`: ASCII case
+// folding and ASCII white space only. The names are letters and `-`.
+function asciiCaseless(name: string): string {
+  return [...name]
+    .map(char =>
+      /[a-z]/u.test(char) ? `[${char}${char.toUpperCase()}]` : char,
+    )
+    .join('');
+}
+
+const ENVELOPE_MARKERS: Readonly<Record<EnvelopeMarker, RegExp>> = {
+  'envelope-from': new RegExp(
+    `${asciiCaseless('envelope-from')}[ \\t\\n\\r\\f\\v]+<`,
+    'gu',
+  ),
+  'envelope-sender': new RegExp(
+    `${asciiCaseless('envelope-sender')}[ \\t\\n\\r\\f\\v]+<`,
+    'gu',
+  ),
+};
+
+type EnvelopeDefectReason =
+  | 'nested-envelope-address'
+  | 'unclosed-envelope-address';
+
+/** `_envelope_path_end()`: a path's lexical end, each character visited once. */
+function envelopePathEnd(
+  value: string,
+  start: number,
+): [end: number, reason: EnvelopeDefectReason | null] {
+  let quote = false;
+  let literal = false;
+  let comment = 0;
+  let escaped = false;
+  let nested = false;
+  let depth = 1;
+  for (let index = start; index < value.length; index += 1) {
+    const char = value.charAt(index);
+    if (escaped) {
+      escaped = false;
+    } else if (comment) {
+      if (char === '\\') {
+        escaped = true;
+      } else if (char === '(') {
+        comment += 1;
+      } else if (char === ')') {
+        comment -= 1;
+      }
+    } else if (quote || literal) {
+      if (char === '\\') {
+        escaped = true;
+      } else if (quote && char === '"') {
+        quote = false;
+      } else if (literal && char === ']') {
+        literal = false;
+      }
+    } else if (char === '"') {
+      quote = true;
+    } else if (char === '[') {
+      literal = true;
+    } else if (char === '(') {
+      comment = 1;
+    } else if (char === '<') {
+      nested = true;
+      depth += 1;
+    } else if (char === '>') {
+      depth -= 1;
+      if (!depth) {
+        return [index, nested ? 'nested-envelope-address' : null];
+      }
+    }
+  }
+  return [value.length, 'unclosed-envelope-address'];
+}
 
 /**
- * The text up to its last `>`. A `<([^>]+)>` match ends at or before it,
- * so searching this prefix finds the same match; it keeps a backtracking
- * engine linear, since a `<` can no longer scan to the end and fail.
+ * `extract_envelope_address()`: the first complete envelope path of
+ * `value`, after `marker` when given. Quoted delimiters, comments and domain
+ * literals stay literal; a nested or unclosed path yields nothing, and the
+ * search resumes after a consumed path. Empty paths (`<>`) are skipped.
  */
-function upToLastAngle(text: string): string {
-  return text.slice(0, text.lastIndexOf('>') + 1);
+export function extractEnvelopeAddress(
+  value: string,
+  marker: EnvelopeMarker | null = null,
+  defects?: ReceivedDiagnostic[],
+): string | null {
+  let position = 0;
+  let address: string | null = null;
+  const reasons = new Set<EnvelopeDefectReason>();
+  while (position < value.length) {
+    let start: number;
+    if (marker === null) {
+      start = value.indexOf('<', position);
+      if (start < 0) {
+        break;
+      }
+    } else {
+      const pattern = ENVELOPE_MARKERS[marker];
+      pattern.lastIndex = position;
+      const match = pattern.exec(value);
+      if (match === null) {
+        break;
+      }
+      start = match.index + match[0].length - 1;
+    }
+    const [end, reason] = envelopePathEnd(value, start + 1);
+    if (reason !== null) {
+      reasons.add(reason);
+    } else if (end > start + 1) {
+      address = value.slice(start + 1, end);
+      break;
+    }
+    position = end + 1;
+  }
+  if (defects !== undefined) {
+    for (const reason of [...reasons].toSorted()) {
+      defects.push({ reason, recovered: address !== null });
+    }
+  }
+  return address;
 }
 
 /** `parse_received()`. */
@@ -228,15 +340,16 @@ export function parseReceived(
   defects?: ReceivedDiagnostic[],
 ): Map<string, string> {
   const values = new Map<string, string>();
+  const envelopeDefects: ReceivedDiagnostic[] = [];
   const [clauses, date] = splitReceived(received, defects);
   if (date !== null) {
     values.set('date', date);
   }
   for (const [keyword, value] of clauses) {
     if (keyword === 'envelope-from' || keyword === 'envelope-sender') {
-      const match = ENVELOPE_FROM.exec(upToLastAngle(value));
-      if (match) {
-        values.set(keyword.replace('-', '_'), match[1] ?? '');
+      const address = extractEnvelopeAddress(value, null, envelopeDefects);
+      if (address !== null) {
+        values.set(keyword.replace('-', '_'), address);
       }
     } else if (keyword === 'from') {
       if (!values.has('from')) {
@@ -253,16 +366,26 @@ export function parseReceived(
       ['envelope_from', 'envelope-from'],
       ['envelope_sender', 'envelope-sender'],
     ] as const) {
-      if (!values.has(envKey) && clauseVal.toLowerCase().includes(envName)) {
-        const pattern = new RegExp(
-          `${envName.replace(REGEX_SPECIAL, '\\$&')}[${PY_WS_CLASS}]+<([^>]+)>`,
-          'iu',
+      if (!values.has(envKey)) {
+        const address = extractEnvelopeAddress(
+          clauseVal,
+          envName,
+          envelopeDefects,
         );
-        const match = pattern.exec(upToLastAngle(clauseVal));
-        if (match) {
-          values.set(envKey, match[1] ?? '');
+        if (address !== null) {
+          values.set(envKey, address);
         }
       }
+    }
+  }
+  if (defects !== undefined) {
+    // One diagnostic per reason: each will carry the whole raw field.
+    const reasons = new Map<string, boolean>();
+    for (const { reason, recovered } of envelopeDefects) {
+      reasons.set(reason, (reasons.get(reason) ?? false) || recovered);
+    }
+    for (const [reason, recovered] of reasons) {
+      defects.push({ reason, recovered });
     }
   }
   if (values.size === 0) {

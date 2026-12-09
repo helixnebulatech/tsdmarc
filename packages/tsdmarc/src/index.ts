@@ -26,9 +26,14 @@ export {
   DEFAULT_JOB_TIMEOUT,
   DEFAULT_MAX_EMAIL_SIZE,
   DEFAULT_MAX_EXPANDED_EMAIL_SIZE,
+  DEFAULT_MAX_FAILED_LOOKUP_TIME_PER_REPORT,
   DEFAULT_MAX_FAILED_LOOKUPS_PER_REPORT,
   DEFAULT_MAX_LOOKUP_TIME_PER_REPORT,
   DEFAULT_MAX_HEADER_LINES,
+  DEFAULT_MAX_ADDRESS_HEADER_CHARS,
+  DEFAULT_MAX_BOUNDARY_TESTS,
+  DEFAULT_MAX_HEADER_FIELD_LENGTH,
+  DEFAULT_MAX_PART_DEPTH,
   DEFAULT_MAX_LOOKUPS_PER_REPORT,
   DEFAULT_MAX_MIME_PARTS,
   DEFAULT_MAX_NORMALIZED_RECORDS,
@@ -36,6 +41,7 @@ export {
   DEFAULT_MAX_WORKER_HEAP_MB,
   DEFAULT_MAX_XML_DEPTH,
   DEFAULT_MAX_XML_NODES,
+  DEFAULT_MAX_XML_TAG_LENGTH,
   DEFAULT_PARSER_OPTIONS,
   ExpiringDict,
   IP_ADDRESS_CACHE,
@@ -62,8 +68,19 @@ export type { CsvOptions, CsvRow } from './csv';
 export {
   DEFAULT_DNS_MAX_RETRIES,
   DEFAULT_DNS_TIMEOUT,
+  MAX_FAILED_REVERSE_DNS_SECONDS_PER_REPORT,
+  MAX_INDEXES_PER_REPORT,
+  MAX_MESSAGE_COUNT,
+  MAX_NORMALIZED_RECORDS,
+  MAX_REPORT_FUTURE_DAYS,
+  MAX_REPORT_SPAN_DAYS,
+  MAX_REVERSE_DNS_SECONDS_PER_REPORT,
+  MAX_XML_DEPTH,
+  MAX_XML_NODES,
+  MAX_XML_TAG_LENGTH,
   PARSEDMARC_COMPAT_VERSION,
   RECOMMENDED_DNS_NAMESERVERS,
+  SLOW_REVERSE_DNS_SECONDS,
   USER_AGENT,
   VERSION,
 } from './constants';
@@ -81,7 +98,9 @@ export {
   InvalidIPinfoAPIKey,
   InvalidSMTPTLSReport,
   IPDatabaseError,
+  MessageLimitExceeded,
   ParserError,
+  ParseTimeoutError,
 } from './errors';
 export {
   basicFormat,
@@ -136,6 +155,14 @@ export {
 export type { ParseFailureReportOptions } from './failure';
 export { pyJsonDumps, PyJsonNumber, rawJsonIntegers } from './internal/py-json';
 export type { PyJsonDumpsOptions } from './internal/py-json';
+export {
+  ATTEMPTS_FILE_VERSION,
+  ATTEMPTS_PRUNE_AFTER_DAYS,
+  AttemptStore,
+  attemptKey,
+  MAX_PARSE_ATTEMPTS,
+} from './mailbox/attempts';
+export type { AttemptEntry } from './mailbox/attempts';
 export {
   FolderExistsError,
   FolderNotFoundError,
@@ -215,6 +242,9 @@ export {
 export type { MaildirConnectionOptions } from './mailbox/maildir';
 export {
   BrokenProcessPool,
+  checkParseTimeout,
+  emailTimeoutResult,
+  fileTimeoutResult,
   initWorker,
   JobTimeoutError,
   parallelMap,
@@ -222,6 +252,7 @@ export {
   parseReportFileTask,
   WorkerCrashedError,
 } from './parallel';
+export { killChildProcesses } from './internal/child-processes';
 export type {
   ParallelJobOptions,
   ParallelMapOptions,
@@ -264,7 +295,7 @@ export { createEmail, formatDate } from './utils/create-email';
 export type { CreateEmailOptions } from './utils/create-email';
 export { PyDateTime } from './utils/datetime';
 export type { PyDateTimeFields } from './utils/datetime';
-export { pyFloatRepr, pyRepr, pyStr } from './utils/python';
+export { pyFloatRepr, pyFormatG, pyRepr, pyStr } from './utils/python';
 export { maskNameserverSecrets, redactUrlCredentials } from './utils/redact';
 export { sanitizeForLog } from './utils/sanitize';
 export {
@@ -307,6 +338,7 @@ export {
   ipInfoState,
   loadIpDb,
   loadReverseDnsMap,
+  ReverseDnsBudget,
 } from './utils/ip-info';
 export type {
   GetIpAddressInfoOptions,
@@ -315,6 +347,7 @@ export type {
   IpInfoState,
   LoadIpDbOptions,
   LoadReverseDnsMapOptions,
+  ReverseDnsBudgetLimits,
 } from './utils/ip-info';
 export {
   CalledProcessError,
@@ -330,10 +363,13 @@ export {
   ValueError,
 } from './utils/email';
 export type { ParseEmailOptions } from './utils/email';
+export { checkMessageLimits } from './utils/message-limits';
+export type { MessageLimits } from './utils/message-limits';
 export {
   DateParseError,
   humanTimestampToDatetime,
   humanTimestampToUnixTimestamp,
+  MAX_TIMESTAMP_LENGTH,
   parseDate,
   stripComments,
   timestampToDatetime,

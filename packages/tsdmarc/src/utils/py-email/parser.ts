@@ -5,8 +5,7 @@
 // the whole text available up front the result is the same, so this port
 // reads lines from the text on demand and parses synchronously.
 
-import { DEFAULT_EMAIL_LIMITS, type EmailLimits } from '../../config';
-import { EmailTooLargeError } from '../../errors';
+import { MessageLimitExceeded } from '../../errors';
 import { pyLStrip } from '../py-str';
 import {
   CloseBoundaryNotFoundDefect,
@@ -33,6 +32,46 @@ const BOUNDARY_END = /(--)?[ \t]*(\r\n|\r|\n)?$/uy;
  * for 987 nested `_parsegen` generators before it raises `RecursionError`.
  */
 export const MESSAGE_FROM_STRING_MAX_NESTING = 987;
+
+/**
+ * Limits on the work of one parse, as mailsuite's `_BoundedFeedParser`
+ * counts it (`check_message_limits()`); `0` disables each.
+ */
+export interface ParseLimits {
+  /** Most parts created: the message, MIME parts, message bodies, delivery-status blocks. */
+  readonly maxParts: number;
+  /** Deepest nesting of parts, the message itself being 1. */
+  readonly maxDepth: number;
+  /** Most tests of a line against an open boundary or block end. */
+  readonly maxBoundaryTests: number;
+  /** Most header lines over all parts, counted per header block. */
+  readonly maxHeaderLines: number;
+}
+
+/** mailsuite's `_limit_exceeded()`. */
+export function limitExceeded(
+  name: string,
+  value: number,
+): MessageLimitExceeded {
+  return new MessageLimitExceeded(`Message exceeds ${name} (${value})`);
+}
+
+/**
+ * Where Python's `BufferedSubFile` would first answer `NeedMoreData` when the
+ * whole text is fed in one call: `push()` keeps the text after the last line
+ * ending as a partial line, and a line ending in `\r` counts as partial too
+ * (it might be half of `\r\n`), until `close()`.
+ */
+function partialLineStart(text: string): number {
+  if (text.length === 0 || text.endsWith('\n')) {
+    return text.length;
+  }
+  const end = text.endsWith('\r') ? text.length - 2 : text.length - 1;
+  if (end < 0) {
+    return 0;
+  }
+  return Math.max(text.lastIndexOf('\n', end), text.lastIndexOf('\r', end)) + 1;
+}
 
 /**
  * An EOF matcher of `BufferedSubFile`: a multipart boundary (Python's
@@ -81,9 +120,42 @@ class LineBuffer {
   // active separators answers the same question with one lookup.
   private readonly separators = new Map<string, number>();
   private blankMatchers = 0;
+  // mailsuite's `_CountingInput`: every `readline()` adds the number of open
+  // EOF matchers, the tests Python makes of the line.
+  private readonly maxTests: number;
+  private tests = 0;
+  // Python's buffer has the whole text but its partial last line until
+  // `close()`: the first `readline()` past the complete lines answers
+  // `NeedMoreData` and the parser calls it again after closing.
+  private readonly partialStart: number;
+  private closed = false;
 
-  constructor(text: string) {
+  constructor(text: string, maxTests = 0) {
     this.text = text;
+    this.maxTests = maxTests;
+    this.partialStart = partialLineStart(text);
+  }
+
+  /** Count `calls` reads of a line against the open EOF matchers. */
+  private countTests(calls = 1): void {
+    if (this.maxTests <= 0) {
+      return;
+    }
+    this.tests += this.eofStack.length * calls;
+    if (this.tests > this.maxTests) {
+      throw limitExceeded('max_boundary_tests', this.maxTests);
+    }
+  }
+
+  /**
+   * The read at `this.position` with nothing given back: the one that
+   * finds Python's buffer empty first answers `NeedMoreData`, one more read.
+   */
+  private countNeedMoreData(): void {
+    if (!this.closed && this.position >= this.partialStart) {
+      this.closed = true;
+      this.countTests();
+    }
   }
 
   /** Where the line starting at `start` ends, past its line ending. */
@@ -151,6 +223,7 @@ class LineBuffer {
 
   /** The next line, or `''` at (real or matcher-induced) EOF. */
   readline(): string {
+    this.countTests();
     const pending = this.unread.at(-1);
     if (pending !== undefined) {
       if (this.atEof(pending)) {
@@ -159,6 +232,7 @@ class LineBuffer {
       this.unread.pop();
       return pending;
     }
+    this.countNeedMoreData();
     if (this.position >= this.text.length) {
       return '';
     }
@@ -178,7 +252,8 @@ class LineBuffer {
 
   /**
    * `''.join(self._input)`: the text up to EOF. Lines that can't be at an
-   * EOF matcher are stepped over without making a string of each.
+   * EOF matcher are stepped over without making a string of each; each
+   * step counts as the `readline()` Python makes.
    */
   readToEof(): string {
     let head = '';
@@ -194,10 +269,18 @@ class LineBuffer {
     const blankEnds = this.blankMatchers > 0;
     const boundaryEnds = this.separators.size > 0;
     if (!blankEnds && !boundaryEnds) {
+      // No EOF matcher open: no tests to count.
       this.position = text.length;
+      this.closed = true;
       return head + text.slice(start);
     }
-    while (this.position < text.length) {
+    for (;;) {
+      // The read of this line, or of the `''` that ends the loop.
+      this.countTests();
+      this.countNeedMoreData();
+      if (this.position >= text.length) {
+        break;
+      }
       const first = text.charCodeAt(this.position);
       if (blankEnds && (first === CR || first === LF)) {
         break;
@@ -258,12 +341,12 @@ class FeedParser {
   // kept instead.
   private readonly digests = new Set<Message>();
   private readonly maxNesting: number;
-  private readonly limits: EmailLimits;
+  private readonly limits: ParseLimits | null;
   private parts = 0;
   private headerLines = 0;
 
-  constructor(text: string, maxNesting: number, limits: EmailLimits) {
-    this.input = new LineBuffer(text);
+  constructor(text: string, maxNesting: number, limits: ParseLimits | null) {
+    this.input = new LineBuffer(text, limits?.maxBoundaryTests ?? 0);
     this.maxNesting = maxNesting;
     this.limits = limits;
   }
@@ -291,13 +374,17 @@ class FeedParser {
     return this.last;
   }
 
+  // mailsuite's `_BoundedFeedParser._new_message()`.
   private newMessage(): void {
-    const { maxMimeParts } = this.limits;
-    this.parts += 1;
-    if (maxMimeParts > 0 && this.parts > maxMimeParts) {
-      throw new EmailTooLargeError(
-        `Email has more than ${maxMimeParts} MIME parts (max_mime_parts)`,
-      );
+    const { limits } = this;
+    if (limits !== null) {
+      this.parts += 1;
+      if (limits.maxParts > 0 && this.parts > limits.maxParts) {
+        throw limitExceeded('max_parts', limits.maxParts);
+      }
+      if (limits.maxDepth > 0 && this.msgstack.length + 1 > limits.maxDepth) {
+        throw limitExceeded('max_depth', limits.maxDepth);
+      }
     }
     const message = new Message();
     if (this.cur !== null && this.digests.has(this.cur)) {
@@ -335,9 +422,9 @@ class FeedParser {
         }
         break;
       }
-      this.countHeaderLine();
       headers.push(line);
     }
+    this.countHeaderLines(headers.length);
     this.parseHeaders(headers);
     const cur = this.current();
     const contentType = cur.getContentType();
@@ -360,13 +447,13 @@ class FeedParser {
     cur.setPayload(this.input.readToEof());
   }
 
-  private countHeaderLine(): void {
-    const { maxHeaderLines } = this.limits;
-    this.headerLines += 1;
+  // mailsuite's `_BoundedFeedParser._parse_headers()`: a whole header
+  // block, before it becomes fields and defects.
+  private countHeaderLines(lines: number): void {
+    const maxHeaderLines = this.limits?.maxHeaderLines ?? 0;
+    this.headerLines += lines;
     if (maxHeaderLines > 0 && this.headerLines > maxHeaderLines) {
-      throw new EmailTooLargeError(
-        `Email has more than ${maxHeaderLines} header lines (max_header_lines)`,
-      );
+      throw limitExceeded('max_header_lines', maxHeaderLines);
     }
   }
 
@@ -527,12 +614,14 @@ class FeedParser {
  * Throws {@link RecursionError} for a message nested deeper than
  * `maxNesting` levels (multipart or message/* parts), where CPython runs
  * out of recursion depth; the default is what a top-level call allows.
- * Throws {@link EmailTooLargeError} past `limits` (not in Python).
+ * With `limits`, it is mailsuite's bounded parser instead: it throws
+ * {@link MessageLimitExceeded} as soon as a count goes past its limit (see
+ * `checkMessageLimits()`).
  */
 export function messageFromString(
   text: string,
   maxNesting: number = MESSAGE_FROM_STRING_MAX_NESTING,
-  limits: EmailLimits = DEFAULT_EMAIL_LIMITS,
+  limits: ParseLimits | null = null,
 ): Message {
   return new FeedParser(text, maxNesting, limits).parse();
 }

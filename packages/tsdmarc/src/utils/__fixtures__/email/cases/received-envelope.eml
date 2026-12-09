@@ -1,0 +1,14 @@
+Received: from a by h envelope-from <sender@example.com>; Mon, 1 Jan 2024 00:00:00 +0000
+Received: from a by h (envelope-from <"a>b"@example.com>); Mon, 1 Jan 2024 00:00:00 +0000
+Received: from a by h (envelope-from <outer<inner@example.com>>); Mon, 1 Jan 2024 00:00:00 +0000
+Received: from a by h (envelope-from <"unclosed@example.com>); Mon, 1 Jan 2024 00:00:00 +0000
+Received: from a by h (ENVELOPE-SENDER <x@[literal<>data]>); Mon, 1 Jan 2024 00:00:00 +0000
+Received: from a by h envelope-from <>; Mon, 1 Jan 2024 00:00:00 +0000
+Received: from a by h (envelope-from <outer<bad@example.com>> envelope-from <good@example.com>); Mon, 1 Jan 2024 00:00:00 +0000
+Received: from a by h (envelope-ſender <s@example.com>); Mon, 1 Jan 2024 00:00:00 +0000
+Received: from a by h (envelope-from x (<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<)); Mon, 1 Jan 2024 00:00:00 +0000
+Received: from host (envelope-from <user(note\) with <data> (nested))@example.com>) by h; Mon, 1 Jan 2024 00:00:00 +0000
+From: a@example.com
+Subject: envelopes
+
+body

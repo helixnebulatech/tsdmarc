@@ -11,10 +11,17 @@ import path from 'node:path';
 
 import type * as Elasticsearch from '@elastic/elasticsearch';
 import { errors } from '@elastic/elasticsearch';
+import {
+  AGGREGATE_REPORT_DOC,
+  DOCUMENT_MAPPINGS,
+} from '@tsdmarc/search-common/documents';
+import { serializeDocument } from '@tsdmarc/search-common/dsl';
 import { ValueError } from '@tsdmarc/search-common/python';
 import {
   captureLogs,
   InvalidFailureReport,
+  parseAggregateReportXml,
+  parseReportEmail,
   WARNING,
   type AggregateReport,
   type FailureReport,
@@ -2255,5 +2262,599 @@ describe('migrateIndexes with a data stream', () => {
     expect(callsTo('bulk')).toEqual([]);
     expect(callsTo('indices.create')).toEqual([]);
     expect(callsTo('indices.delete')).toEqual([]);
+  });
+});
+
+const SAVE_AGGREGATE = saveAggregateReportToElasticsearch;
+const SAVE_FAILURE = saveFailureReportToElasticsearch;
+const SAVE_SMTP_TLS = saveSmtpTlsReportToElasticsearch;
+const STREAMS: SaveOptions = { useDataStreams: true };
+
+// ---------------------------------------------------------------------------
+// parsedmarc 11.2.2 / 11.3.0
+// ---------------------------------------------------------------------------
+
+describe('TestAggregateDocCountFields', () => {
+  // message_count and original_timespan_seconds were declared `= Integer`
+  // (the class, not a field) in parsedmarc; they are Long() now.
+
+  it('test_count_fields_are_mapped_as_long', () => {
+    const { properties } = DOCUMENT_MAPPINGS.aggregate;
+    for (const name of ['message_count', 'original_timespan_seconds']) {
+      expect(properties[name]).toEqual({ type: 'long' });
+    }
+  });
+
+  it('test_count_fields_read_back_as_values', () => {
+    const body = serializeDocument(AGGREGATE_REPORT_DOC, {
+      message_count: 3,
+      original_timespan_seconds: 86_400,
+    });
+    expect(body).toEqual({
+      message_count: 3,
+      original_timespan_seconds: 86_400,
+    });
+  });
+
+  it('keeps a count beyond 2^53 exact', () => {
+    const count = 2n ** 60n;
+    expect(
+      serializeDocument(AGGREGATE_REPORT_DOC, { message_count: count }),
+    ).toEqual({ message_count: count });
+  });
+});
+
+describe('saving a failure report (parsedmarc 11.2.2)', () => {
+  it('test_overlong_sample_date_is_invalid_failure_report', async () => {
+    const report = failureReport();
+    (report.parsedSample as { date: unknown }).date = '1'.repeat(200);
+    await expect(SAVE_FAILURE(report)).rejects.toThrow(InvalidFailureReport);
+    // Raised before the duplicate search.
+    expect(cluster.calls).toEqual([]);
+  });
+
+  it('names an unparseable sample Date in the error', async () => {
+    const report = failureReport();
+    (report.parsedSample as { date: unknown }).date = 'not a date\r\nforged';
+    const error = await SAVE_FAILURE(report).catch((caught: unknown) => caught);
+    expect(error).toBeInstanceOf(InvalidFailureReport);
+    expect((error as Error).message).toBe(
+      'Invalid sample Date: Unknown string format: not a date\\r\\nforged',
+    );
+  });
+
+  it('test_header_with_empty_name_is_left_out', async () => {
+    const report = failureReport();
+    (report.parsedSample.headers as Record<string, unknown>)[''] =
+      'orphan value';
+    await SAVE_FAILURE(report);
+    const { headers } = savedDocument().sample as {
+      headers: Record<string, unknown>;
+    };
+    expect(Object.hasOwn(headers, '')).toBe(false);
+    expect(headers.subject).toBe('Test');
+  });
+});
+
+describe('TestMappingGuards', () => {
+  const STRING_FIELD = {
+    type: 'text',
+    fields: { keyword: { type: 'keyword', ignore_above: 256 } },
+  };
+
+  function templateMappings(): Record<string, unknown> {
+    const [put] = callsTo('indices.putIndexTemplate');
+    const { template } = templateBody(put) as {
+      template: { mappings: Record<string, unknown> };
+    };
+    return template.mappings;
+  }
+
+  it('test_aggregate_index_turns_date_detection_off', async () => {
+    await SAVE_AGGREGATE(aggregateReport());
+    const mappings = createdMappings(callsTo('indices.create')[0]) as {
+      date_detection: boolean;
+      properties: Record<string, unknown>;
+    };
+    expect(mappings.date_detection).toBe(false);
+    for (const name of ['@timestamp', 'date_range', 'date_begin', 'date_end']) {
+      expect(mappings.properties[name]).toEqual(DATE);
+    }
+    expect(mappings.properties).not.toHaveProperty('sample');
+    // report_id stays dynamic: with date detection off a date-shaped value
+    // maps it as a string.
+    expect(mappings.properties).not.toHaveProperty('report_id');
+  });
+
+  it('test_smtp_tls_index_turns_date_detection_off', async () => {
+    await SAVE_SMTP_TLS(smtpTlsReport());
+    const mappings = createdMappings(callsTo('indices.create')[0]) as {
+      date_detection: boolean;
+      properties: Record<string, unknown>;
+    };
+    expect(mappings.date_detection).toBe(false);
+    for (const name of ['@timestamp', 'date_range', 'date_begin', 'date_end']) {
+      expect(mappings.properties[name]).toEqual(DATE);
+    }
+    expect(mappings.properties).not.toHaveProperty('sample');
+  });
+
+  it('test_failure_index_maps_sample_headers_without_dynamic_fields', async () => {
+    await SAVE_FAILURE(failureReport());
+    const mappings = createdMappings(callsTo('indices.create')[0]) as {
+      date_detection: boolean;
+      properties: Record<string, Record<string, unknown>>;
+    };
+    expect(mappings.date_detection).toBe(false);
+    expect(mappings.properties['@timestamp']).toEqual(DATE);
+    expect(mappings.properties.arrival_date).toEqual(DATE);
+    const sample = mappings.properties.sample?.properties as Record<
+      string,
+      Record<string, unknown>
+    >;
+    expect(sample.date).toEqual(DATE);
+    const headers = sample.headers as {
+      type: string;
+      dynamic: boolean;
+      properties: Record<string, unknown>;
+    };
+    expect(headers.type).toBe('object');
+    expect(headers.dynamic).toBe(false);
+    for (const name of ['from', 'to', 'subject', 'date', 'message-id', 'cc']) {
+      expect(headers.properties[name]).toEqual(STRING_FIELD);
+    }
+    for (const name of Object.keys(headers.properties)) {
+      // Stored names are lower-cased with "." replaced, so a declared name
+      // must be in that form or no stored header can match it.
+      expect(name).toBe(name.toLowerCase().replaceAll('.', '_'));
+    }
+  });
+
+  it('test_data_stream_templates_carry_the_mappings', async () => {
+    const cases = [
+      [async () => SAVE_AGGREGATE(aggregateReport(), STREAMS), false],
+      [async () => SAVE_FAILURE(failureReport(), STREAMS), true],
+      [async () => SAVE_SMTP_TLS(smtpTlsReport(), STREAMS), false],
+    ] as const;
+    for (const [save, hasSample] of cases) {
+      // A new client: streams set up by the previous case are forgotten.
+      // oxlint-disable-next-line no-await-in-loop -- cases run in turn
+      await setHosts('http://localhost:9200');
+      cluster.reset();
+      // oxlint-disable-next-line no-await-in-loop -- cases run in turn
+      await save();
+      const mappings = templateMappings() as {
+        date_detection: boolean;
+        properties: Record<string, { properties?: Record<string, unknown> }>;
+      };
+      expect(mappings.date_detection).toBe(false);
+      expect(mappings.properties['@timestamp']).toEqual(DATE);
+      expect('sample' in mappings.properties).toBe(hasSample);
+      if (hasSample) {
+        const headers = mappings.properties.sample?.properties?.headers as {
+          dynamic: boolean;
+          properties: Record<string, unknown>;
+        };
+        expect(headers.dynamic).toBe(false);
+        expect(headers.properties).toHaveProperty('subject');
+      }
+    }
+  });
+
+  it('test_data_stream_template_adds_timestamp_without_changing_the_argument', async () => {
+    const mappings = {
+      date_detection: false,
+      properties: { x: { type: 'long' } },
+    };
+    await createDataStreams(['s'], null, mappings);
+    expect(templateMappings()).toEqual({
+      date_detection: false,
+      properties: { x: { type: 'long' }, '@timestamp': DATE },
+    });
+    expect(mappings).toEqual({
+      date_detection: false,
+      properties: { x: { type: 'long' } },
+    });
+  });
+
+  it('test_dotted_header_name_is_stored_with_an_underscore', async () => {
+    const report = failureReport();
+    (report.parsedSample as { headers: unknown }).headers = {
+      From: [['', 'sender@example.com']],
+      'Subject.x': 'v',
+      'X.Y.Z': 'w',
+    };
+    await SAVE_FAILURE(report);
+    const { headers } = savedDocument().sample as {
+      headers: Record<string, unknown>;
+    };
+    expect(headers.subject_x).toBe('v');
+    expect(headers.x_y_z).toBe('w');
+    expect(headers).not.toHaveProperty(['subject.x']);
+    expect(headers).not.toHaveProperty(['subject']);
+    // The address headers are still flattened under their usual keys.
+    expect(headers.from).toBe('sender@example.com');
+  });
+});
+
+describe('TestAggregateIndexCap', () => {
+  const DAYS = 40;
+
+  function report(): AggregateReport {
+    const capped = aggregateReport();
+    const [record] = capped.records;
+    capped.records = Array.from({ length: DAYS }, (_, day) => {
+      const begin = new Date(Date.UTC(2024, 0, 1 + day));
+      const end = new Date(Date.UTC(2024, 0, 2 + day));
+      const format = (date: Date): string =>
+        date.toISOString().slice(0, 19).replace('T', ' ');
+      return {
+        ...structuredClone(record),
+        intervalBegin: format(begin),
+        intervalEnd: format(end),
+      };
+    }) as AggregateReport['records'];
+    return capped;
+  }
+
+  function saved(): [unknown, unknown][] {
+    const documents = savedDocuments();
+    return callsTo('index').map((call, position) => [
+      call.params.index,
+      documents[position]?.date_begin,
+    ]);
+  }
+
+  it('test_daily_indexes_are_capped_and_overflow_goes_to_the_first', async () => {
+    const capture = captureWarnings();
+    await SAVE_AGGREGATE(report());
+    const expectedIndexes = Array.from(
+      { length: 31 },
+      (_, day) => `dmarc_aggregate-2024-01-${String(day + 1).padStart(2, '0')}`,
+    );
+    const created = callsTo('indices.create').map(call => call.params.index);
+    expect([...new Set(created)].toSorted()).toEqual(expectedIndexes);
+    const documents = saved();
+    expect(documents).toHaveLength(DAYS);
+    expect(documents.slice(0, 31).map(([index]) => index)).toEqual(
+      expectedIndexes,
+    );
+    expect(documents.slice(31).map(([index]) => index)).toEqual(
+      Array.from({ length: 9 }, () => 'dmarc_aggregate-2024-01-01'),
+    );
+    // The overflow records keep their own dates.
+    expect(documents[31]?.[1]).toBe('2024-02-01T00:00:00+00:00');
+    expect(documents[39]?.[1]).toBe('2024-02-09T00:00:00+00:00');
+    expect(capture.output).toEqual([
+      'WARNING:tsdmarc:9 records of report agg-1 were saved to ' +
+        'dmarc_aggregate-2024-01-01 instead of their own dated index: a ' +
+        'report may create at most 31 indexes',
+    ]);
+  });
+
+  it('test_routing_warning_escapes_the_report_id', async () => {
+    const capped = report();
+    capped.reportMetadata.reportId = 'poc\r\nforged';
+    const capture = captureWarnings();
+    await SAVE_AGGREGATE(capped);
+    const [message = ''] = capture.output;
+    expect(message).toContain('poc\\r\\nforged');
+    expect(message).not.toContain('\n');
+  });
+
+  it('test_monthly_indexes_are_not_affected', async () => {
+    const capture = captureWarnings();
+    await SAVE_AGGREGATE(report(), { monthlyIndexes: true });
+    const created = callsTo('indices.create').map(call => call.params.index);
+    expect([...new Set(created)].toSorted()).toEqual([
+      'dmarc_aggregate-2024-01',
+      'dmarc_aggregate-2024-02',
+    ]);
+    expect(saved().map(([index]) => index)).toEqual([
+      ...Array.from({ length: 31 }, () => 'dmarc_aggregate-2024-01'),
+      ...Array.from({ length: 9 }, () => 'dmarc_aggregate-2024-02'),
+    ]);
+    expect(capture.output).toEqual([]);
+  });
+
+  it('test_data_streams_are_not_affected', async () => {
+    const capture = captureWarnings();
+    await SAVE_AGGREGATE(report(), STREAMS);
+    expect(callsTo('indices.create')).toEqual([]);
+    expect(new Set(saved().map(([index]) => index))).toEqual(
+      new Set(['dmarc_aggregate']),
+    );
+    expect(saved()).toHaveLength(DAYS);
+    expect(capture.output).toEqual([]);
+  });
+
+  it('names the maxIndexesPerReport limit in the warning', async () => {
+    // maxIndexesPerReport stays a tsdmarc option.
+    const capture = captureWarnings();
+    await SAVE_AGGREGATE(report(), { maxIndexesPerReport: 35 });
+    expect(capture.output).toEqual([
+      'WARNING:tsdmarc:5 records of report agg-1 were saved to ' +
+        'dmarc_aggregate-2024-01-01 instead of their own dated index: a ' +
+        'report may create at most 35 indexes',
+    ]);
+  });
+});
+
+describe('TestSaveFailureReportEmptyAddressHeaders', () => {
+  // GHSA-4272-4r8g-6c5h: an empty From:, Reply-To: or To:
+  // undisclosed-recipients:; made parsedmarc's save raise IndexError.
+  const ARF = [
+    'From: dmarc@reporter.example',
+    'To: ruf@example.com',
+    'Date: Mon, 01 Jan 2024 00:00:00 +0000',
+    'Subject: DMARC Failure Report',
+    'MIME-Version: 1.0',
+    'Content-Type: multipart/report; report-type=feedback-report; boundary="b"',
+    '',
+    '--b',
+    'Content-Type: text/plain',
+    '',
+    'Authentication failure report.',
+    '--b',
+    'Content-Type: message/feedback-report',
+    '',
+    'Feedback-Type: auth-failure',
+    'User-Agent: test/1.0',
+    'Version: 1',
+    'Original-Mail-From: user@example.com',
+    'Arrival-Date: Mon, 01 Jan 2024 00:00:00 +0000',
+    'Source-IP: 192.0.2.1',
+    'Reported-Domain: example.com',
+    'Authentication-Results: mx; dmarc=fail',
+    '',
+    '--b',
+    'Content-Type: text/rfc822-headers',
+    '',
+    'From:',
+    'To: undisclosed-recipients:;',
+    'Reply-To:',
+    'Subject: spoofed',
+    'Date: Mon, 01 Jan 2024 00:00:00 +0000',
+    '--b--',
+    '',
+  ].join('\n');
+
+  it('test_empty_address_headers_are_left_out', async () => {
+    const parsed = await parseReportEmail(ARF, { offline: true });
+    expect(parsed.reportType).toBe('failure');
+    const report = parsed.report as FailureReport;
+    const sampleHeaders = report.parsedSample.headers as Record<
+      string,
+      unknown
+    >;
+    expect([
+      sampleHeaders.From,
+      sampleHeaders.To,
+      sampleHeaders['Reply-To'],
+    ]).toEqual([[], [], []]);
+    await SAVE_FAILURE(report);
+    const { headers } = savedDocument().sample as {
+      headers: Record<string, unknown>;
+    };
+    expect(headers.subject).toBe('spoofed');
+    for (const name of ['from', 'to', 'reply-to']) {
+      expect(headers).not.toHaveProperty([name]);
+    }
+    const [search] = callsTo('search');
+    const query = JSON.stringify(
+      search?.params.query ??
+        (search?.params.body as { query?: unknown } | undefined)?.query,
+    );
+    expect(query).toContain('sample.headers.subject');
+    expect(query).not.toContain('sample.headers.from');
+    expect(query).not.toContain('sample.headers.to');
+  });
+});
+
+describe('TestAggregateAttributesDoNotReachTheDocument', () => {
+  // GHSA-qpcg-29vr-jwm3: an XML attribute on a scalar element reached the
+  // document as an object and mapped the field as one.
+
+  it('test_document_holds_no_object_for_attributed_fields', async () => {
+    const attribute = ' a="1"';
+    const xml =
+      `<feedback><version${attribute}>1.0</version><report_metadata>` +
+      '<org_name>example.net</org_name><email>a@example.net</email>' +
+      '<report_id>r</report_id><date_range><begin>1704067200</begin>' +
+      '<end>1704153599</end></date_range></report_metadata>' +
+      '<policy_published><domain>example.com</domain>' +
+      `<p${attribute}>none</p><fo${attribute}>1</fo></policy_published>` +
+      '<record><row><source_ip>192.0.2.1</source_ip><count>1</count>' +
+      `<policy_evaluated><disposition${attribute}>none</disposition>` +
+      '<dkim>pass</dkim><spf>pass</spf></policy_evaluated></row>' +
+      '<identifiers><header_from>example.com</header_from>' +
+      `<envelope_to${attribute}>example.org</envelope_to></identifiers>` +
+      '<auth_results><spf><domain>example.com</domain><result>pass</result>' +
+      '</spf></auth_results></record></feedback>';
+    const report = await parseAggregateReportXml(xml, { offline: true });
+    await SAVE_AGGREGATE(report);
+    const document = savedDocument();
+    expect(document.xml_schema).toBe('1.0');
+    expect(document.disposition).toBe('none');
+    expect(document.envelope_to).toBe('example.org');
+    const policy = document.published_policy as Record<string, unknown>;
+    expect(policy.p).toBe('none');
+    expect(policy.fo).toBe('1');
+  });
+});
+
+// Every element of an aggregate report that the schema types as a string,
+// with its plain value; {name} placeholders take a variant.
+const SCALAR_FIELD_VALUES: Record<string, string> = {
+  version: '1.0',
+  org_name: 'reporter.example',
+  email: 'dmarc@reporter.example',
+  extra_contact_info: 'https://reporter.example/dmarc',
+  report_id: 'scalar-test',
+  generator: 'reporter/1.0',
+  domain: 'example.com',
+  adkim: 'r',
+  aspf: 's',
+  p: 'none',
+  sp: 'quarantine',
+  pct: '100',
+  fo: '1',
+  np: 'reject',
+  testing: 'n',
+  discovery_method: 'psl',
+  source_ip: '192.0.2.1',
+  count: '3',
+  disposition: 'none',
+  dkim: 'pass',
+  spf: 'fail',
+  header_from: 'example.com',
+  envelope_from: 'bounce.example.com',
+  envelope_to: 'example.org',
+  dkim_domain: 'example.com',
+  selector: 's1',
+  dkim_result: 'pass',
+  dkim_human_result: 'good signature',
+  spf_domain: 'bounce.example.com',
+  scope: 'mfrom',
+  spf_result: 'fail',
+  spf_human_result: 'not listed',
+};
+
+const SCALAR_FIELD_TEMPLATE =
+  '<feedback><version>{version}</version><report_metadata>' +
+  '<org_name>{org_name}</org_name><email>{email}</email>' +
+  '<extra_contact_info>{extra_contact_info}</extra_contact_info>' +
+  '<report_id>{report_id}</report_id><generator>{generator}</generator>' +
+  '<date_range><begin>1704067200</begin><end>1704153599</end></date_range>' +
+  '</report_metadata><policy_published><domain>{domain}</domain>' +
+  '<adkim>{adkim}</adkim><aspf>{aspf}</aspf><p>{p}</p><sp>{sp}</sp>' +
+  '<pct>{pct}</pct><fo>{fo}</fo><np>{np}</np><testing>{testing}</testing>' +
+  '<discovery_method>{discovery_method}</discovery_method></policy_published>' +
+  '<record><row><source_ip>{source_ip}</source_ip><count>{count}</count>' +
+  '<policy_evaluated><disposition>{disposition}</disposition>' +
+  '<dkim>{dkim}</dkim><spf>{spf}</spf>' +
+  '<reason><type>other</type><comment>c</comment></reason>' +
+  '</policy_evaluated></row><identifiers><header_from>{header_from}</header_from>' +
+  '<envelope_from>{envelope_from}</envelope_from>' +
+  '<envelope_to>{envelope_to}</envelope_to></identifiers><auth_results>' +
+  '<dkim><domain>{dkim_domain}</domain><selector>{selector}</selector>' +
+  '<result>{dkim_result}</result><human_result>{dkim_human_result}</human_result>' +
+  '</dkim><spf><domain>{spf_domain}</domain><scope>{scope}</scope>' +
+  '<result>{spf_result}</result><human_result>{spf_human_result}</human_result>' +
+  '</spf></auth_results></record></feedback>';
+
+const SCALAR_PLACEHOLDER = /\{(\w+)\}/gu;
+
+/** The report with each named field's value replaced by its variant. */
+function scalarFieldXml(variants: Record<string, string>): string {
+  const values = { ...SCALAR_FIELD_VALUES, ...variants };
+  return SCALAR_FIELD_TEMPLATE.replaceAll(
+    SCALAR_PLACEHOLDER,
+    (_, name: string) => values[name] ?? '',
+  );
+}
+
+// Fields whose element can hold child elements without the report being
+// rejected.
+const OPTIONAL_SCALAR_FIELDS = Object.keys(SCALAR_FIELD_VALUES).filter(
+  name =>
+    ![
+      'org_name',
+      'report_id',
+      'domain',
+      'p',
+      'source_ip',
+      'count',
+      'header_from',
+      'dkim_domain',
+      'spf_domain',
+    ].includes(name),
+);
+
+// The fields of an aggregate report document that hold objects or lists;
+// "[]" stands for a list item. Every other field must be a scalar.
+const AGGREGATE_DOC_CONTAINERS = new Set([
+  'date_range',
+  'published_policy',
+  'policy_overrides',
+  'policy_overrides[]',
+  'dkim_results',
+  'dkim_results[]',
+  'dkim_results_combined',
+  'spf_results',
+  'spf_results[]',
+  'spf_results_combined',
+  'errors',
+]);
+
+/**
+ * The path of every object and array inside `value`.
+ *
+ * @yields {string} Each path, with `[]` for a list item.
+ */
+function* containerPaths(value: unknown, at = ''): Generator<string> {
+  if (Array.isArray(value)) {
+    yield at;
+    for (const item of value) {
+      yield* containerPaths(item, `${at}[]`);
+    }
+  } else if (typeof value === 'object' && value !== null) {
+    if (at) {
+      yield at;
+    }
+    for (const [key, item] of Object.entries(value)) {
+      yield* containerPaths(item, at ? `${at}.${key}` : key);
+    }
+  }
+}
+
+// A second <policy_published> makes the field a list; the first one's <p>
+// holds a child element.
+const REPEATED_POLICY_VARIANTS: Record<string, string> = {
+  p: '<x>1</x>',
+  discovery_method:
+    'psl</discovery_method></policy_published><policy_published>' +
+    '<domain>example.com</domain><p>none</p><discovery_method>psl',
+};
+
+describe('TestAggregateScalarFieldsReachTheDocumentAsScalars', () => {
+  // GHSA-qpcg-29vr-jwm3: a child element under a field the schema types as
+  // a string reached the document as an object and mapped the field as
+  // one. The walk covers every field, so a scalar field added later is
+  // checked too.
+
+  async function documentFor(
+    variants: Record<string, string>,
+  ): Promise<Record<string, unknown>> {
+    cluster.reset();
+    const report = await parseAggregateReportXml(scalarFieldXml(variants), {
+      offline: true,
+    });
+    await SAVE_AGGREGATE(report);
+    return savedDocument();
+  }
+
+  it('test_no_object_outside_the_object_fields', async () => {
+    const mixed = Object.fromEntries(
+      Object.entries(SCALAR_FIELD_VALUES).map(([name, value]) => [
+        name,
+        `${value}<x/>`,
+      ]),
+    );
+    const child = Object.fromEntries(
+      OPTIONAL_SCALAR_FIELDS.map(name => [name, '<x>1</x>']),
+    );
+    for (const [label, variants] of [
+      ['mixed', mixed],
+      ['child', child],
+      ['repeated policy_published', REPEATED_POLICY_VARIANTS],
+    ] as const) {
+      const paths = new Set(containerPaths(await documentFor(variants)));
+      expect(paths, label).toContain('published_policy');
+      expect(
+        [...paths].filter(found => !AGGREGATE_DOC_CONTAINERS.has(found)),
+        label,
+      ).toEqual([]);
+    }
   });
 });

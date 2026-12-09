@@ -4,7 +4,7 @@
 import * as elastic from '@tsdmarc/elasticsearch';
 import { KafkaClient } from '@tsdmarc/kafka';
 import * as opensearch from '@tsdmarc/opensearch';
-import { PostgreSQLClient } from '@tsdmarc/postgres';
+import { PostgreSQLClient, PostgreSQLError } from '@tsdmarc/postgres';
 import { S3Client } from '@tsdmarc/s3';
 import {
   createParserConfig,
@@ -268,6 +268,50 @@ export function restoreUtilsGlobals(snapshot: UtilsGlobalsSnapshot): void {
   ipInfoState.ipinfoApiToken = snapshot.ipinfoApiToken;
 }
 
+/**
+ * A search client could not be built from its `hosts` setting. The message
+ * is fixed and carries none of the SDK's text; see {@link setSearchHosts}.
+ */
+export class HostsSettingError extends OutputClientError {}
+
+/**
+ * Call a search output's `setHosts()` without leaking its hosts. When a
+ * password in a `hosts` URL contains an unencoded `/`, `?` or `#`, the URL
+ * can't be parsed and the error quotes the URL or part of the password. Any
+ * `ValueError` is replaced by one with a fixed message, without a cause.
+ */
+async function setSearchHosts<T>(
+  label: string,
+  setHosts: () => Promise<T>,
+): Promise<T> {
+  try {
+    return await setHosts();
+  } catch (error) {
+    if (!(error instanceof Error && error.name === 'ValueError')) {
+      throw error;
+    }
+  }
+  throw new HostsSettingError(
+    `${label}: could not build a client from the hosts setting (details ` +
+      'withheld because they may include credentials; URL-encode special ' +
+      'characters in the password, or use the separate user and password ' +
+      'settings)',
+  );
+}
+
+/**
+ * The error of a search output's setup, with URL credentials masked and not
+ * chained: the SIGHUP reload logs it with its cause chain.
+ */
+function searchClientError(label: string, error: unknown): OutputClientError {
+  if (error instanceof HostsSettingError) {
+    return error;
+  }
+  return new OutputClientError(
+    `${label}: ${redactUrlCredentials(errorMessage(error))}`,
+  );
+}
+
 function chain(prefix: string, error: unknown): OutputClientError {
   return new OutputClientError(`${prefix}: ${errorMessage(error)}`, {
     cause: error,
@@ -335,17 +379,20 @@ async function buildSearchClients(
       // The legacy published_policy.fo migration gets the same names minus
       // the tenant fan-out: the map postdates the mapping fix.
       const legacyFoIndexes = names('dmarc_aggregate', null);
-      const connection = await elastic.setHosts(opts.elasticsearchHosts, {
-        useSsl: opts.elasticsearchSsl,
-        sslCertPath: opts.elasticsearchSslCertPath,
-        skipCertificateVerification:
-          opts.elasticsearchSkipCertificateVerification,
-        username: opts.elasticsearchUsername,
-        password: opts.elasticsearchPassword,
-        apiKey: opts.elasticsearchApiKey,
-        timeout: opts.elasticsearchTimeout ?? 60.0,
-        serverless: Boolean(opts.elasticsearchServerless),
-      });
+      const { elasticsearchHosts } = opts;
+      const connection = await setSearchHosts('Elasticsearch', async () =>
+        elastic.setHosts(elasticsearchHosts, {
+          useSsl: opts.elasticsearchSsl,
+          sslCertPath: opts.elasticsearchSslCertPath,
+          skipCertificateVerification:
+            opts.elasticsearchSkipCertificateVerification,
+          username: opts.elasticsearchUsername,
+          password: opts.elasticsearchPassword,
+          apiKey: opts.elasticsearchApiKey,
+          timeout: opts.elasticsearchTimeout ?? 60.0,
+          serverless: Boolean(opts.elasticsearchServerless),
+        }),
+      );
       logger.debug(
         `Elasticsearch index migration targets: aggregate=${pyStrList(aggregateIndexes)}, ` +
           `failure=${pyStrList(failureIndexes)}, smtp_tls=${pyStrList(smtpTlsIndexes)}, ` +
@@ -360,7 +407,7 @@ async function buildSearchClients(
       clients.set('elasticsearch', new ElasticsearchHandle(connection));
     }
   } catch (error) {
-    throw chain('Elasticsearch', error);
+    throw searchClientError('Elasticsearch', error);
   }
 
   try {
@@ -382,18 +429,22 @@ async function buildSearchClients(
       const failureIndexes = names('dmarc_failure', indexPrefixDomainMap);
       const smtpTlsIndexes = names('smtp_tls', indexPrefixDomainMap);
       const legacyFoIndexes = names('dmarc_aggregate', null);
-      const connection = await opensearch.setHosts(opts.opensearchHosts, {
-        useSsl: opts.opensearchSsl,
-        sslCertPath: opts.opensearchSslCertPath,
-        skipCertificateVerification: opts.opensearchSkipCertificateVerification,
-        username: opts.opensearchUsername,
-        password: opts.opensearchPassword,
-        apiKey: opts.opensearchApiKey,
-        timeout: opts.opensearchTimeout ?? 60.0,
-        authType: opts.opensearchAuthType,
-        awsRegion: opts.opensearchAwsRegion,
-        awsService: opts.opensearchAwsService,
-      });
+      const { opensearchHosts } = opts;
+      const connection = await setSearchHosts('OpenSearch', async () =>
+        opensearch.setHosts(opensearchHosts, {
+          useSsl: opts.opensearchSsl,
+          sslCertPath: opts.opensearchSslCertPath,
+          skipCertificateVerification:
+            opts.opensearchSkipCertificateVerification,
+          username: opts.opensearchUsername,
+          password: opts.opensearchPassword,
+          apiKey: opts.opensearchApiKey,
+          timeout: opts.opensearchTimeout ?? 60.0,
+          authType: opts.opensearchAuthType,
+          awsRegion: opts.opensearchAwsRegion,
+          awsService: opts.opensearchAwsService,
+        }),
+      );
       logger.debug(
         `OpenSearch index migration targets: aggregate=${pyStrList(aggregateIndexes)}, ` +
           `failure=${pyStrList(failureIndexes)}, smtp_tls=${pyStrList(smtpTlsIndexes)}, ` +
@@ -408,7 +459,7 @@ async function buildSearchClients(
       clients.set('opensearch', new OpenSearchHandle(connection));
     }
   } catch (error) {
-    throw chain('OpenSearch', error);
+    throw searchClientError('OpenSearch', error);
   }
 }
 
@@ -483,7 +534,17 @@ export async function buildOutputClients(
       clients.set('postgresql_client', pgClient);
     }
   } catch (error) {
-    throw chain('PostgreSQL', error);
+    // A PostgreSQLError's text is built by @tsdmarc/postgres: a fixed
+    // message, the driver's text with URL credentials masked, or, with a
+    // connection string, withheld. Any other error is replaced, since its
+    // text can quote a setting. Neither is chained: the SIGHUP reload logs
+    // the error with its causes.
+    if (error instanceof PostgreSQLError) {
+      throw new OutputClientError(`PostgreSQL: ${error.message}`);
+    }
+    throw new OutputClientError(
+      'PostgreSQL: the client could not be created (details withheld because they may include the password)',
+    );
   }
 
   try {
@@ -711,13 +772,19 @@ export function buildParserConfig(opts: CliOptions): ParserConfig {
     maxEmailSize: opts.maxEmailSize,
     maxMimeParts: opts.maxMimeParts,
     maxHeaderLines: opts.maxHeaderLines,
+    maxPartDepth: opts.maxPartDepth,
+    maxBoundaryTests: opts.maxBoundaryTests,
+    maxHeaderFieldLength: opts.maxHeaderFieldLength,
+    maxAddressHeaderChars: opts.maxAddressHeaderChars,
     maxExpandedEmailSize: opts.maxExpandedEmailSize,
     maxNormalizedRecords: opts.maxNormalizedRecords,
     maxXmlDepth: opts.maxXmlDepth,
     maxXmlNodes: opts.maxXmlNodes,
+    maxXmlTagLength: opts.maxXmlTagLength,
     maxSmtpTlsReportSize: opts.maxSmtpTlsReportSize,
     maxLookupsPerReport: opts.maxLookupsPerReport,
     maxFailedLookupsPerReport: opts.maxFailedLookupsPerReport,
+    maxFailedLookupTimePerReport: opts.maxFailedLookupTimePerReport,
     maxLookupTimePerReport: opts.maxLookupTimePerReport,
     jobTimeout: opts.jobTimeout,
     maxWorkerHeapMb: opts.maxWorkerHeapMb,

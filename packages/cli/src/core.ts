@@ -4,6 +4,7 @@
 // module).
 
 import {
+  fileTimeoutResult,
   getDmarcReportsFromMailbox as coreGetDmarcReportsFromMailbox,
   type MailboxConnection,
   parallelMap,
@@ -29,6 +30,8 @@ export interface ParseReportFilesOptions {
   config: ParserConfig;
   nProcs: number;
   shouldStop?: () => boolean;
+  /** `[general] parse_timeout` in seconds (0: no limit). */
+  parseTimeout?: number;
 }
 
 /** Fetch and parse the reports in a mailbox (`get_dmarc_reports_from_mailbox`). */
@@ -61,6 +64,9 @@ export function parseReportFiles(
     options.nProcs,
     {
       shouldStop: options.shouldStop ?? null,
+      // A file that takes longer fails as invalid (moved to Invalid/).
+      parseTimeout: options.parseTimeout ?? 0,
+      timeoutResult: fileTimeoutResult,
       // A worker that dies on one file (parsedmarc: BrokenProcessPool for
       // every file left) fails only that file.
       onJobError: (error, filePath) => [

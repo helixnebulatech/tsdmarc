@@ -32,7 +32,9 @@ interface DifferentialCase {
   input?: string;
   input_file?: string;
   parse: ParseResult;
+  parse_no_attribs?: ParseResult;
   doctype?: true;
+  recovered_nodes?: number;
   recovered?: string;
   recovered_sha256?: string;
   recovered_doctype?: true;
@@ -54,9 +56,13 @@ const sha256 = (text: string): string =>
 
 // Python's `f"{type(e).__name__}: {e}"` for the errors the parser raises,
 // from a plain `xmltodict.parse()` (DOCTYPEs allowed, like the corpus).
-function describeResult(text: string, expected: ParseResult): ParseResult {
+function describeResult(
+  text: string,
+  expected: ParseResult,
+  xmlAttribs = true,
+): ParseResult {
   try {
-    const dict = parseXmlToDict(text, { rejectDoctype: false });
+    const dict = parseXmlToDict(text, { rejectDoctype: false, xmlAttribs });
     return expected.dict_sha256 === undefined
       ? { dict }
       : { dict_sha256: sha256(JSON.stringify(dict)) };
@@ -92,6 +98,9 @@ describe('differential corpus (Python pyexpat + xmltodict, lxml recovery)', () =
   it.each(corpus.cases)('$category $name', testCase => {
     const input = inputOf(testCase);
     expect(describeResult(input, testCase.parse)).toEqual(testCase.parse);
+    // parsedmarc parses with xml_attribs=False.
+    const noAttribs = testCase.parse_no_attribs ?? testCase.parse;
+    expect(describeResult(input, noAttribs, false)).toEqual(noAttribs);
     // parsedmarc's parse aborts on a DOCTYPE; otherwise it is the same.
     let rejected = false;
     try {
@@ -100,6 +109,18 @@ describe('differential corpus (Python pyexpat + xmltodict, lxml recovery)', () =
       rejected = error instanceof XmlDoctypeFound;
     }
     expect(rejected).toBe(testCase.doctype === true);
+
+    // parsedmarc's counting pass before the recovery: the count is the
+    // smallest limit the document stays within.
+    const nodes = testCase.recovered_nodes;
+    if (nodes === undefined) {
+      expect(() => recoverXml(input, { maxNodes: 1 })).not.toThrow();
+    } else if (nodes > 0) {
+      expect(() => recoverXml(input, { maxNodes: nodes })).not.toThrow();
+      expect(() => recoverXml(input, { maxNodes: nodes - 1 || -1 })).toThrow(
+        XmlLimitError,
+      );
+    }
 
     const recovered = recoverXml(input);
     expect(recovered.hasDoctype).toBe(testCase.recovered_doctype === true);
@@ -313,13 +334,13 @@ describe('adversarial input', () => {
   it('stops at maxDepth and maxNodes, as soon as they are passed', () => {
     expect(() =>
       parseXmlToDict('<a><a><a></a></a></a>', { maxDepth: 2 }),
-    ).toThrow(new XmlLimitError('XML nests more than 2 elements'));
+    ).toThrow(new XmlLimitError('elements nested more than 2 levels deep'));
     expect(
       parseXmlToDict('<a><a><a></a></a></a>', { maxDepth: 3 }),
     ).toBeDefined();
     expect(() =>
       parseXmlToDict('<a><b c="1"/><b/></a>', { maxNodes: 3 }),
-    ).toThrow(new XmlLimitError('XML has more than 3 elements and attributes'));
+    ).toThrow(new XmlLimitError('more than 3 elements and attributes'));
     expect(
       parseXmlToDict('<a><b c="1"/><b/></a>', { maxNodes: 4 }),
     ).toBeDefined();
@@ -328,11 +349,39 @@ describe('adversarial input', () => {
     ).toBeDefined();
   });
 
-  it('counts attributes before storing them', () => {
-    const attributes = Array.from({ length: 1000 }, (_, i) => `a${i}=""`);
+  it('formats the node limit with thousands separators', () => {
+    const many = `<a>${'<b/>'.repeat(1000)}</a>`;
+    expect(() => parseXmlToDict(many, { maxNodes: 1000 })).toThrow(
+      new XmlLimitError('more than 1,000 elements and attributes'),
+    );
+  });
+
+  it('checks the depth before the nodes, like _LimitedExpatParser', () => {
     expect(() =>
-      parseXmlToDict(`<a ${attributes.join(' ')}/>`, { maxNodes: 10 }),
-    ).toThrow(XmlLimitError);
+      parseXmlToDict('<a><b c="1" d="2"/></a>', { maxDepth: 1, maxNodes: 1 }),
+    ).toThrow(new XmlLimitError('elements nested more than 1 levels deep'));
+  });
+
+  it('reports a syntax error in a start tag before counting it', () => {
+    // pyexpat calls the start handler only once the whole tag is read, so a
+    // duplicate attribute is found before the attributes are counted.
+    expect(() => parseXmlToDict('<a b="1" b="2"/>', { maxNodes: 1 })).toThrow(
+      'duplicate attribute',
+    );
+  });
+
+  it('drops attributes but still counts them with xmlAttribs false', () => {
+    expect(
+      parseXmlToDict(
+        '<f><p a="1">none</p><q b="2"/><r c="3"><s>x</s></r></f>',
+        {
+          xmlAttribs: false,
+        },
+      ),
+    ).toEqual({ f: { p: 'none', q: null, r: { s: 'x' } } });
+    expect(() =>
+      parseXmlToDict('<f a="1" b="2"/>', { maxNodes: 2, xmlAttribs: false }),
+    ).toThrow(new XmlLimitError('more than 2 elements and attributes'));
   });
 
   it('handles 200,000 nested elements without recursion', () => {

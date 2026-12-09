@@ -5,6 +5,7 @@
 import { parentPort, workerData } from 'node:worker_threads';
 
 import { REVERSE_DNS_MAP } from './config';
+import { setChildProcessReporter } from './internal/child-processes';
 import {
   encodeError,
   encodeValue,
@@ -29,6 +30,11 @@ const port = parentPort;
 
 if (port !== null) {
   initWorker(init.logLevel, init.logFiles, init.shared, REVERSE_DNS_MAP);
+  // The parent kills them when it stops this thread or exits hard.
+  setChildProcessReporter((pid, running) => {
+    const child: FromWorkerMessage = { type: 'child', pid, running };
+    port.postMessage(child);
+  });
   port.on('message', async (message: ToWorkerMessage) => {
     if (message.type === 'close') {
       // Closing the port lets the thread end once its output is flushed.

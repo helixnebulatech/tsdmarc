@@ -2,23 +2,21 @@
 // (identical in both), as field schemas.
 //
 // Field names and types match the DSL declarations one for one, including
-// their quirks: `message_count` and `original_timespan_seconds` are declared
-// as the bare `Integer` class (not an instance), so the DSL does not treat
-// them as fields; and several values parsedmarc saves (`org_name` on SMTP
-// TLS documents, `policy_string`, `source_base_domain`, ...) are not declared
-// at all. Both kinds are stored as given, so they are absent here.
+// their quirk: several values parsedmarc saves (`org_name` on SMTP TLS
+// documents, `policy_string`, `source_base_domain`, ...) are not declared at
+// all. They are stored as given, so they are absent here.
 
 import {
   type DocumentSchema,
   type Field,
   type IndexMapping,
-  indexMapping,
   schemaMapping,
 } from './dsl';
 
 const TEXT: Field = { type: 'text' };
 const KEYWORD: Field = { type: 'keyword' };
 const INTEGER: Field = { type: 'integer' };
+const LONG: Field = { type: 'long' };
 const BOOLEAN: Field = { type: 'boolean' };
 const DATE: Field = { type: 'date' };
 const IP: Field = { type: 'ip' };
@@ -70,6 +68,7 @@ export const AGGREGATE_REPORT_DOC: DocumentSchema = {
   date_begin: DATE,
   date_end: DATE,
   normalized_timespan: BOOLEAN,
+  original_timespan_seconds: LONG,
   errors: TEXT,
   published_policy: { type: 'object', properties: PUBLISHED_POLICY_DOC },
   source_ip_address: IP,
@@ -81,6 +80,7 @@ export const AGGREGATE_REPORT_DOC: DocumentSchema = {
   source_asn: INTEGER,
   source_as_name: TEXT,
   source_as_domain: TEXT,
+  message_count: LONG,
   disposition: TEXT,
   dkim_aligned: BOOLEAN,
   spf_aligned: BOOLEAN,
@@ -111,76 +111,12 @@ export const EMAIL_ATTACHMENT_DOC: DocumentSchema = {
   sha256: TEXT,
 };
 
-/**
- * The `sample.headers` fields a failure index maps: those the shipped
- * Grafana and OpenSearch dashboards (`dashboards/`) know, and a few more
- * that help to trace a message. Header names come from the sender, and with
- * dynamic mapping each new one adds a field until the index reaches
- * `index.mapping.total_fields.limit` (1,000 by default), after which every
- * sample with an unmapped header is rejected until the next index.
- */
-export const INDEXED_SAMPLE_HEADERS: readonly string[] = [
-  'authentication-results',
-  'auto-submitted',
-  'cc',
-  'content-transfer-encoding',
-  'content-type',
-  'date',
-  'delivered-to',
-  'dkim-signature',
-  'from',
-  'in-reply-to',
-  'list-id',
-  'message-id',
-  'mime-version',
-  'received',
-  'received-spf',
-  'references',
-  'reply-to',
-  'return-path',
-  'sender',
-  'subject',
-  'thread-index',
-  'thread-topic',
-  'to',
-  'user-agent',
-  'x-auto-response-suppress',
-  'x-exclaimer-md-config',
-  'x-linkedin-fe',
-  'x-mailer',
-  'x-ms-exchange-generated-message-source',
-  'x-ms-exchange-inbox-rules-loop',
-  'x-ms-exchange-parent-message-id',
-  'x-ms-exchange-transport-fromentityheader',
-  'x-ms-has-attach',
-  'x-ms-tnef-correlator',
-  'x-onpremexternalip',
-  'x-originating-ip',
-];
-
-/**
- * What dynamic mapping gives a string, so that the listed headers map as in
- * parsedmarc (`sample.headers.from.keyword`). `dynamic: false` keeps every
- * other header in `_source`, without a field: visible, not searchable.
- */
-const SAMPLE_HEADERS_MAPPING = {
-  dynamic: false,
-  properties: Object.fromEntries(
-    INDEXED_SAMPLE_HEADERS.map(name => [
-      name,
-      {
-        type: 'text',
-        fields: { keyword: { type: 'keyword', ignore_above: 256 } },
-      },
-    ]),
-  ),
-};
-
 /** `_FailureSampleDoc`. */
 export const FAILURE_SAMPLE_DOC: DocumentSchema = {
   raw: TEXT,
-  // A dynamic Object() in the DSL; the save functions map it as above.
-  headers: { type: 'object', indexMapping: SAMPLE_HEADERS_MAPPING },
+  // A dynamic Object() in the DSL; the save functions map it with
+  // INDEX_MAPPINGS.failure.
+  headers: { type: 'object' },
   headers_only: BOOLEAN,
   to: { type: 'nested', properties: EMAIL_ADDRESS_DOC },
   subject: TEXT,
@@ -270,13 +206,112 @@ export const DOCUMENT_MAPPINGS: DocumentMappings = {
   smtpTls: schemaMapping(SMTP_TLS_REPORT_DOC),
 };
 
-/** What the save functions create indexes with (see `indexMapping()`). */
+/** `_DATE_FIELD`. */
+function dateField(): { type: 'date' } {
+  return { type: 'date' };
+}
+
+/**
+ * `_FAILURE_SAMPLE_INDEXED_HEADERS`: the failure sample headers indexed for
+ * search, every header the shipped dashboards (`dashboards/`) reference, plus
+ * `cc`. Header names are stored lower-cased (with `.` as `_`). The other
+ * headers stay in `_source` but are not indexed (`dynamic: false`).
+ */
+export const INDEXED_SAMPLE_HEADERS: readonly string[] = [
+  'authentication-results',
+  'auto-submitted',
+  'cc',
+  'content-transfer-encoding',
+  'content-type',
+  'date',
+  'from',
+  'in-reply-to',
+  'message-id',
+  'mime-version',
+  'received',
+  'references',
+  'reply-to',
+  'return-path',
+  'subject',
+  'thread-index',
+  'thread-topic',
+  'to',
+  'x-auto-response-suppress',
+  'x-exclaimer-md-config',
+  'x-linkedin-fe',
+  'x-mailer',
+  'x-ms-exchange-generated-message-source',
+  'x-ms-exchange-inbox-rules-loop',
+  'x-ms-exchange-parent-message-id',
+  'x-ms-exchange-transport-fromentityheader',
+  'x-ms-has-attach',
+  'x-ms-tnef-correlator',
+  'x-onpremexternalip',
+];
+
+/**
+ * `_DYNAMIC_STRING_FIELD`: the type dynamic mapping gives a JSON string, so a
+ * header declared here has the same type as in indexes created before.
+ */
+function dynamicStringField(): Record<string, unknown> {
+  return {
+    type: 'text',
+    fields: { keyword: { type: 'keyword', ignore_above: 256 } },
+  };
+}
+
+/**
+ * The mappings the save functions create indexes and data stream templates
+ * with (parsedmarc's `_AGGREGATE_MAPPINGS`, `_FAILURE_MAPPINGS` and
+ * `_SMTP_TLS_MAPPINGS`). Without them the cluster infers every field's type
+ * from the first document that holds it, with date detection on, so a crafted
+ * report could make a string field a date (`report_id` `2026-11-09`) or use up
+ * `index.mapping.total_fields.limit` with invented sample header names, and
+ * every later report into that index would be rejected. Date detection is
+ * off; the fields that hold dates are declared as dates instead. Everything
+ * else stays dynamic and object-mapped, which the shipped dashboards need
+ * (see `createIndexes()`).
+ */
 export const INDEX_MAPPINGS: {
   readonly aggregate: IndexMapping;
   readonly failure: IndexMapping;
   readonly smtpTls: IndexMapping;
 } = {
-  aggregate: indexMapping(AGGREGATE_REPORT_DOC),
-  failure: indexMapping(FAILURE_REPORT_DOC),
-  smtpTls: indexMapping(SMTP_TLS_REPORT_DOC),
+  aggregate: {
+    date_detection: false,
+    properties: {
+      '@timestamp': dateField(),
+      date_range: dateField(),
+      date_begin: dateField(),
+      date_end: dateField(),
+    },
+  },
+  failure: {
+    date_detection: false,
+    properties: {
+      '@timestamp': dateField(),
+      arrival_date: dateField(),
+      sample: {
+        properties: {
+          date: dateField(),
+          headers: {
+            type: 'object',
+            dynamic: false,
+            properties: Object.fromEntries(
+              INDEXED_SAMPLE_HEADERS.map(name => [name, dynamicStringField()]),
+            ),
+          },
+        },
+      },
+    },
+  },
+  smtpTls: {
+    date_detection: false,
+    properties: {
+      '@timestamp': dateField(),
+      date_range: dateField(),
+      date_begin: dateField(),
+      date_end: dateField(),
+    },
+  },
 };

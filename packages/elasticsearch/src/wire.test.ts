@@ -6,6 +6,7 @@ import { readFileSync } from 'node:fs';
 import { createServer, type Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
 
+import type { IndexMapping } from '@tsdmarc/search-common/dsl';
 import {
   type AggregateReport,
   type FailureReport,
@@ -235,10 +236,11 @@ describe('HTTP requests match parsedmarc on the wire', () => {
           string,
           unknown
         > | null;
+        const mappings = (item.options.mappings ?? null) as IndexMapping | null;
         if (name.startsWith('create_indexes')) {
-          await createIndexes(item.args[0] as string[], settings);
+          await createIndexes(item.args[0] as string[], settings, mappings);
         } else if (name.startsWith('create_data_streams')) {
-          await createDataStreams(item.args[0] as string[], settings);
+          await createDataStreams(item.args[0] as string[], settings, mappings);
         } else {
           await migrateIndexes(
             caseOptions<MigrateIndexesOptions>(item.options),
@@ -257,8 +259,14 @@ describe('integers beyond 2^53', () => {
     const xml = readFileSync(
       new URL('aggregate/!example.com!1538204542!1538463818.xml', SAMPLES),
       'utf8',
-    ).replace('<count>1</count>', '<count>99999999999999999999</count>');
+    );
     const report = await parseAggregateReportXml(xml, { offline: true });
+    // The parser rejects counts over 2^31 - 1 (parsedmarc 11.3.0), so only a
+    // hand-built report has one.
+    const [record] = report.records;
+    if (record !== undefined) {
+      record.count = 99_999_999_999_999_999_999n;
+    }
     await run({}, () => saveAggregateReportToElasticsearch(report));
     expect(rawBodies.join('\n')).toContain(
       '"message_count":99999999999999999999',
@@ -269,11 +277,15 @@ describe('integers beyond 2^53', () => {
     const json = readFileSync(
       new URL('smtp_tls/smtp_tls.json', SAMPLES),
       'utf8',
-    ).replace(
-      '"total-failure-session-count":3',
-      '"total-failure-session-count":99999999999999999999',
     );
     const report = parseSmtpTlsReportJson(json);
+    // The parser rejects counts over 2^31 - 1 (parsedmarc 11.3.0), so only a
+    // hand-built report has one.
+    const [policy] = report.policies;
+    if (policy !== undefined) {
+      policy.failedSessionCount =
+        99_999_999_999_999_999_999n as unknown as number;
+    }
     await run({}, () => saveSmtpTlsReportToElasticsearch(report));
     expect(rawBodies.join('\n')).toContain(
       '"failed_session_count":99999999999999999999',

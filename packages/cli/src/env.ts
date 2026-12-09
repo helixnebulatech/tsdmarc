@@ -72,6 +72,7 @@ export const DIRECT_FILE_KEYS: ReadonlySet<string> = new Set([
   'MSGRAPH_TOKEN_FILE',
   'GMAIL_API_CREDENTIALS_FILE',
   'GMAIL_API_TOKEN_FILE',
+  'MAILBOX_ATTEMPTS_FILE',
 ]);
 
 /**

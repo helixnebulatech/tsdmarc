@@ -67,7 +67,7 @@ try {
 }
 ```
 
-The hierarchy is the same as parsedmarc's: `ParserError` → `InvalidDMARCReport` → `InvalidAggregateReport` / `InvalidFailureReport`, plus `InvalidSMTPTLSReport`. tsdmarc adds `EmailTooLargeError` (a `ParserError`), thrown when an email exceeds the size limits described below. The legacy aliases `InvalidForensicReport`, `parseForensicReport` and `parsedForensicReportsToCsv` are kept.
+The hierarchy is the same as parsedmarc's: `ParserError` → `InvalidDMARCReport` → `InvalidAggregateReport` / `InvalidFailureReport`, plus `InvalidSMTPTLSReport`. As in parsedmarc 11.3, `ParseTimeoutError` (an `InvalidDMARCReport`) marks input that ran past `parseTimeout`, and `MessageLimitExceeded` is thrown by `parseEmail()` for an email over mailsuite's structure limits (`parseReportEmail()` wraps it as `InvalidDMARCReport('Message rejected: …')`). tsdmarc adds `EmailTooLargeError` (a `ParserError`), thrown when an email exceeds the size limits described below. The legacy aliases `InvalidForensicReport`, `parseForensicReport` and `parsedForensicReportsToCsv` are kept.
 
 ## Parsing emails and raw content
 
@@ -100,11 +100,12 @@ import { getDmarcReportsFromMbox } from 'tsdmarc';
 
 const results = await getDmarcReportsFromMbox('/var/mail/dmarc', {
   nProcs: 4, // parse messages in 4 worker threads
+  parseTimeout: 300, // optional: stop a message after 5 minutes, as invalid
 });
 console.log(results.aggregateReports.length);
 ```
 
-Messages that are not valid reports are logged as warnings and skipped. Duplicate aggregate reports (same organization and report ID) are dropped.
+Messages that are not valid reports, or that ran past `parseTimeout`, are logged as warnings and skipped. With `parseTimeout` set, messages are always parsed in worker threads, even with `nProcs: 1`. Duplicate aggregate reports (same organization and report ID) are dropped.
 
 ## Options
 
@@ -122,22 +123,28 @@ Every parsing function takes the same parser options, with parsedmarc's defaults
 | `dnsRetries` | `number` | `0` | Retries after a DNS timeout or transient error |
 | `stripAttachmentPayloads` | `boolean` | `false` | Remove attachment payloads from failure report samples |
 | `normalizeTimespanThresholdHours` | `number` | `24` | Aggregate reports spanning more hours are split into per-day records |
-| `maxEmailSize` | `number` | 50 MiB | Largest email accepted, in bytes; `0` disables the check (tsdmarc only) |
-| `maxMimeParts` | `number` | `10000` | Most MIME boundary lines accepted in an email; `0` disables the check (tsdmarc only) |
-| `maxHeaderLines` | `number` | `100000` | Most header lines in an email, over all its parts (tsdmarc only) |
-| `maxExpandedEmailSize` | `number` | 512 MiB | Most text, in characters (twice for text beyond Latin-1), re-serializing the parts of one email may produce (tsdmarc only) |
-| `maxNormalizedRecords` | `number` | `250000` | Most records of an aggregate report after splitting it into daily buckets (tsdmarc only) |
-| `maxXmlDepth` | `number` | `100000` | Deepest element nesting in an aggregate report's XML (tsdmarc only) |
-| `maxXmlNodes` | `number` | `5000000` | Most elements and attributes in an aggregate report's XML (tsdmarc only) |
-| `maxSmtpTlsReportSize` | `number` | 10 MiB | Largest SMTP TLS report, in bytes of JSON (tsdmarc only) |
-| `maxLookupsPerReport` | `number` | `100000` | Most source IPs of one aggregate report looked up over the network; later ones only get the IP database (tsdmarc only) |
-| `maxFailedLookupsPerReport` | `number` | `256` | Most failed or timed-out reverse DNS lookups per aggregate report before the rest are skipped (tsdmarc only) |
-| `maxLookupTimePerReport` | `number` | `600` | Seconds of network lookups (reverse DNS, IPinfo API) per aggregate report before the rest are skipped (tsdmarc only) |
+| `maxEmailSize` | `number` | 50 MiB | Largest email accepted, in bytes (tsdmarc only) |
+| `maxMimeParts` | `number` | `10000` | Most parts in an email: the message, MIME parts, `message/*` bodies and delivery-status blocks (mailsuite's `max_parts`) |
+| `maxPartDepth` | `number` | `100` | Deepest nesting of parts in an email, the message being 1 (mailsuite's `max_depth`) |
+| `maxBoundaryTests` | `number` | `20000000` | Most tests of a line against an open multipart boundary while parsing an email (mailsuite's `max_boundary_tests`) |
+| `maxHeaderLines` | `number` | `100000` | Most header lines in an email, over all its parts, counted per header block (mailsuite's `max_header_lines`) |
+| `maxHeaderFieldLength` | `number` | `65536` | Longest header field, in characters of its name, colon and raw value (mailsuite's `max_header_field_length`) |
+| `maxAddressHeaderChars` | `number` | `262144` | Most characters in the `From`, `Reply-To`, `To`, `Cc`, `Bcc`, `Delivered-To` and `Sender` values of an email (mailsuite's `max_address_header_chars`) |
+| `maxExpandedEmailSize` | `number` | 512 MiB | Most text, in characters (twice for text beyond Latin-1), that `parseReportEmail()` may re-serialize from an email's parts (tsdmarc only) |
+| `maxNormalizedRecords` | `number` | `250000` | Most daily records normalization may make from one aggregate report; a report over it is not normalized, with a warning (parsedmarc's `MAX_NORMALIZED_RECORDS`; tsdmarc also counts a large record as several) |
+| `maxXmlDepth` | `number` | `100` | Deepest element nesting in an aggregate report's XML (parsedmarc's `MAX_XML_DEPTH`) |
+| `maxXmlNodes` | `number` | `1000000` | Most elements and attributes in an aggregate report's XML, also checked as the number of `=` and while recovering malformed XML (parsedmarc's `MAX_XML_NODES`) |
+| `maxXmlTagLength` | `number` | `65536` | Longest text between a `<` and the next `>` in an aggregate report's XML (parsedmarc's `MAX_XML_TAG_LENGTH`) |
+| `maxSmtpTlsReportSize` | `number` | `0` | Deprecated. Largest SMTP TLS report, in bytes of JSON, on top of the 32 MiB cap; `0` adds no limit |
+| `maxLookupsPerReport` | `number` | `100000` | Most source IPs of one aggregate report looked up online; later ones are enriched from the local IP database and reverse DNS map only (tsdmarc only) |
+| `maxFailedLookupTimePerReport` | `number` | `120` | Seconds of reverse DNS lookups per aggregate report that find no PTR record or take at least 1 s, before the rest are skipped (parsedmarc's `MAX_FAILED_REVERSE_DNS_SECONDS_PER_REPORT`) |
+| `maxLookupTimePerReport` | `number` | `600` | Seconds of all reverse DNS lookups per aggregate report before the rest are skipped (parsedmarc's `MAX_REVERSE_DNS_SECONDS_PER_REPORT`) |
+| `maxFailedLookupsPerReport` | `number` | `256` | Deprecated and ignored; use `maxFailedLookupTimePerReport` |
 | `jobTimeout` | `number` | `3600` | Seconds one email or file may take to parse in a worker or a mailbox (tsdmarc only) |
 | `maxWorkerHeapMb` | `number` | `2048` | Heap limit of each parsing worker, in MiB; Bun ignores it (tsdmarc only) |
 | `config` | `ParserConfig` |  | A config object; when given, the options above are ignored |
 
-For every limit, `0` disables the check. The defaults are exported as `DEFAULT_MAX_HEADER_LINES`, `DEFAULT_JOB_TIMEOUT` and so on.
+For every limit, `0` disables the check (parsedmarc's limits are fixed constants; tsdmarc makes them options). The defaults are exported as `DEFAULT_MAX_HEADER_LINES`, `DEFAULT_MAX_PART_DEPTH`, `DEFAULT_JOB_TIMEOUT` and so on.
 
 ```ts
 await parseReportFile('report.xml', {
@@ -164,7 +171,7 @@ const second = await parseReportFile('b.xml.gz', { config });
 
 - When `config` is given, the individual options are ignored.
 - Each config created with `createParserConfig()` owns isolated caches: IP address information (4 hours), seen aggregate report IDs (1 hour, used to drop duplicates) and the reverse DNS map. Calls without `config` share the module-wide caches.
-- `nProcs` and `keepAlive` are not part of the config; pass them separately.
+- `nProcs`, `keepAlive`, `parseTimeout` and `attemptsFile` are not part of the config, as in parsedmarc; pass them separately.
 
 ### Enrichment data
 
@@ -202,7 +209,7 @@ import type {
 Some details carried over from Python:
 
 - Dates are strings formatted like parsedmarc's (`2018-06-19 00:00:00`), in the machine's local time zone where parsedmarc uses local time. Set `TZ` (for example `TZ=UTC`) for reproducible output.
-- Python integers are unbounded: an aggregate `count`, `originalTimespanSeconds` or an SMTP TLS session count beyond ±2^53 is a `bigint` (safe values stay `number`). Serialize reports with `pyJsonDumps()`, not `JSON.stringify()`, which throws on `bigint`.
+- Counts are bounded as in parsedmarc 11.3 (aggregate `count` and SMTP TLS session counts to 0..2,147,483,647), so parsed reports hold plain numbers; the outputs still keep a `bigint` exact in a report you build yourself. Serialize reports with `pyJsonDumps()`, not `JSON.stringify()`, which throws on `bigint`.
 
 ### Converting to parsedmarc's JSON
 
@@ -217,7 +224,7 @@ const json = pyJsonDumps(toSnakeCaseKeys(parsed.report), {
 });
 ```
 
-`toCamelCaseKeys()` goes the other way, for reading parsedmarc JSON back in. Email header names under `headers` and reporter data that parsedmarc passes through untouched are never renamed.
+`toCamelCaseKeys()` goes the other way, for reading parsedmarc JSON back in. Email header names under `headers` are never renamed.
 
 ## Saving the results
 
@@ -287,6 +294,8 @@ try {
 | `since` | `null` | Only messages newer than `5m`, `3h`, `2d`, `1w`, … |
 | `nProcs` | `1` | Worker threads used for parsing |
 | `maxUnsavedRetries` | `2` | Retries of an unsaved batch before its messages move to `Archive/Unsaved` |
+| `parseTimeout` | `0` | Seconds a message may take to parse before it is stopped and treated as invalid; with it, messages are always parsed in worker threads. `0`: no limit |
+| `attemptsFile` | `null` | Path of the attempts file that sets aside a message whose parse never finished twice (see [Mailboxes](../mailboxes/#messages-that-crash-tsdmarc-are-not-retried-forever)) |
 | `results` | `null` | (`getDmarcReportsFromMailbox`) results of a previous run to add to |
 | `createFolders` | `true` | (`getDmarcReportsFromMailbox`) create the archive folders |
 | `saveCallback` | `null` | (`getDmarcReportsFromMailbox`) called once per batch; see above |
@@ -315,11 +324,11 @@ await connection.close();
 
 See [Mailboxes](../mailboxes/) for each backend's connection options and authentication modes.
 
-A message that times out (`jobTimeout`) or whose worker crashes is not treated as invalid: it stays in the reports folder for a retry and then moves to `Archive/Unsaved`, even with `delete` or `deleteInvalid`. When enrichment can't work at all (a revoked IPinfo token, no readable IP database), `getDmarcReportsFromMailbox()` throws the `EnrichmentError` (`InvalidIPinfoAPIKey`, `IPDatabaseError`) and nothing more is saved, moved or deleted, so the next run retries; parsedmarc files those reports as invalid or empty.
+A message over `parseTimeout` is invalid, as in parsedmarc. A message that times out (`jobTimeout`) or whose worker crashes (without `attemptsFile`) is not treated as invalid: it stays in the reports folder for a retry and then moves to `Archive/Unsaved`, even with `delete` or `deleteInvalid`. When enrichment can't work at all (a revoked IPinfo token, no readable IP database), `getDmarcReportsFromMailbox()` throws the `EnrichmentError` (`InvalidIPinfoAPIKey`, `IPDatabaseError`) and nothing more is saved, moved or deleted, so the next run retries; parsedmarc files those reports as invalid or empty.
 
 ## Parallel parsing
 
-`nProcs` (in `getDmarcReportsFromMbox()`, `getDmarcReportsFromMailbox()` and `watchInbox()`) parses messages in `worker_threads`. Only parsing is parallel; fetching, deduplication, archiving and saving stay in the calling thread. For your own jobs, `parallelMap(task, jobs, nProcs, options?)` runs the tasks built by `parseReportFileTask(config)` or `parseReportEmailTask(config)` in a worker pool and yields the results. A worker that crashes fails only its job (`WorkerCrashedError`), and `jobTimeout` fails a stuck job with `JobTimeoutError`. `jobTimeout` and `maxWorkerHeapMb` default to the task's config (one hour and 2 GiB); pass them to `parallelMap()` to override. A worker over its heap limit normally dies alone, but V8 can still abort the whole process when a single allocation crosses it.
+`nProcs` (in `getDmarcReportsFromMbox()`, `getDmarcReportsFromMailbox()` and `watchInbox()`) parses messages in `worker_threads`. Only parsing is parallel; fetching, deduplication, archiving and saving stay in the calling thread. For your own jobs, `parallelMap(task, jobs, nProcs, options?)` runs the tasks built by `parseReportFileTask(config)` or `parseReportEmailTask(config)` in a worker pool and yields the results. A worker that crashes fails only its job (`WorkerCrashedError`), and `jobTimeout` fails a stuck job with `JobTimeoutError`. With `parseTimeout` (and a `timeoutResult(job, seconds)` function, such as the exported `emailTimeoutResult` or `fileTimeoutResult`), a job past it yields that result in its place and only its worker is stopped; the earlier of the two deadlines applies. `jobTimeout` and `maxWorkerHeapMb` default to the task's config (one hour and 2 GiB); pass them to `parallelMap()` to override. A worker over its heap limit normally dies alone, but V8 can still abort the whole process when a single allocation crosses it.
 
 ## Logging
 
@@ -337,7 +346,8 @@ configureLogging(INFO, '/var/log/tsdmarc.log');
 
 To protect against hostile input (see [Security](../security/)):
 
-- Decompressed reports are capped at 100 MiB (10 MiB for bzip2, LZMA and Zstandard zip members).
-- Emails over `maxEmailSize` (50 MiB) or with more than `maxMimeParts` (10,000) MIME boundaries throw `EmailTooLargeError` before parsing; mailbox backends move such messages to the `Invalid` folder, without downloading them when the server reports the size first. `maxHeaderLines` and `maxExpandedEmailSize` throw the same error while parsing.
-- Aggregate reports over `maxXmlDepth`, `maxXmlNodes` or `maxNormalizedRecords` throw `InvalidAggregateReport`; SMTP TLS reports over `maxSmtpTlsReportSize` throw `InvalidSMTPTLSReport`.
+- A report may be at most 32 MiB (`MAX_DECOMPRESSED_REPORT_SIZE`), as in parsedmarc 11.3; tsdmarc caps bzip2, LZMA and Zstandard zip members at 10 MiB. `parseReportFile()` refuses larger input before reading it, with `ParserError('the report is larger than 32 MiB')` (earlier releases threw `EmailTooLargeError` there).
+- Emails over `maxEmailSize` (50 MiB) throw `EmailTooLargeError` before parsing; mailbox backends move such messages to the `Invalid` folder, without downloading them when the server reports the size first. `maxExpandedEmailSize` throws the same error while parsing.
+- An email over one of mailsuite's structure limits (`maxMimeParts`, `maxPartDepth`, `maxBoundaryTests`, `maxHeaderLines`, `maxHeaderFieldLength`, `maxAddressHeaderChars`) throws `InvalidDMARCReport('Message rejected: Message exceeds <limit> (<value>)')` from `parseReportEmail()`, `InvalidFailureReport('Sample message rejected: …')` for a failure report's sample, and `MessageLimitExceeded` from `parseEmail()`; `checkMessageLimits()` runs the check alone.
+- Aggregate reports over `maxXmlDepth`, `maxXmlNodes` or `maxXmlTagLength`, with counts outside 0..2,147,483,647, a date range over 366 days, or dates more than 2 days in the future throw `InvalidAggregateReport`; a report over `maxNormalizedRecords` is kept unnormalized. Invalid SMTP TLS reports throw `InvalidSMTPTLSReport`.
 - XML entities are never expanded.
