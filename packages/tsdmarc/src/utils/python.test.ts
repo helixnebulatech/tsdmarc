@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 
-import { pyFloatRepr, pyRepr, pyStr } from './python';
+import { pyFloatRepr, pyFormatG, pyRepr, pyStr } from './python';
 
 // Expected strings were produced by CPython 3.14.
 describe('Python str/repr', () => {
@@ -97,5 +97,33 @@ describe('null-prototype objects (parsed XML)', () => {
     expect(pyRepr(value)).toBe(
       `${"[1, {'x': ".repeat(depth / 2)}'v'${", 'n': None}, {}]".repeat(depth / 2)}`,
     );
+  });
+});
+
+describe("pyFormatG (Python's format(value, 'g'))", () => {
+  it.each([
+    [300, '300'],
+    [2.5, '2.5'],
+    [0.5, '0.5'],
+    [1e6, '1e+06'],
+    [123_456, '123456'],
+    [1_234_567, '1.23457e+06'],
+    [0.0001, '0.0001'],
+    [0.000_01, '1e-05'],
+    [1 / 3, '0.333333'],
+    [3600, '3600'],
+    [0, '0'],
+    [-0, '-0'],
+    [-2.5, '-2.5'],
+    [1e-7, '1e-07'],
+    [99_999.95, '99999.9'],
+    [999_999.5, '1e+06'],
+    [1e300, '1e+300'],
+    [0.1, '0.1'],
+    [Number.NaN, 'nan'],
+    [Number.POSITIVE_INFINITY, 'inf'],
+    [Number.NEGATIVE_INFINITY, '-inf'],
+  ])('%s -> %s', (value, expected) => {
+    expect(pyFormatG(value)).toBe(expected);
   });
 });

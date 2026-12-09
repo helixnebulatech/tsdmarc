@@ -228,6 +228,9 @@ export {
 export type { MaildirConnectionOptions } from './mailbox/maildir';
 export {
   BrokenProcessPool,
+  checkParseTimeout,
+  emailTimeoutResult,
+  fileTimeoutResult,
   initWorker,
   JobTimeoutError,
   parallelMap,
@@ -235,6 +238,7 @@ export {
   parseReportFileTask,
   WorkerCrashedError,
 } from './parallel';
+export { killChildProcesses } from './internal/child-processes';
 export type {
   ParallelJobOptions,
   ParallelMapOptions,
@@ -277,7 +281,7 @@ export { createEmail, formatDate } from './utils/create-email';
 export type { CreateEmailOptions } from './utils/create-email';
 export { PyDateTime } from './utils/datetime';
 export type { PyDateTimeFields } from './utils/datetime';
-export { pyFloatRepr, pyRepr, pyStr } from './utils/python';
+export { pyFloatRepr, pyFormatG, pyRepr, pyStr } from './utils/python';
 export { maskNameserverSecrets, redactUrlCredentials } from './utils/redact';
 export { sanitizeForLog } from './utils/sanitize';
 export {

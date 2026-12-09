@@ -1,7 +1,14 @@
 // Tests for parallel.ts, ported from parsedmarc's tests/test_parallel.py,
 // plus the thread-boundary details a process pool doesn't have.
 
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { spawn } from 'node:child_process';
+import {
+  existsSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import type * as WorkerThreads from 'node:worker_threads';
@@ -13,11 +20,18 @@ import {
   EnrichmentError,
   findEnrichmentError,
   InvalidAggregateReport,
+  InvalidDMARCReport,
   InvalidIPinfoAPIKey,
   IPDatabaseError,
   ParserError,
+  ParseTimeoutError,
 } from './errors';
 import {
+  killChildProcesses,
+  trackChildProcess,
+} from './internal/child-processes';
+import {
+  captureLogs,
   configureLogging,
   DEBUG,
   FileHandler,
@@ -30,6 +44,8 @@ import {
   decodeValue,
   encodeValue,
   captureWorkerSharedState,
+  emailTimeoutResult,
+  fileTimeoutResult,
   initWorker,
   JobTimeoutError,
   type ParallelTask,
@@ -667,5 +683,315 @@ describe('TestParseReportEmailJob', () => {
       { config: offlineConfig() },
     );
     expect(result).toBeInstanceOf(ParserError);
+  });
+});
+
+// --- parse_timeout (test_parallel.py's TestParallelMapParseTimeout) ---------
+
+const TIMEOUT = 0.5;
+const SLOW = 5000;
+
+type TimedOut = ['timed out', unknown, number];
+
+const timeoutValue = (job: unknown, seconds: number): TimedOut => [
+  'timed out',
+  job,
+  seconds,
+];
+
+async function timedRun<R>(iterable: AsyncIterable<R>): Promise<[R[], number]> {
+  const start = performance.now();
+  const results = await collect(iterable);
+  return [results, (performance.now() - start) / 1000];
+}
+
+function sleepWithTimeout(
+  jobs: number[],
+  nProcs: number,
+  options: Parameters<typeof parallelMap<number, number | TimedOut>>[3] = {},
+): AsyncGenerator<number | TimedOut> {
+  return parallelMap<number, number | TimedOut>(
+    jobTask('sleepJob'),
+    jobs,
+    nProcs,
+    { parseTimeout: TIMEOUT, timeoutResult: timeoutValue, ...options },
+  );
+}
+
+describe('TestParallelMapParseTimeout', () => {
+  it('test_timed_out_job_yields_timeout_value_in_order', async () => {
+    const [results, elapsed] = await timedRun(
+      sleepWithTimeout([0, SLOW, 100, 200], 2),
+    );
+    expect(results).toEqual([0, ['timed out', SLOW, TIMEOUT], 100, 200]);
+    expect(elapsed).toBeLessThan(4);
+  });
+
+  it('test_timeout_of_first_job_resubmits_the_rest: queued jobs run in the new worker', async () => {
+    const [results, elapsed] = await timedRun(
+      sleepWithTimeout([SLOW, 0, 100], 1),
+    );
+    expect(results).toEqual([['timed out', SLOW, TIMEOUT], 0, 100]);
+    expect(elapsed).toBeLessThan(4);
+  });
+
+  it('test_two_consecutive_timeouts_with_one_process', async () => {
+    const [results, elapsed] = await timedRun(
+      sleepWithTimeout([SLOW, SLOW, 0], 1),
+    );
+    const timedOut = ['timed out', SLOW, TIMEOUT];
+    expect(results).toEqual([timedOut, timedOut, 0]);
+    expect(elapsed).toBeGreaterThanOrEqual(2 * TIMEOUT);
+    expect(elapsed).toBeLessThan(6);
+  });
+
+  it('test_job_waiting_behind_a_slow_neighbour_is_not_charged_for_the_wait', async () => {
+    const [results, elapsed] = await timedRun(
+      sleepWithTimeout([700, 700], 1, { parseTimeout: 1 }),
+    );
+    expect(results).toEqual([700, 700]);
+    expect(elapsed).toBeLessThan(4);
+  });
+
+  it('test_heartbeat_is_called_during_a_long_job', async () => {
+    let beats = 0;
+    const [results] = await timedRun(
+      sleepWithTimeout([1000], 1, {
+        parseTimeout: 3,
+        heartbeat: () => {
+          beats += 1;
+        },
+        heartbeatInterval: 0.1,
+      }),
+    );
+    expect(results).toEqual([1000]);
+    expect(beats).toBeGreaterThanOrEqual(5);
+  });
+
+  it('test_zero_timeout_means_no_deadline', async () => {
+    const [results, elapsed] = await timedRun(
+      parallelMap<number, number>(jobTask('sleepJob'), [300], 1, {
+        parseTimeout: 0,
+      }),
+    );
+    expect(results).toEqual([300]);
+    expect(elapsed).toBeGreaterThanOrEqual(0.29);
+  });
+
+  it('test_invalid_timeout_arguments_raise_eagerly', () => {
+    for (const [parseTimeout, shown] of [
+      [-1, '-1.0'],
+      [Number.NaN, 'nan'],
+      [Number.POSITIVE_INFINITY, 'inf'],
+    ] as const) {
+      expect(() =>
+        parallelMap(jobTask('sleepJob'), [0], 1, {
+          parseTimeout,
+          timeoutResult: timeoutValue,
+        }),
+      ).toThrow(
+        new ValueError(
+          `parse_timeout must be a finite number of seconds >= 0, got ${shown}`,
+        ),
+      );
+    }
+    expect(() =>
+      parallelMap(jobTask('sleepJob'), [0], 1, { parseTimeout: TIMEOUT }),
+    ).toThrow(new ValueError('parse_timeout requires a timeout_result'));
+  });
+
+  it('test_should_stop_ends_iteration_early_with_a_timeout', async () => {
+    const jobs = new CountingIterable(20);
+    const results = await collect(
+      parallelMap<number, unknown>(jobTask('echoJob'), jobs, 2, {
+        shouldStop: () => true,
+        parseTimeout: TIMEOUT,
+        timeoutResult: timeoutValue,
+      }),
+    );
+    expect(results.length).toBeLessThan(20);
+    expect(jobs.pulled).toBeLessThan(20);
+    expect(results).toEqual([...Array.from({ length: results.length }).keys()]);
+  });
+
+  it('test_leaving_early_kills_the_pool', async () => {
+    const start = performance.now();
+    const error = await collect(
+      sleepWithTimeout([SLOW], 1, {
+        parseTimeout: 30,
+        heartbeat: () => {
+          throw new Error('connection lost');
+        },
+        heartbeatInterval: 0.1,
+      }),
+    ).catch((caught: unknown) => caught);
+    expect(error).toEqual(new Error('connection lost'));
+    expect((performance.now() - start) / 1000).toBeLessThan(3);
+  });
+
+  it('test_closing_the_iterator_kills_the_pool', async () => {
+    const results = sleepWithTimeout([0, SLOW, SLOW], 2, { parseTimeout: 30 });
+    expect((await results.next()).value).toBe(0);
+    const start = performance.now();
+    await results.return(undefined);
+    expect((performance.now() - start) / 1000).toBeLessThan(3);
+  });
+
+  it('stops a CPU-bound job (a busy loop never yields to the event loop)', async () => {
+    const [results, elapsed] = await timedRun(
+      parallelMap<number, number | TimedOut>(jobTask('busyJob'), [SLOW, 0], 1, {
+        parseTimeout: TIMEOUT,
+        timeoutResult: timeoutValue,
+      }),
+    );
+    expect(results).toEqual([['timed out', SLOW, TIMEOUT], 0]);
+    expect(elapsed).toBeLessThan(4);
+  });
+
+  it("logs parsedmarc's warning once per overdue job", async () => {
+    const capture = captureLogs(undefined, WARNING);
+    try {
+      await collect(sleepWithTimeout([SLOW, SLOW], 2));
+    } finally {
+      capture.restore();
+    }
+    expect(capture.output).toEqual(
+      Array.from(
+        { length: 2 },
+        () =>
+          'WARNING:tsdmarc:A parsing job ran longer than parse_timeout (0.5 seconds) and was stopped; restarting the worker processes',
+      ),
+    );
+  });
+
+  it('stops only the overdue worker: a running neighbour finishes in place', async () => {
+    workerThreads.created = 0;
+    const [results] = await timedRun(
+      sleepWithTimeout([SLOW, 1500], 2, { parseTimeout: 2 }),
+    );
+    expect(results).toEqual([['timed out', SLOW, 2], 1500]);
+    // No worker was started again: the neighbour wasn't stopped and re-run
+    // (parsedmarc restarts every worker).
+    expect(workerThreads.created).toBe(2);
+  });
+
+  it('uses the earlier of jobTimeout and parseTimeout', async () => {
+    const [byJobTimeout] = await timedRun(
+      parallelMap<number, unknown>(jobTask('sleepJob'), [SLOW], 1, {
+        parseTimeout: 30,
+        timeoutResult: timeoutValue,
+        jobTimeout: TIMEOUT,
+        onJobError: error => error,
+      }),
+    );
+    expect(byJobTimeout[0]).toBeInstanceOf(JobTimeoutError);
+    const [byParseTimeout] = await timedRun(
+      parallelMap<number, unknown>(jobTask('sleepJob'), [SLOW], 1, {
+        parseTimeout: TIMEOUT,
+        timeoutResult: timeoutValue,
+        jobTimeout: 30,
+        onJobError: error => error,
+      }),
+    );
+    expect(byParseTimeout).toEqual([['timed out', SLOW, TIMEOUT]]);
+  });
+
+  it('never passes a parse_timeout to onJobError', async () => {
+    const onJobError = vi.fn((error: unknown) => error);
+    const results = await collect(
+      sleepWithTimeout([SLOW], 1, { onJobError } as never),
+    );
+    expect(results).toEqual([['timed out', SLOW, TIMEOUT]]);
+    expect(onJobError).not.toHaveBeenCalled();
+  });
+});
+
+describe('TestTimeoutResults', () => {
+  it('test_email_timeout_result_is_an_invalid_dmarc_report', () => {
+    const result = emailTimeoutResult('message', 300);
+    expect(result).toBeInstanceOf(ParseTimeoutError);
+    expect(result).toBeInstanceOf(InvalidDMARCReport);
+    expect(result.message).toBe(
+      'Parsing the message took longer than parse_timeout (300 seconds) and was stopped',
+    );
+  });
+
+  it('test_file_timeout_result_pairs_the_path_with_the_error', () => {
+    const [filePath, error] = fileTimeoutResult('reports/a.xml', 2.5);
+    expect(filePath).toBe('reports/a.xml');
+    expect(error).toBeInstanceOf(ParseTimeoutError);
+    expect(error.message).toBe(
+      'Parsing took longer than parse_timeout (2.5 seconds) and was stopped',
+    );
+  });
+});
+
+/**
+ * Whether `pid` still runs. A child of a stopped worker thread is never
+ * reaped (its event loop is gone), so on Linux a killed one stays a zombie
+ * until the process exits: `/proc` tells the two apart.
+ */
+function isRunning(pid: number): boolean {
+  const stat = `/proc/${pid}/stat`;
+  if (existsSync('/proc/self/stat')) {
+    try {
+      const state = /\) (?<state>\S)/u.exec(readFileSync(stat, 'utf8'))?.groups
+        ?.state;
+      return state !== undefined && state !== 'Z';
+    } catch {
+      return false;
+    }
+  }
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function waitUntil(condition: () => boolean): Promise<boolean> {
+  for (let attempt = 0; attempt < 100; attempt += 1) {
+    if (condition()) {
+      return true;
+    }
+    await new Promise(resolve => setTimeout(resolve, 20));
+  }
+  return condition();
+}
+
+describe.skipIf(process.platform === 'win32')('child processes', () => {
+  let directory: string;
+
+  beforeEach(() => {
+    directory = mkdtempSync(path.join(tmpdir(), 'tsdmarc-children-'));
+  });
+
+  afterEach(() => {
+    rmSync(directory, { recursive: true, force: true });
+  });
+
+  it("kills a stopped worker's child processes (msgconvert)", async () => {
+    const pidFile = path.join(directory, 'pid');
+    const results = await collect(
+      parallelMap<string, unknown>(jobTask('childProcessJob'), [pidFile], 1, {
+        parseTimeout: TIMEOUT,
+        timeoutResult: timeoutValue,
+      }),
+    );
+    expect(results).toEqual([['timed out', pidFile, TIMEOUT]]);
+    expect(existsSync(pidFile)).toBe(true);
+    const pid = Number(readFileSync(pidFile, 'utf8'));
+    expect(await waitUntil(() => !isRunning(pid))).toBe(true);
+  });
+
+  it('killChildProcesses() kills the children still running (second Ctrl-C)', async () => {
+    const child = spawn('sleep', ['30'], { stdio: 'ignore' });
+    trackChildProcess(child);
+    const exited = new Promise<NodeJS.Signals | null>(resolve =>
+      child.once('exit', (_code, signal) => resolve(signal)),
+    );
+    killChildProcesses();
+    expect(await exited).toBe('SIGKILL');
   });
 });
