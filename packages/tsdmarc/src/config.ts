@@ -176,25 +176,53 @@ export interface ParserOptions {
    */
   maxEmailSize: number;
   /**
-   * Most MIME parts accepted in an email; `0` disables the check. Lines
-   * starting with `--` (an upper bound on boundary parts) are counted before
-   * parsing, and the parser counts every message it creates, so parts that
-   * need no boundary line count too. Not in parsedmarc. Default: 10,000.
+   * Most parts accepted in an email: the message itself, MIME parts,
+   * `message/*` bodies and each block of a `message/delivery-status` body
+   * (mailsuite's `check_message_limits()` `max_parts`); `0` disables the
+   * check. Over it, parsing an email fails with `MessageLimitExceeded`
+   * (`Message exceeds max_parts (10000)`). Default: 10,000.
    */
   maxMimeParts: number;
   /**
-   * Most header lines accepted in an email, over all its parts (folded
-   * lines included); `0` disables the check. Not in parsedmarc.
+   * Most header lines accepted in an email, over all its parts, folded
+   * lines and lines kept only as defects included, counted per header
+   * block (mailsuite's `max_header_lines`); `0` disables the check.
    * Default: 100,000.
    */
   maxHeaderLines: number;
   /**
-   * Most text, in characters, that re-serializing the parts of one email
-   * may produce; text with a character outside Latin-1 counts each of its
-   * characters twice, as it takes twice the memory. Every part is counted
-   * once per level it is flattened at, so this bounds size × nesting
-   * depth, which `maxEmailSize` does not; `0` disables the check. Not in
-   * parsedmarc. Default: 512 MiB.
+   * Deepest nesting of parts accepted in an email, the message itself being
+   * 1 (mailsuite's `max_depth`); `0` disables the check. Default: 100.
+   */
+  maxPartDepth: number;
+  /**
+   * Most tests of a line against an open multipart boundary or
+   * delivery-status block end while parsing an email (mailsuite's
+   * `max_boundary_tests`): Python's parser tests every line against each one
+   * open, so its time grows with lines times nesting; `0` disables the
+   * check. Default: 20,000,000.
+   */
+  maxBoundaryTests: number;
+  /**
+   * Longest header field accepted in an email, in characters (code points)
+   * of its name, colon and raw value, folded lines included (mailsuite's
+   * `max_header_field_length`); `0` disables the check. Default: 65,536.
+   */
+  maxHeaderFieldLength: number;
+  /**
+   * Most characters in the values of the `From`, `Reply-To`, `To`, `Cc`,
+   * `Bcc`, `Delivered-To` and `Sender` headers of an email, counted in every
+   * part (mailsuite's `max_address_header_chars`); `0` disables the check.
+   * Default: 262,144.
+   */
+  maxAddressHeaderChars: number;
+  /**
+   * Most text, in characters, that `parseReportEmail()` may re-serialize
+   * from an email's parts (a failure report's feedback part and sample);
+   * text with a character outside Latin-1 counts each of its characters
+   * twice, as it takes twice the memory; `0` disables the check. mail-parser
+   * bounds its own copies of nested attachments (its serialization budget).
+   * Not in parsedmarc. Default: 512 MiB.
    */
   maxExpandedEmailSize: number;
   /**
@@ -284,6 +312,14 @@ export const DEFAULT_MAX_EMAIL_SIZE: number = 50 * 1024 * 1024;
 export const DEFAULT_MAX_MIME_PARTS = 10_000;
 /** Default {@link ParserOptions.maxHeaderLines}. */
 export const DEFAULT_MAX_HEADER_LINES = 100_000;
+/** Default {@link ParserOptions.maxPartDepth}. */
+export const DEFAULT_MAX_PART_DEPTH = 100;
+/** Default {@link ParserOptions.maxBoundaryTests}. */
+export const DEFAULT_MAX_BOUNDARY_TESTS = 20_000_000;
+/** Default {@link ParserOptions.maxHeaderFieldLength}. */
+export const DEFAULT_MAX_HEADER_FIELD_LENGTH = 65_536;
+/** Default {@link ParserOptions.maxAddressHeaderChars}. */
+export const DEFAULT_MAX_ADDRESS_HEADER_CHARS = 262_144;
 /** Default {@link ParserOptions.maxExpandedEmailSize}: 512 MiB. */
 export const DEFAULT_MAX_EXPANDED_EMAIL_SIZE: number = 512 * 1024 * 1024;
 /** Default {@link ParserOptions.maxNormalizedRecords}. */
@@ -313,16 +349,26 @@ export const DEFAULT_MAX_FAILED_LOOKUP_TIME_PER_REPORT: number =
 export const DEFAULT_MAX_LOOKUP_TIME_PER_REPORT: number =
   MAX_REVERSE_DNS_SECONDS_PER_REPORT;
 
-/** The limits on an email's structure, applied while parsing it. */
+/** The limits on an email's structure, checked before parsing it. */
 export type EmailLimits = Pick<
   ParserOptions,
-  'maxMimeParts' | 'maxHeaderLines' | 'maxExpandedEmailSize'
+  | 'maxMimeParts'
+  | 'maxHeaderLines'
+  | 'maxPartDepth'
+  | 'maxBoundaryTests'
+  | 'maxHeaderFieldLength'
+  | 'maxAddressHeaderChars'
+  | 'maxExpandedEmailSize'
 >;
 
 /** The default {@link EmailLimits}. */
 export const DEFAULT_EMAIL_LIMITS: EmailLimits = Object.freeze({
   maxMimeParts: DEFAULT_MAX_MIME_PARTS,
   maxHeaderLines: DEFAULT_MAX_HEADER_LINES,
+  maxPartDepth: DEFAULT_MAX_PART_DEPTH,
+  maxBoundaryTests: DEFAULT_MAX_BOUNDARY_TESTS,
+  maxHeaderFieldLength: DEFAULT_MAX_HEADER_FIELD_LENGTH,
+  maxAddressHeaderChars: DEFAULT_MAX_ADDRESS_HEADER_CHARS,
   maxExpandedEmailSize: DEFAULT_MAX_EXPANDED_EMAIL_SIZE,
 });
 
@@ -352,6 +398,10 @@ export const DEFAULT_PARSER_OPTIONS: Readonly<ParserOptions> = Object.freeze({
   maxEmailSize: DEFAULT_MAX_EMAIL_SIZE,
   maxMimeParts: DEFAULT_MAX_MIME_PARTS,
   maxHeaderLines: DEFAULT_MAX_HEADER_LINES,
+  maxPartDepth: DEFAULT_MAX_PART_DEPTH,
+  maxBoundaryTests: DEFAULT_MAX_BOUNDARY_TESTS,
+  maxHeaderFieldLength: DEFAULT_MAX_HEADER_FIELD_LENGTH,
+  maxAddressHeaderChars: DEFAULT_MAX_ADDRESS_HEADER_CHARS,
   maxExpandedEmailSize: DEFAULT_MAX_EXPANDED_EMAIL_SIZE,
   maxLookupsPerReport: DEFAULT_MAX_LOOKUPS_PER_REPORT,
   maxFailedLookupsPerReport: DEFAULT_MAX_FAILED_LOOKUPS_PER_REPORT,

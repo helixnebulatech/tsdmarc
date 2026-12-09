@@ -190,6 +190,10 @@ export interface ParsedEmail {
   addressHeaderDefects?: unknown[];
   receivedHeaderDefects?: unknown[];
   dateHeaderDefects?: unknown[];
+  /** Headers whose encoded words could not be decoded (mail-parser 4.9). */
+  headerDecodingDefects?: unknown[];
+  /** Multipart attachment copies left out over the serialization budget (mail-parser 4.9). */
+  resourceLimitDefects?: unknown[];
   [key: string]: unknown;
 }
 

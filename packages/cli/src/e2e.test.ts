@@ -242,16 +242,18 @@ describe('tsdmarc on samples/', { timeout: E2E_TIMEOUT_MS }, () => {
       'samples/smtp_tls/rfc8460.json',
     ]);
     expect(files.status, files.stderr).toBe(0);
+    // The message limits (parsedmarc 11.3.0) reject the nesting.
     expect(files.stderr).toMatch(
-      /Failed to parse .*poison\.eml - Unable to parse message with subject "poison": maximum recursion depth exceeded/u,
+      /Failed to parse .*poison\.eml - .*Message rejected: Message exceeds max_depth \(100\)/u,
     );
     const printed = JSON.parse(files.stdout) as {
       smtp_tls_reports: unknown[];
     };
     expect(printed.smtp_tls_reports).toHaveLength(1);
 
-    // Unlike parsedmarc 11.1.0, which ends an mbox run at a ParserError
-    // other than InvalidDMARCReport: the message is logged and skipped.
+    // The message is logged and skipped (an InvalidDMARCReport, as in
+    // parsedmarc 11.3.0; any other ParserError is skipped too, unlike
+    // parsedmarc).
     const mbox = runCli([
       '--offline',
       '--no-prettify-json',
@@ -260,7 +262,7 @@ describe('tsdmarc on samples/', { timeout: E2E_TIMEOUT_MS }, () => {
     ]);
     expect(mbox.status, mbox.stderr).toBe(0);
     expect(mbox.stderr).toMatch(
-      /Skipping message \d+: .*Unable to parse message with subject "poison": maximum recursion depth exceeded/u,
+      /Message rejected: Message exceeds max_depth \(100\)/u,
     );
   });
 

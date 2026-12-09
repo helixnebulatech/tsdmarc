@@ -2,10 +2,12 @@
 // parsedmarc/__init__.py (`parse_failure_report` and the CSV helpers).
 
 import { resolveParserConfig, type ParserConfigInput } from './config';
+import { MAX_REPORT_FUTURE_DAYS } from './constants';
 import { csvSafe, rowsToCsv, type CsvOptions, type CsvRow } from './csv';
-import { InvalidFailureReport } from './errors';
+import { InvalidFailureReport, MessageLimitExceeded } from './errors';
 import { errorText, excOrigin, KeyError } from './internal/py';
 import { setOwn } from './internal/set-own';
+import { isValueOrOverflowError } from './internal/value-error';
 import { logger } from './log';
 import { camelToSnake, snakeToCamel } from './serialize';
 import type { FailureReport, ParsedEmail } from './types';
@@ -13,7 +15,9 @@ import type { PyDateTime } from './utils/datetime';
 import { parseEmail } from './utils/email';
 import { getIpAddressInfo } from './utils/ip-info';
 import { PY_WS_CLASS, pyStrip } from './utils/py-str';
+import { sanitizeForLog } from './utils/sanitize';
 import { humanTimestampToDatetime } from './utils/timestamps';
+import { stripZoneId } from './utils/zone-id';
 
 /**
  * Content types of the MIME part that carries a failure report's sample
@@ -194,6 +198,22 @@ function sampleFromDomain(parsedSample: ParsedEmail): string | null {
   return typeof domain === 'string' && domain !== '' ? domain : null;
 }
 
+const SECONDS_PER_DAY = 86_400;
+
+/**
+ * parsedmarc's `_check_not_future()`: a date more than
+ * {@link MAX_REPORT_FUTURE_DAYS} days ahead would name a dated index far
+ * in the future (parsedmarc #947). `moment` is aware.
+ */
+function checkNotFuture(moment: PyDateTime, what: string): void {
+  const limit = Date.now() / 1000 + MAX_REPORT_FUTURE_DAYS * SECONDS_PER_DAY;
+  if (moment.timestamp() > limit) {
+    throw new InvalidFailureReport(
+      `${what} ${moment.isoformat()} is more than ${MAX_REPORT_FUTURE_DAYS} days in the future`,
+    );
+  }
+}
+
 async function buildFailureReport(
   feedbackReport: string,
   sample: string,
@@ -223,14 +243,28 @@ async function buildFailureReport(
   }
   normalizeDeliveryResult(parsed);
 
-  const arrivalUtc = humanTimestampToDatetime(
-    String(parsed.get('arrival_date')),
-    { toUtc: true },
-  );
+  let arrivalUtc: PyDateTime;
+  try {
+    arrivalUtc = humanTimestampToDatetime(String(parsed.get('arrival_date')), {
+      toUtc: true,
+    });
+  } catch (error) {
+    if (!isValueOrOverflowError(error)) {
+      throw error;
+    }
+    throw new InvalidFailureReport(
+      `Invalid Arrival-Date: ${sanitizeForLog(errorText(error))}`,
+      { cause: error },
+    );
+  }
+  checkNotFuture(arrivalUtc, 'Arrival-Date');
   parsed.set('arrival_date_utc', arrivalUtc.strftime('%Y-%m-%d %H:%M:%S'));
 
   const sourceIp = String(required(parsed, 'source_ip'));
-  const ipAddress = sourceIp.split(PY_WHITESPACE)[0] ?? '';
+  const ipAddress = stripZoneId(
+    sourceIp.split(PY_WHITESPACE)[0] ?? '',
+    'Source-IP',
+  );
   parsed.set('source', await getIpAddressInfo(ipAddress, { config }));
   parsed.delete('source_ip');
 
@@ -298,6 +332,12 @@ export async function parseFailureReport(
       throw new InvalidFailureReport(`Missing value: ${error.message}`, {
         cause: error,
       });
+    }
+    if (error instanceof MessageLimitExceeded) {
+      throw new InvalidFailureReport(
+        `Sample message rejected: ${error.message}`,
+        { cause: error },
+      );
     }
     throw new InvalidFailureReport(
       `Unexpected error: ${errorText(error)}${excOrigin(error)}`,

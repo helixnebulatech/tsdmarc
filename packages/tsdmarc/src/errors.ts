@@ -59,10 +59,11 @@ export const InvalidForensicReport: typeof InvalidFailureReport =
   InvalidFailureReport;
 
 /**
- * Raised when an email is over the configured size or structure limits
- * (`maxEmailSize`, `maxMimeParts`, `maxHeaderLines`,
+ * Raised when an email is over the configured size limits (`maxEmailSize`,
  * `maxExpandedEmailSize`); parsedmarc has no such limits. Mailbox processing
- * treats the message as invalid.
+ * treats the message as invalid. Structure limits (`maxMimeParts`,
+ * `maxPartDepth`, ...) raise {@link MessageLimitExceeded} instead, which
+ * `parseReportEmail()` reports as `InvalidDMARCReport`, as parsedmarc does.
  */
 export class EmailTooLargeError extends ParserError {
   override name = 'EmailTooLargeError';

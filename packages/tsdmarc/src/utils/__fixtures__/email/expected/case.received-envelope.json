@@ -1,0 +1,157 @@
+{
+  "input": "cases/received-envelope.eml",
+  "result": {
+    "attachments": [],
+    "bcc": [],
+    "body": "body\n",
+    "cc": [],
+    "date": null,
+    "defects": [
+      {
+        "received-headers": [
+          "ReceivedHeaderDefect: received[2]: nested-envelope-address",
+          "ReceivedHeaderDefect: received[3]: unclosed-envelope-address",
+          "ReceivedHeaderDefect: received[6]: nested-envelope-address"
+        ]
+      }
+    ],
+    "defects_categories": ["ReceivedHeaderDefect"],
+    "filename_safe_subject": "envelopes",
+    "from": {
+      "address": "a@example.com",
+      "display_name": null,
+      "domain": "example.com",
+      "local": "a"
+    },
+    "has_defects": true,
+    "headers": {
+      "From": [["", "a@example.com"]],
+      "Received": [
+        "from a by h envelope-from <sender@example.com>; Mon, 1 Jan 2024 00:00:00 +0000",
+        "from a by h (envelope-from <\"a>b\"@example.com>); Mon, 1 Jan 2024 00:00:00 +0000",
+        "from a by h (envelope-from <outer<inner@example.com>>); Mon, 1 Jan 2024 00:00:00 +0000",
+        "from a by h (envelope-from <\"unclosed@example.com>); Mon, 1 Jan 2024 00:00:00 +0000",
+        "from a by h (ENVELOPE-SENDER <x@[literal<>data]>); Mon, 1 Jan 2024 00:00:00 +0000",
+        "from a by h envelope-from <>; Mon, 1 Jan 2024 00:00:00 +0000",
+        "from a by h (envelope-from <outer<bad@example.com>> envelope-from <good@example.com>); Mon, 1 Jan 2024 00:00:00 +0000",
+        "from a by h (envelope-ſender <s@example.com>); Mon, 1 Jan 2024 00:00:00 +0000",
+        "from a by h (envelope-from x (<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<)); Mon, 1 Jan 2024 00:00:00 +0000",
+        "from host (envelope-from <user(note\\) with <data> (nested))@example.com>) by h; Mon, 1 Jan 2024 00:00:00 +0000"
+      ],
+      "Subject": "envelopes"
+    },
+    "received": [
+      {
+        "by": "h",
+        "date": "Mon, 1 Jan 2024 00:00:00 +0000",
+        "date_utc": "2024-01-01 00:00:00+00:00",
+        "delay": 0,
+        "envelope_from": "user(note\\) with <data> (nested))@example.com",
+        "from": "host (envelope-from <user(note\\) with <data> (nested))@example.com>)",
+        "hop": 1
+      },
+      {
+        "by": "h (envelope-from x (<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<))",
+        "date": "Mon, 1 Jan 2024 00:00:00 +0000",
+        "date_utc": "2024-01-01 00:00:00+00:00",
+        "delay": 0.0,
+        "from": "a",
+        "hop": 2
+      },
+      {
+        "by": "h (envelope-ſender <s@example.com>)",
+        "date": "Mon, 1 Jan 2024 00:00:00 +0000",
+        "date_utc": "2024-01-01 00:00:00+00:00",
+        "delay": 0.0,
+        "from": "a",
+        "hop": 3
+      },
+      {
+        "by": "h (envelope-from <outer<bad@example.com>> envelope-from <good@example.com>)",
+        "date": "Mon, 1 Jan 2024 00:00:00 +0000",
+        "date_utc": "2024-01-01 00:00:00+00:00",
+        "delay": 0.0,
+        "envelope_from": "good@example.com",
+        "from": "a",
+        "hop": 4
+      },
+      {
+        "by": "h",
+        "date": "Mon, 1 Jan 2024 00:00:00 +0000",
+        "date_utc": "2024-01-01 00:00:00+00:00",
+        "delay": 0.0,
+        "from": "a",
+        "hop": 5
+      },
+      {
+        "by": "h (ENVELOPE-SENDER <x@[literal<>data]>)",
+        "date": "Mon, 1 Jan 2024 00:00:00 +0000",
+        "date_utc": "2024-01-01 00:00:00+00:00",
+        "delay": 0.0,
+        "envelope_sender": "x@[literal<>data]",
+        "from": "a",
+        "hop": 6
+      },
+      {
+        "by": "h (envelope-from <\"unclosed@example.com>)",
+        "date": "Mon, 1 Jan 2024 00:00:00 +0000",
+        "date_utc": "2024-01-01 00:00:00+00:00",
+        "delay": 0.0,
+        "from": "a",
+        "hop": 7
+      },
+      {
+        "by": "h (envelope-from <outer<inner@example.com>>)",
+        "date": "Mon, 1 Jan 2024 00:00:00 +0000",
+        "date_utc": "2024-01-01 00:00:00+00:00",
+        "delay": 0.0,
+        "from": "a",
+        "hop": 8
+      },
+      {
+        "by": "h (envelope-from <\"a>b\"@example.com>)",
+        "date": "Mon, 1 Jan 2024 00:00:00 +0000",
+        "date_utc": "2024-01-01 00:00:00+00:00",
+        "delay": 0.0,
+        "envelope_from": "\"a>b\"@example.com",
+        "from": "a",
+        "hop": 9
+      },
+      {
+        "by": "h",
+        "date": "Mon, 1 Jan 2024 00:00:00 +0000",
+        "date_utc": "2024-01-01 00:00:00+00:00",
+        "delay": 0.0,
+        "envelope_from": "sender@example.com",
+        "from": "a",
+        "hop": 10
+      }
+    ],
+    "received_header_defects": [
+      {
+        "header": "received",
+        "occurrence": 2,
+        "raw": "from a by h (envelope-from <outer<inner@example.com>>); Mon, 1 Jan 2024 00:00:00 +0000",
+        "reason": "nested-envelope-address",
+        "recovered": false
+      },
+      {
+        "header": "received",
+        "occurrence": 3,
+        "raw": "from a by h (envelope-from <\"unclosed@example.com>); Mon, 1 Jan 2024 00:00:00 +0000",
+        "reason": "unclosed-envelope-address",
+        "recovered": false
+      },
+      {
+        "header": "received",
+        "occurrence": 6,
+        "raw": "from a by h (envelope-from <outer<bad@example.com>> envelope-from <good@example.com>); Mon, 1 Jan 2024 00:00:00 +0000",
+        "reason": "nested-envelope-address",
+        "recovered": true
+      }
+    ],
+    "reply_to": [],
+    "subject": "envelopes",
+    "to": []
+  }
+}

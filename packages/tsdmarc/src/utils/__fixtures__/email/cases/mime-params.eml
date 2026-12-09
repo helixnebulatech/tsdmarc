@@ -1,0 +1,30 @@
+From: a@example.com
+Subject: mime params
+MIME-Version: 1.0
+Content-Type: multipart/mixed; boundary=b
+
+--b
+Content-Type: text/plain; charset*=utf-8%00''abc
+
+bad charset parameter
+--b
+Content-Type: application/octet-stream
+Content-Disposition: attachment; filename*=utf-8%00''f%41.txt
+Content-Transfer-Encoding: base64
+
+YWJj
+--b
+Content-Type: application/octet-stream; name*=bogus''n%41me.bin
+Content-Transfer-Encoding: base64
+
+YWJj
+--b
+Content-Type: multipart/mixed; boundary=c
+Content-Disposition: attachment; filename*=utf-8%00''inner.txt
+
+--c
+Content-Type: text/plain
+
+inner
+--c--
+--b--

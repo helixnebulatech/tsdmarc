@@ -30,6 +30,10 @@ export {
   DEFAULT_MAX_FAILED_LOOKUPS_PER_REPORT,
   DEFAULT_MAX_LOOKUP_TIME_PER_REPORT,
   DEFAULT_MAX_HEADER_LINES,
+  DEFAULT_MAX_ADDRESS_HEADER_CHARS,
+  DEFAULT_MAX_BOUNDARY_TESTS,
+  DEFAULT_MAX_HEADER_FIELD_LENGTH,
+  DEFAULT_MAX_PART_DEPTH,
   DEFAULT_MAX_LOOKUPS_PER_REPORT,
   DEFAULT_MAX_MIME_PARTS,
   DEFAULT_MAX_NORMALIZED_RECORDS,
@@ -358,6 +362,8 @@ export {
   ValueError,
 } from './utils/email';
 export type { ParseEmailOptions } from './utils/email';
+export { checkMessageLimits } from './utils/message-limits';
+export type { MessageLimits } from './utils/message-limits';
 export {
   DateParseError,
   humanTimestampToDatetime,
