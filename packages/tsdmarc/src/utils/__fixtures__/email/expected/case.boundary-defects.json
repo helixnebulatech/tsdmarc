@@ -1,0 +1,52 @@
+{
+  "input": "cases/boundary-defects.eml",
+  "result": {
+    "attachments": [],
+    "bcc": [],
+    "body": "plain\n--- mail_boundary ---\nempty boundary part\n--- mail_boundary ---\nno boundary at all\r\n",
+    "cc": [],
+    "content-type": "multipart/mixed; boundary=\"outer#[bad] \"",
+    "date": null,
+    "defects": [
+      {
+        "multipart/mixed": [
+          "NoBoundaryInMultipartDefect: A message claimed to be a multipart but had no boundary parameter."
+        ]
+      },
+      {
+        "mime-headers": [
+          "MimeHeaderDefect: part 0, invalid-boundary-parameter: characters outside RFC 2046 bchars, trailing space; raw='outer#[bad] '"
+        ]
+      },
+      {
+        "mime-headers": [
+          "MimeHeaderDefect: part 1, invalid-boundary-parameter: longer than 70 characters; raw='xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx'"
+        ]
+      },
+      {
+        "mime-headers": [
+          "MimeHeaderDefect: part 3, invalid-boundary-parameter: empty; raw=''"
+        ]
+      }
+    ],
+    "defects_categories": ["MimeHeaderDefect", "NoBoundaryInMultipartDefect"],
+    "filename_safe_subject": "boundary defects",
+    "from": {
+      "address": "a@example.com",
+      "display_name": null,
+      "domain": "example.com",
+      "local": "a"
+    },
+    "has_defects": true,
+    "headers": {
+      "Content-Type": "multipart/mixed; boundary=\"outer#[bad] \"",
+      "From": [["", "a@example.com"]],
+      "MIME-Version": "1.0",
+      "Subject": "boundary defects"
+    },
+    "mime-version": "1.0",
+    "reply_to": [],
+    "subject": "boundary defects",
+    "to": []
+  }
+}

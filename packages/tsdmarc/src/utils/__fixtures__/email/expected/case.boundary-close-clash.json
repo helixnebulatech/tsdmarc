@@ -1,0 +1,55 @@
+{
+  "input": "cases/boundary-close-clash.eml",
+  "result": {
+    "attachments": [
+      {
+        "binary": true,
+        "charset": null,
+        "content-disposition": "attachment; filename=\"hidden.bin\"",
+        "content-id": "",
+        "content_transfer_encoding": "base64",
+        "filename": "hidden.bin",
+        "mail_content_type": "application/octet-stream",
+        "payload": "REFUQQ==",
+        "safe_filename": "hidden.bin",
+        "sha256": "c97c29c7a71b392b437ee03fd17f09bb10b75e879466fc0eb757b2c4a78ac938"
+      }
+    ],
+    "bcc": [],
+    "body": "first\n--- mail_boundary ---\nhidden one",
+    "cc": [],
+    "content-type": "multipart/mixed; boundary=\"B\"",
+    "date": null,
+    "defects": [
+      {
+        "multipart/alternative": [
+          "StartBoundaryNotFoundDefect: The claimed start boundary was never found."
+        ]
+      },
+      {
+        "mime-headers": [
+          "MimeHeaderDefect: part 2, invalid-boundary-parameter: matches the delimiter of part 0; raw='B--'"
+        ]
+      }
+    ],
+    "defects_categories": ["MimeHeaderDefect", "StartBoundaryNotFoundDefect"],
+    "filename_safe_subject": "close clash",
+    "from": {
+      "address": "a@example.com",
+      "display_name": null,
+      "domain": "example.com",
+      "local": "a"
+    },
+    "has_defects": true,
+    "headers": {
+      "Content-Type": "multipart/mixed; boundary=\"B\"",
+      "From": [["", "a@example.com"]],
+      "MIME-Version": "1.0",
+      "Subject": "close clash"
+    },
+    "mime-version": "1.0",
+    "reply_to": [],
+    "subject": "close clash",
+    "to": []
+  }
+}

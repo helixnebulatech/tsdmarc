@@ -21,6 +21,26 @@ interface Fixture {
 }
 
 const RANDOM_FILENAME = /^[a-z]{10}\.(txt|rtf)$/u;
+// What getFilenameSafeString() removes beyond parsedmarc ("Differences from
+// parsedmarc", item 45): a Subject folded with a tab keeps the tab once
+// mail-parser unfolds it.
+const FILENAME_UNSAFE =
+  // oxlint-disable-next-line no-control-regex -- matching control characters is the point.
+  /[\u0000-\u001f\u007f-\u009f\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/gu;
+
+/** parsedmarc's `filename_safe_subject` with tsdmarc's extra removals. */
+function withSafeSubject(
+  result: Record<string, unknown>,
+): Record<string, unknown> {
+  const subject = result.filename_safe_subject;
+  if (typeof subject !== 'string') {
+    return result;
+  }
+  return {
+    ...result,
+    filename_safe_subject: subject.replace(FILENAME_UNSAFE, ''),
+  };
+}
 
 // Python iterates sets in hash order and names some attachments randomly;
 // normalize both before comparing.
@@ -75,7 +95,7 @@ describe('parseEmail matches parsedmarc parse_email()', () => {
     }
     const parsed = await parseEmail(data, { stripAttachmentPayloads });
     expect(normalize(toSnakeCaseKeys(parsed))).toEqual(
-      normalize(fixture.result),
+      normalize(withSafeSubject(fixture.result ?? {})),
     );
   });
 });

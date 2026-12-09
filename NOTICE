@@ -38,7 +38,7 @@ TypeScript to reproduce parsedmarc's output exactly):
   ports of parts of the CPython standard library
   (https://github.com/python/cpython), Copyright (c) 2001 Python Software
   Foundation, licensed under the PSF License Agreement.
-- utils/mailparser/: port of mail-parser 4.9.0
+- utils/mailparser/: port of mail-parser 4.14.0
   (https://github.com/SpamScope/mail-parser), Copyright Fedele Mantuano,
   licensed under the Apache License, Version 2.0.
 - utils/dns*.ts: port of parts of dnspython (https://www.dnspython.org/),

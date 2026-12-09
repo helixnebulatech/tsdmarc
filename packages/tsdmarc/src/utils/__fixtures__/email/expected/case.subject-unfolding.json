@@ -1,0 +1,38 @@
+{
+  "input": "cases/subject-unfolding.eml",
+  "result": {
+    "attachments": [],
+    "bcc": [],
+    "body": "body\r\n",
+    "cc": [],
+    "date": "2026-11-30 18:00:00+00:00",
+    "filename_safe_subject": "folded with CRLF and a tab\tthen café ok",
+    "from": {
+      "address": "a@example.com",
+      "display_name": null,
+      "domain": "example.com",
+      "local": "a"
+    },
+    "has_defects": false,
+    "headers": {
+      "Date": "Mon, 30 Nov 2026 19:00:00 +0100",
+      "From": [["", "a@example.com"]],
+      "Subject": "folded with CRLF and a tab\tthen café ok",
+      "To": [["", "b@example.com"]],
+      "X-Folded": "kept\r\n folded"
+    },
+    "reply_to": [],
+    "subject": "folded with CRLF and a tab\tthen café ok",
+    "timezone": "+1.0",
+    "to": [
+      {
+        "address": "b@example.com",
+        "display_name": null,
+        "domain": "example.com",
+        "local": "b"
+      }
+    ],
+    "to_domains": ["example.com"],
+    "x-folded": "kept\r\n folded"
+  }
+}

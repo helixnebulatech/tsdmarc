@@ -7,8 +7,23 @@ import { randomBytes } from 'node:crypto';
 import { pyLen, pyRepr } from '../py-str';
 import { charsetName, hasSurrogates } from './charset';
 import { HeaderWriteError } from './errors';
-import { encodeHeaderValue } from './header';
 import type { Message } from './message';
+
+/**
+ * What the generator takes from the policy of the message it was started
+ * on, for every part it writes: Python's sub-generators share that policy.
+ */
+interface Policy {
+  readonly fold: (name: string, value: string) => string;
+  readonly keepsEmptyBoundary: boolean;
+}
+
+function policyOf(message: Message): Policy {
+  return {
+    fold: (name, value) => message.foldHeader(name, value),
+    keepsEmptyBoundary: message.keepsEmptyBoundary,
+  };
+}
 
 /**
  * `Generator._munge_cte`: the Content-Transfer-Encoding and Content-Type a
@@ -97,9 +112,9 @@ function writeLines(output: Output, text: string): void {
   );
 }
 
-function writeHeaders(output: Output, message: Message): void {
+function writeHeaders(output: Output, message: Message, policy: Policy): void {
   for (const [name, value] of message.rawItems()) {
-    const folded = `${name}: ${encodeHeaderValue(name, value)}${NL}`;
+    const folded = policy.fold(name, value);
     // compat32 sets verify_generated_headers.
     if (NEWLINE_WITHOUT_FWSP.test(folded.slice(0, -NL.length))) {
       throw new HeaderWriteError(
@@ -137,17 +152,24 @@ function handleText(output: Output, message: Message): Munge | null {
   return munge;
 }
 
-function handleMultipart(output: Output, message: Message): void {
+function handleMultipart(
+  output: Output,
+  message: Message,
+  policy: Policy,
+): void {
   const subparts = message.getPayload();
   if (typeof subparts === 'string') {
     output.write(subparts);
     return;
   }
-  const texts = (subparts ?? []).map(part => flattenSized(part, output.budget));
+  const texts = (subparts ?? []).map(part =>
+    flattenSized(part, output.budget, policy),
+  );
   let boundary = message.getBoundary();
-  if (!boundary) {
+  if (boundary === undefined || (!boundary && !policy.keepsEmptyBoundary)) {
     // Only `boundary=""` gets here: Python makes up a random boundary and
-    // writes it into the Content-Type header.
+    // writes it into the Content-Type header. mail-parser's messages keep
+    // the declared empty boundary instead.
     boundary = makeBoundary(texts.map(([text]) => text).join(NL));
     message.setBoundary(boundary);
   }
@@ -195,39 +217,47 @@ function makeBoundary(text: string): string {
   }
 }
 
-function handleDeliveryStatus(output: Output, message: Message): void {
+function handleDeliveryStatus(
+  output: Output,
+  message: Message,
+  policy: Policy,
+): void {
   const blocks: string[] = [];
   const payload = message.getPayload();
   for (const part of Array.isArray(payload) ? payload : []) {
-    const [text] = flattenSized(part, output.budget);
+    const [text] = flattenSized(part, output.budget, policy);
     const lines = text.split(NL);
     blocks.push(lines.at(-1) === '' ? lines.slice(0, -1).join(NL) : text);
   }
   output.write(blocks.join(NL));
 }
 
-function handleMessage(output: Output, message: Message): void {
+function handleMessage(output: Output, message: Message, policy: Policy): void {
   const { payload } = message;
   if (Array.isArray(payload)) {
     const first = payload[0];
     if (first === undefined) {
       throw new RangeError('list index out of range');
     }
-    output.write(...flattenSized(first, output.budget));
+    output.write(...flattenSized(first, output.budget, policy));
   } else if (payload !== null) {
     output.write(payload);
   }
 }
 
-function dispatch(output: Output, message: Message): Munge | null {
+function dispatch(
+  output: Output,
+  message: Message,
+  policy: Policy,
+): Munge | null {
   const main = message.getContentMaintype();
   const sub = message.getContentSubtype();
   if (main === 'multipart') {
-    handleMultipart(output, message);
+    handleMultipart(output, message, policy);
   } else if (main === 'message' && sub === 'delivery-status') {
-    handleDeliveryStatus(output, message);
+    handleDeliveryStatus(output, message, policy);
   } else if (main === 'message') {
-    handleMessage(output, message);
+    handleMessage(output, message, policy);
   } else {
     return handleText(output, message);
   }
@@ -242,12 +272,13 @@ function dispatch(output: Output, message: Message): Munge | null {
 function flattenSized(
   message: Message,
   budget: WriteBudget | null,
+  policy: Policy,
 ): [text: string, length: number] {
   if (budget !== null) {
     budget.spend(0, 1);
   }
   const body = new Output(budget);
-  const munge = dispatch(body, message);
+  const munge = dispatch(body, message, policy);
   let headers = message;
   if (munge !== null) {
     headers = message.copy();
@@ -259,7 +290,7 @@ function flattenSized(
     headers.replaceHeader('content-type', munge[1]);
   }
   const output = new Output(budget);
-  writeHeaders(output, headers);
+  writeHeaders(output, headers, policy);
   // `self._fp.write(sfp.getvalue())`.
   budget?.spend(body.size, 0);
   // The body is appended with `+`, not joined: engines keep the sub-parts'
@@ -273,7 +304,7 @@ function flattenSized(
 
 /** `msg.as_string()` (compat32, no Unix From line). */
 export function asString(message: Message): string {
-  return flattenSized(message, null)[0];
+  return flattenSized(message, null, policyOf(message))[0];
 }
 
 /**
@@ -285,5 +316,5 @@ export function boundedAsString(
   message: Message,
   budget: WriteBudget,
 ): [text: string, length: number] {
-  return flattenSized(message, budget);
+  return flattenSized(message, budget, policyOf(message));
 }
