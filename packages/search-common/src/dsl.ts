@@ -105,10 +105,10 @@ function serializeDate(value: unknown): string {
 }
 
 /**
- * A report value as a text field holds it. The parser leaves an element with
- * children as an object; left alone it would map the field as an object in
- * the index (rejecting every later text value) and turn into parameters of
- * the duplicate search.
+ * A report value as a text field holds it. The parser gives text fields
+ * strings, but a hand-built report can hold an object; left alone it would
+ * map the field as an object in the index (rejecting every later text value)
+ * and turn into parameters of the duplicate search.
  */
 export function textValue(value: unknown): unknown {
   return isPlainObject(value) ? pyStr(value) : value;

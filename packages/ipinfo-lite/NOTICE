@@ -4,8 +4,9 @@ data/ipinfo_lite.mmdb is the IPinfo Lite database, (c) IPinfo
 (https://ipinfo.io/lite), licensed under the Creative Commons
 Attribution-ShareAlike 4.0 International License (see LICENSE, or
 https://creativecommons.org/licenses/by-sa/4.0/). It is distributed
-unmodified, as shipped with parsedmarc 11.1.0
-(https://github.com/domainaware/parsedmarc).
+unmodified, as shipped with parsedmarc
+(https://github.com/domainaware/parsedmarc) at commit
+8c7e5f5b8b1057d3c0bfc5243b26b65fafdc5859 (after the 11.3.0 release).
 
 index.js and index.d.ts only export the path of the database file and are
 distributed under the same license.
