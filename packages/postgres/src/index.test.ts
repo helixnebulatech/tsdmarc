@@ -1427,8 +1427,14 @@ describe('integers beyond 2^53', () => {
         import.meta.url,
       ),
       'utf8',
-    ).replace('<count>1</count>', '<count>99999999999999999999</count>');
+    );
     const report = await parseAggregateReportXml(xml, { offline: true });
+    // The parser rejects counts over 2^31 - 1 (parsedmarc 11.3.0), so only a
+    // hand-built report has one.
+    const [record] = report.records;
+    if (record !== undefined) {
+      record.count = 99_999_999_999_999_999_999n;
+    }
     await client.saveAggregateReportToPostgresql(report);
     expect(namedParams(connection.executed[1]).message_count).toBe(
       2_147_483_647,
@@ -1441,11 +1447,16 @@ describe('integers beyond 2^53', () => {
     const json = readFileSync(
       new URL('../../../samples/smtp_tls/smtp_tls.json', import.meta.url),
       'utf8',
-    ).replace(
-      '"failed-session-count":2',
-      '"failed-session-count":99999999999999999999',
     );
-    await client.saveSmtpTlsReportToPostgresql(parseSmtpTlsReportJson(json));
+    const report = parseSmtpTlsReportJson(json);
+    // The parser rejects counts over 2^31 - 1 (parsedmarc 11.3.0), so only a
+    // hand-built report has one.
+    const details = report.policies[0]?.failureDetails?.[0];
+    if (details !== undefined) {
+      details.failedSessionCount =
+        99_999_999_999_999_999_999n as unknown as number;
+    }
+    await client.saveSmtpTlsReportToPostgresql(report);
     expect(namedParams(connection.executed[2]).failed_session_count).toBe(
       2_147_483_647,
     );

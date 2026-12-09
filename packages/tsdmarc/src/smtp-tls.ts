@@ -1,7 +1,8 @@
 // SMTP TLS (RFC 8460) report parsing and CSV output, ported from
 // parsedmarc/__init__.py.
 
-import { DEFAULT_MAX_SMTP_TLS_REPORT_SIZE, type ParserOptions } from './config';
+import { type ParserOptions } from './config';
+import { MAX_MESSAGE_COUNT } from './constants';
 import { csvSafe, rowsToCsv, type CsvOptions, type CsvRow } from './csv';
 import { InvalidSMTPTLSReport } from './errors';
 import {
@@ -9,29 +10,34 @@ import {
   excOrigin,
   getItem,
   getOptional,
+  isDict,
   KeyError,
   pyContains,
-  pyIter,
   pyStrJoin,
-  pyTypeRepr,
+  pyTypeName,
+  PyValueError,
 } from './internal/py';
-import { pyJsonLoads } from './internal/py-json-loads';
+import { PyJsonFloat, pyJsonLoads } from './internal/py-json-loads';
 import { setOwn } from './internal/set-own';
-import {
-  camelToSnake,
-  MAX_REPORT_DEPTH,
-  markRaw,
-  nestsDeeperThan,
-} from './serialize';
+import { logger } from './log';
+import { checkNotFuture, exceedsSizeCap, sizeCapText } from './report-limits';
+import { camelToSnake, MAX_REPORT_DEPTH } from './serialize';
 import type {
   SMTPTLSFailureDetails,
   SMTPTLSPolicy,
   SMTPTLSReport,
 } from './types';
+import type { PyDateTime } from './utils/datetime';
+import { isIpAddressWithoutScope } from './utils/py-ipaddress';
+import { pyLen } from './utils/py-str';
 import { pyStr } from './utils/python';
 import { sanitizeForLog } from './utils/sanitize';
 import { decodeUtf8 } from './utils/text';
-import { humanTimestampToDatetime } from './utils/timestamps';
+import {
+  DateParseError,
+  humanTimestampToDatetime,
+  humanTimestampToUnixTimestamp,
+} from './utils/timestamps';
 
 const POLICY_TYPES: readonly string[] = ['tlsa', 'sts', 'no-policy-found'];
 
@@ -52,6 +58,12 @@ const OPTIONAL_FAILURE_FIELDS: readonly [
   ['receiving-mx-hostname', 'receivingMxHostname'],
   ['receiving-mx-helo', 'receivingMxHelo'],
   ['failure-reason-code', 'failureReasonCode'],
+];
+
+/** RFC 8460 §4.4 defines both as the IP address of an MTA. */
+const IP_FAILURE_FIELDS: readonly [string, keyof SMTPTLSFailureDetails][] = [
+  ['sending-mta-ip', 'sendingMtaIp'],
+  ['receiving-ip', 'receivingIp'],
 ];
 
 /** Fields of `parsedSmtpTlsReportsToCsv()`, in column order. */
@@ -101,66 +113,155 @@ function wrap(error: unknown, keyErrorPrefix: string): InvalidSMTPTLSReport {
   });
 }
 
-// Deviation: parsedmarc keeps the reporter's JSON values whatever their type,
-// and a wrong type then fails in the outputs (`str.join`, date parsing, SQL
-// parameters), where one report takes its whole batch down. They are checked
-// here, so such a report is an invalid report.
-
-/** RFC 3339 date-times are short; `parseDate()` is linear but not free. */
+/**
+ * RFC 8460 §4.4 gives every date as an RFC 3339 date-time, at most about 35
+ * characters; a longer value is rejected unparsed
+ * (`_SMTP_TLS_MAX_DATETIME_LENGTH`).
+ */
 const MAX_DATETIME_LENGTH = 64;
 
-function requireString(value: unknown, field: string): string {
-  if (typeof value !== 'string') {
-    throw new InvalidSMTPTLSReport(
-      `${field} must be a string, not ${pyTypeRepr(value)}`,
-    );
-  }
-  return value;
+/** Python's `type(value).__name__` for a value from `json.loads()`. */
+function jsonTypeName(value: unknown): string {
+  return value instanceof PyJsonFloat ? 'float' : pyTypeName(value);
 }
 
-function requireStringList(value: readonly unknown[], field: string): void {
-  for (const item of value) {
-    requireString(item, `${field} item`);
-  }
-}
-
-/** A session count: an integer, or `null` (harmless in every output). */
-function requireCount(value: unknown, field: string): unknown {
-  if (
-    value !== null &&
-    typeof value !== 'bigint' &&
-    !Number.isSafeInteger(value)
-  ) {
-    throw new InvalidSMTPTLSReport(
-      `${field} must be an integer, not ${pyTypeRepr(value)}`,
-    );
-  }
-  return value;
-}
-
-/** Numbers pass: outputs store these optional fields as text. */
-function requireScalar(value: unknown, field: string): unknown {
-  if (typeof value === 'object' && value !== null) {
-    throw new InvalidSMTPTLSReport(
-      `${field} must be a string, not ${pyTypeRepr(value)}`,
-    );
-  }
-  return value;
-}
-
-/** A date-time the outputs can parse; kept as the reporter wrote it. */
-function requireDatetime(value: unknown, field: string): string {
-  const text = requireString(value, field);
-  let valid = text.length <= MAX_DATETIME_LENGTH;
-  if (valid) {
-    try {
-      humanTimestampToDatetime(text, { toUtc: true });
-    } catch {
-      valid = false;
+/** Whether `text` holds a lone surrogate (`"\ud800"` in JSON). */
+function hasLoneSurrogate(text: string): boolean {
+  for (let index = 0; index < text.length; index += 1) {
+    const code = text.charCodeAt(index);
+    if (code >= 0xd8_00 && code <= 0xdb_ff) {
+      const next = text.charCodeAt(index + 1);
+      if (next >= 0xdc_00 && next <= 0xdf_ff) {
+        index += 1;
+        continue;
+      }
+      return true;
+    }
+    if (code >= 0xdc_00 && code <= 0xdf_ff) {
+      return true;
     }
   }
-  if (!valid) {
-    throw new InvalidSMTPTLSReport(`${field} is not a valid date-time`);
+  return false;
+}
+
+/**
+ * Reject a lone surrogate (`_smtp_tls_check_utf8`): RFC 8460 reports are
+ * I-JSON, which forbids them, and the outputs can't encode one.
+ */
+function checkUtf8(value: string, field: string): void {
+  if (hasLoneSurrogate(value)) {
+    throw new InvalidSMTPTLSReport(`${field} is not valid UTF-8 text`);
+  }
+}
+
+/** `value` if it is a string (`_smtp_tls_string`). */
+function smtpTlsString(value: unknown, field: string): string {
+  if (typeof value !== 'string') {
+    throw new InvalidSMTPTLSReport(
+      `${field} must be a string, not ${jsonTypeName(value)}`,
+    );
+  }
+  checkUtf8(value, field);
+  return value;
+}
+
+/** `value` if it is a list of strings (`_smtp_tls_string_list`). */
+function smtpTlsStringList(value: unknown, field: string): string[] {
+  if (
+    !(Array.isArray(value) && value.every(item => typeof item === 'string'))
+  ) {
+    throw new InvalidSMTPTLSReport(`${field} must be a list of strings`);
+  }
+  for (const item of value as string[]) {
+    checkUtf8(item, field);
+  }
+  return value as string[];
+}
+
+/**
+ * A policy's MX host patterns as a list (`_smtp_tls_mx_host_patterns`):
+ * RFC 8460's Appendix B gives one pattern as a plain string, which becomes
+ * a one-element list; `null` and `""` give an empty list.
+ */
+function mxHostPatterns(value: unknown, field: string): string[] {
+  if (value === null || value === undefined || value === '') {
+    return [];
+  }
+  if (typeof value === 'string') {
+    return [smtpTlsString(value, field)];
+  }
+  return smtpTlsStringList(value, field);
+}
+
+/**
+ * `value` if it is `null` or an integer from 0 to {@link MAX_MESSAGE_COUNT}
+ * (`_smtp_tls_count`); a JSON `true`/`false` or float (`5.0`) is rejected.
+ */
+function smtpTlsCount(value: unknown, field: string): number | null {
+  if (value === null) {
+    return null;
+  }
+  const isInteger =
+    typeof value === 'bigint' ||
+    (typeof value === 'number' && Number.isInteger(value));
+  if (!isInteger) {
+    throw new InvalidSMTPTLSReport(
+      `${field} must be an integer, not ${jsonTypeName(value)}`,
+    );
+  }
+  if (
+    (value as number | bigint) < 0 ||
+    (value as number | bigint) > MAX_MESSAGE_COUNT
+  ) {
+    throw new InvalidSMTPTLSReport(
+      `${field} must be between 0 and ${MAX_MESSAGE_COUNT}`,
+    );
+  }
+  return Number(value);
+}
+
+/** The errors Python's `except (ValueError, OverflowError)` catches here. */
+function isDateError(error: unknown): boolean {
+  return (
+    error instanceof DateParseError ||
+    error instanceof PyValueError ||
+    error instanceof RangeError
+  );
+}
+
+/**
+ * `value` if it is a date-time string every output can convert
+ * (`_smtp_tls_datetime`): at most 64 characters, readable by
+ * `humanTimestampToDatetime()` and `humanTimestampToUnixTimestamp()`, and a
+ * `start-datetime` at most two days in the future (it names the dated
+ * index). Kept as the reporter wrote it.
+ */
+function smtpTlsDatetime(value: unknown, field: string): string {
+  const text = smtpTlsString(value, field);
+  if (pyLen(text) > MAX_DATETIME_LENGTH) {
+    throw new InvalidSMTPTLSReport(
+      `${field} is longer than ${MAX_DATETIME_LENGTH} characters`,
+    );
+  }
+  let moment: PyDateTime;
+  try {
+    moment = humanTimestampToDatetime(text, { toUtc: true });
+    humanTimestampToUnixTimestamp(text);
+  } catch (error) {
+    if (!isDateError(error)) {
+      throw error;
+    }
+    throw new InvalidSMTPTLSReport(
+      `${field} is not a valid date-time: ${sanitizeForLog(text)}`,
+      { cause: error },
+    );
+  }
+  if (field === 'start-datetime') {
+    try {
+      checkNotFuture(moment, field);
+    } catch (error) {
+      throw new InvalidSMTPTLSReport(errorText(error), { cause: error });
+    }
   }
   return text;
 }
@@ -171,24 +272,31 @@ export function parseSmtpTlsFailureDetails(
 ): SMTPTLSFailureDetails {
   try {
     const details: SMTPTLSFailureDetails = {
-      resultType: markRaw(
-        requireString(getItem(failureDetails, 'result-type'), 'result-type'),
-      ) as string,
-      failedSessionCount: markRaw(
-        requireCount(
-          getItem(failureDetails, 'failed-session-count'),
-          'failed-session-count',
-        ),
+      resultType: smtpTlsString(
+        getItem(failureDetails, 'result-type'),
+        'result-type',
+      ),
+      failedSessionCount: smtpTlsCount(
+        getItem(failureDetails, 'failed-session-count'),
+        'failed-session-count',
       ) as number,
     };
+    const fields = details as unknown as Record<string, unknown>;
     for (const [sourceKey, destinationKey] of OPTIONAL_FAILURE_FIELDS) {
       const value = nonBlank(getOptional(failureDetails, sourceKey));
       if (value !== null) {
-        setOwn(
-          details as unknown as Record<string, unknown>,
-          destinationKey,
-          markRaw(requireScalar(value, sourceKey)),
+        setOwn(fields, destinationKey, smtpTlsString(value, sourceKey));
+      }
+    }
+    // A value that is not an IP address (or holds a zone ID, local to the
+    // reporting host) is dropped: these fields are optional.
+    for (const [sourceKey, destinationKey] of IP_FAILURE_FIELDS) {
+      const value = fields[destinationKey];
+      if (typeof value === 'string' && !isIpAddressWithoutScope(value)) {
+        logger.warning(
+          `Ignoring ${sourceKey} that is not an IP address: ${sanitizeForLog(value)}`,
         );
+        delete fields[destinationKey];
       }
     }
     // RFC 8460 §4.4 names the key "additional-information"; some reporters
@@ -202,9 +310,10 @@ export function parseSmtpTlsFailureDetails(
       );
     }
     if (additionalInfoUri !== null) {
-      details.additionalInfoUri = markRaw(
-        requireScalar(additionalInfoUri, 'additional-information'),
-      ) as string;
+      details.additionalInfoUri = smtpTlsString(
+        additionalInfoUri,
+        'additional-information',
+      );
     }
     return details;
   } catch (error) {
@@ -216,51 +325,60 @@ export function parseSmtpTlsFailureDetails(
 export function parseSmtpTlsReportPolicy(policy: unknown): SMTPTLSPolicy {
   try {
     const policyInfo = getItem(policy, 'policy');
-    const policyDomain = getItem(policyInfo, 'policy-domain') as string;
-    const policyType = getItem(policyInfo, 'policy-type') as string;
-    // `in` on a list compares with ==, so any JSON value is accepted here.
+    const policyDomain = smtpTlsString(
+      getItem(policyInfo, 'policy-domain'),
+      'policy-domain',
+    );
+    const policyType = smtpTlsString(
+      getItem(policyInfo, 'policy-type'),
+      'policy-type',
+    );
     if (!POLICY_TYPES.includes(policyType)) {
       throw new InvalidSMTPTLSReport(
         `Invalid policy type ${sanitizeForLog(pyStr(policyType))}`,
       );
     }
-    const newPolicy: SMTPTLSPolicy = {
-      policyDomain: markRaw(requireString(policyDomain, 'policy-domain')),
-      policyType,
-    } as SMTPTLSPolicy;
-    if (pyContains(policyInfo, 'policy-string')) {
-      const policyStrings = getItem(policyInfo, 'policy-string');
-      if (Array.isArray(policyStrings) && policyStrings.length > 0) {
-        requireStringList(policyStrings, 'policy-string');
-        newPolicy.policyStrings = markRaw(policyStrings) as string[];
+    const newPolicy = { policyDomain, policyType } as SMTPTLSPolicy;
+    const policyString = getOptional(policyInfo, 'policy-string');
+    if (policyString !== null && policyString !== undefined) {
+      const policyStrings = smtpTlsStringList(policyString, 'policy-string');
+      if (policyStrings.length > 0) {
+        newPolicy.policyStrings = policyStrings;
       }
     }
-    if (pyContains(policyInfo, 'mx-host-pattern')) {
-      const patterns = getItem(policyInfo, 'mx-host-pattern');
-      if (Array.isArray(patterns) && patterns.length > 0) {
-        requireStringList(patterns, 'mx-host-pattern');
-        newPolicy.mxHostPatterns = markRaw(patterns) as string[];
-      }
+    // RFC 8460 §4.4 keys the patterns "mx-host"; "mx-host-pattern" names
+    // their type but was read as the key before, so it stays a fallback.
+    let patterns = mxHostPatterns(
+      getOptional(policyInfo, 'mx-host'),
+      'mx-host',
+    );
+    if (patterns.length === 0) {
+      patterns = mxHostPatterns(
+        getOptional(policyInfo, 'mx-host-pattern'),
+        'mx-host-pattern',
+      );
     }
-    const summary = getItem(policy, 'summary');
-    newPolicy.successfulSessionCount = markRaw(
-      requireCount(
-        getItem(summary, 'total-successful-session-count'),
-        'total-successful-session-count',
-      ),
+    if (patterns.length > 0) {
+      newPolicy.mxHostPatterns = patterns;
+    }
+    newPolicy.successfulSessionCount = smtpTlsCount(
+      getItem(getItem(policy, 'summary'), 'total-successful-session-count'),
+      'total-successful-session-count',
     ) as number;
-    newPolicy.failedSessionCount = markRaw(
-      requireCount(
-        getItem(summary, 'total-failure-session-count'),
-        'total-failure-session-count',
-      ),
+    newPolicy.failedSessionCount = smtpTlsCount(
+      getItem(getItem(policy, 'summary'), 'total-failure-session-count'),
+      'total-failure-session-count',
     ) as number;
     if (pyContains(policy, 'failure-details')) {
-      const failureDetails: SMTPTLSFailureDetails[] = [];
-      for (const details of pyIter(getItem(policy, 'failure-details'))) {
-        failureDetails.push(parseSmtpTlsFailureDetails(details));
+      const failureDetails = getItem(policy, 'failure-details');
+      if (!(Array.isArray(failureDetails) && failureDetails.every(isDict))) {
+        throw new InvalidSMTPTLSReport(
+          'failure-details must be a list of objects',
+        );
       }
-      newPolicy.failureDetails = failureDetails;
+      newPolicy.failureDetails = failureDetails.map(details =>
+        parseSmtpTlsFailureDetails(details),
+      );
     }
     return newPolicy;
   } catch (error) {
@@ -268,16 +386,21 @@ export function parseSmtpTlsReportPolicy(policy: unknown): SMTPTLSPolicy {
   }
 }
 
-/** Parse and validate an SMTP TLS report (RFC 8460 JSON). */
+/**
+ * Parse and validate an SMTP TLS report (RFC 8460 JSON). Every field must
+ * have the type RFC 8460 §4.4 gives it; a report over 32 MiB (of UTF-8, for
+ * text) is rejected before it is decoded.
+ */
 export function parseSmtpTlsReportJson(
   report: string | Uint8Array,
   options: Partial<Pick<ParserOptions, 'maxSmtpTlsReportSize'>> = {},
 ): SMTPTLSReport {
-  const maxSize =
-    options.maxSmtpTlsReportSize ?? DEFAULT_MAX_SMTP_TLS_REPORT_SIZE;
+  // json.loads() holds the whole document at several times its size.
+  if (exceedsSizeCap(report)) {
+    throw new InvalidSMTPTLSReport(sizeCapText(report));
+  }
+  const maxSize = options.maxSmtpTlsReportSize ?? 0;
   try {
-    // Before parsing: 100 MiB of "{}," is 35 million objects, which take over
-    // 2 GB of heap. Real reports are a few KB.
     if (maxSize > 0 && report.length > maxSize) {
       throw new InvalidSMTPTLSReport(
         `SMTP TLS report of ${report.length} bytes exceeds the ${maxSize} byte limit (max_smtp_tls_report_size)`,
@@ -287,10 +410,11 @@ export function parseSmtpTlsReportJson(
     // then rejected by json.loads).
     const text =
       typeof report === 'string' ? report : decodeUtf8(report, 'replace');
-    // The depth is checked while scanning: the tree of a compressed report
-    // full of "[" would not fit in the heap.
+    // The depth is checked while scanning: the tree of a report full of "["
+    // would not fit in the heap (not in parsedmarc, whose json.loads()
+    // raises RecursionError past about 2,000 levels).
     const reportDict: unknown = pyJsonLoads(text, {
-      bigIntegers: true,
+      markFloats: true,
       maxDepth: MAX_REPORT_DEPTH,
     });
     for (const requiredField of REQUIRED_FIELDS) {
@@ -301,44 +425,37 @@ export function parseSmtpTlsReportJson(
     const policiesValue = getItem(reportDict, 'policies');
     if (!Array.isArray(policiesValue)) {
       throw new InvalidSMTPTLSReport(
-        `policies must be a list, not ${pyTypeRepr(policiesValue)}`,
+        `policies must be a list, not <class '${jsonTypeName(policiesValue)}'>`,
       );
     }
     const policies = policiesValue.map(policy =>
       parseSmtpTlsReportPolicy(policy),
     );
-    const dateRange = getItem(reportDict, 'date-range');
-    // Deviation: raw-kept values deeper than this would break JSON output and
-    // worker messages (native recursion), so the report is rejected here. The
-    // scan counts open containers, so this also sees a last, empty level.
-    if (nestsDeeperThan(reportDict, MAX_REPORT_DEPTH)) {
-      throw new Error(
-        `report data nested more than ${MAX_REPORT_DEPTH} levels deep`,
-      );
-    }
-    const contactInfo = getItem(reportDict, 'contact-info');
-    if (Array.isArray(contactInfo)) {
-      requireStringList(contactInfo, 'contact-info');
-    } else {
-      requireString(contactInfo, 'contact-info');
-    }
+    // RFC 8460 §4.4 gives contact-info as one string; some reporters send a
+    // list of them, which is kept as it is.
+    const rawContactInfo = getItem(reportDict, 'contact-info');
+    const contactInfo =
+      typeof rawContactInfo === 'string'
+        ? smtpTlsString(rawContactInfo, 'contact-info')
+        : smtpTlsStringList(rawContactInfo, 'contact-info');
+    const organizationName = smtpTlsString(
+      getItem(reportDict, 'organization-name'),
+      'organization-name',
+    );
+    const beginDate = smtpTlsDatetime(
+      getItem(getItem(reportDict, 'date-range'), 'start-datetime'),
+      'start-datetime',
+    );
+    const endDate = smtpTlsDatetime(
+      getItem(getItem(reportDict, 'date-range'), 'end-datetime'),
+      'end-datetime',
+    );
     return {
-      organizationName: markRaw(
-        requireString(
-          getItem(reportDict, 'organization-name'),
-          'organization-name',
-        ),
-      ) as string,
-      beginDate: markRaw(
-        requireDatetime(getItem(dateRange, 'start-datetime'), 'start-datetime'),
-      ) as string,
-      endDate: markRaw(
-        requireDatetime(getItem(dateRange, 'end-datetime'), 'end-datetime'),
-      ) as string,
-      contactInfo: markRaw(contactInfo) as string | string[],
-      reportId: markRaw(
-        requireString(getItem(reportDict, 'report-id'), 'report-id'),
-      ) as string,
+      organizationName,
+      beginDate,
+      endDate,
+      contactInfo,
+      reportId: smtpTlsString(getItem(reportDict, 'report-id'), 'report-id'),
       policies,
     };
   } catch (error) {

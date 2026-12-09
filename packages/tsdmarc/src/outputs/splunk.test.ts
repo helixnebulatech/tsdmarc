@@ -576,11 +576,12 @@ describe('saveFailureReportsToSplunk', () => {
 });
 
 describe('saveSmtpTlsReportsToSplunk', () => {
-  // HEC answers for the whole request, so a bare NaN from one reporter would
-  // fail the other events of the POST. Numbers stay allowed in the optional
-  // failure-details fields, which outputs store as text.
+  // HEC answers for the whole request, so a bare NaN would fail the other
+  // events of the POST. The parser now rejects numbers in the optional
+  // failure-details fields (parsedmarc 11.3.0), so only a hand-built report
+  // can carry one.
   it.each(['NaN', 'Infinity', '-Infinity', '1e999'])(
-    'sends strict JSON for a reporter-supplied %s',
+    'sends strict JSON for a hand-built %s',
     async literal => {
       const report = parseSmtpTlsReportJson(
         JSON.stringify({
@@ -607,8 +608,14 @@ describe('saveSmtpTlsReportsToSplunk', () => {
               ],
             },
           ],
-        }).replace('"PLACEHOLDER"', literal),
+        }),
       );
+      const details = report.policies[0]?.failureDetails?.[0] as unknown as
+        | Record<string, unknown>
+        | undefined;
+      if (details !== undefined) {
+        details.failureReasonCode = Number(literal);
+      }
       await client().saveSmtpTlsReportsToSplunk([report, smtpTlsReport()]);
       const events = sentEvents();
       expect(events).toHaveLength(2);
