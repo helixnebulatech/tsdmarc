@@ -63,8 +63,21 @@ beforeEach(() => {
 });
 
 describe('sslmode', () => {
-  it('defaults to prefer: TLS without verification, then plain', async () => {
-    const [first, second, ...rest] = await resolve('host=db');
+  // parsedmarc 11.2.2 (GHSA-xvp7-7762-gx9g): require, not libpq's prefer.
+  it('defaults to require: TLS without verification, no plain fallback', async () => {
+    const attempts = await resolve('host=db');
+    expect(attempts.map(attempt => attempt.ssl)).toEqual([
+      { rejectUnauthorized: false },
+    ]);
+    // An empty sslmode is unset, like parsedmarc's truthiness check.
+    const empty = await resolve('host=db', { PGSSLMODE: '' });
+    expect(empty.map(attempt => attempt.ssl)).toEqual([
+      { rejectUnauthorized: false },
+    ]);
+  });
+
+  it('prefer tries TLS without verification, then plain', async () => {
+    const [first, second, ...rest] = await resolve('host=db sslmode=prefer');
     expect(first?.ssl).toEqual({ rejectUnauthorized: false });
     expect(second?.ssl).toBe(false);
     expect(rest).toEqual([]);
@@ -203,6 +216,15 @@ describe('host and port', () => {
       'invalid integer value for connection option "port"',
     );
     await expect(resolve('host=a,b')).rejects.toThrow(
+      'multiple hosts in "host" are not supported',
+    );
+    // A URI host list parses like libpq's (host "h1,h2", port "5432,5433").
+    expect(
+      Object.fromEntries(
+        parseConnectionString('postgresql://h1:5432,h2:5433/d'),
+      ),
+    ).toEqual({ host: 'h1,h2', port: '5432,5433', dbname: 'd' });
+    await expect(resolve('postgresql://h1:5432,h2:5433/d')).rejects.toThrow(
       'multiple hosts in "host" are not supported',
     );
   });
