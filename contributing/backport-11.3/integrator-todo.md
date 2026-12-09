@@ -1,0 +1,1 @@
+- Item 75 (ES/OS documents): "element with children written as str()" and the dropped sending_mta_ip/receiving_ip are no longer reachable through the parser (hand-built reports only); dropping a non-numeric `pct` with a warning is still a real difference (parsedmarc 11.3.0 fails the save with `invalid literal for int()`).
