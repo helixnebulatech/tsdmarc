@@ -1,7 +1,7 @@
 // End-to-end: the built `dist/bin.js` run with Node on `samples/`, offline,
 // compared with parsedmarc's own output in `fixtures/`.
 
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import {
   mkdirSync,
   mkdtempSync,
@@ -216,6 +216,32 @@ describe('tsdmarc on samples/', { timeout: E2E_TIMEOUT_MS }, () => {
     expect(status).toBe(0);
     expect(stdout.trimEnd().split('\n')).toHaveLength(1);
     expect(stdout.startsWith('{"aggregate_reports": [], ')).toBe(true);
+  });
+
+  it('does not crash when the reader of stdout is gone (| head -0)', async () => {
+    const output = path.join(outputRoot, 'closed-stdout');
+    const child = spawn(
+      process.execPath,
+      [binPath, '--offline', '-o', output, 'samples/smtp_tls/rfc8460.json'],
+      { cwd: repoDir, env: { ...process.env, TZ: 'UTC' } },
+    );
+    // Close the read end before the CLI prints anything.
+    child.stdout.destroy();
+    let stderr = '';
+    child.stderr.setEncoding('utf8');
+    child.stderr.on('data', (chunk: string) => {
+      stderr += chunk;
+    });
+    const status = await new Promise<number | null>(resolve => {
+      child.on('close', resolve);
+    });
+    expect(stderr).toContain('Standard output exception Error:');
+    expect(stderr).not.toContain("Unhandled 'error' event");
+    expect(status, stderr).toBe(0);
+    // The other outputs still get the reports.
+    expect(readFileSync(path.join(output, 'smtp_tls.json'), 'utf8')).toContain(
+      '"report_id"',
+    );
   });
 
   it('goes on past a file that fails to parse, and past a failing mbox message', () => {

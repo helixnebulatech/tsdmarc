@@ -718,6 +718,45 @@ ${IMAP}`;
     expect(verdicts).toEqual([false]);
   });
 
+  it('records a closed stdout pipe as an output error instead of crashing', async () => {
+    // What a stream does when the reader of its pipe is gone: the write
+    // callback gets the error and the stream emits it as an `error` event,
+    // which ends the process when nobody listens.
+    const epipe = Object.assign(new Error('write EPIPE'), { code: 'EPIPE' });
+    const written: string[] = [];
+    vi.spyOn(process.stdout, 'write').mockImplementation(((
+      chunk: string,
+      callback?: (error?: Error | null) => void,
+    ) => {
+      written.push(chunk);
+      process.nextTick(() => {
+        process.stdout.emit('error', epipe);
+        callback?.(epipe);
+      });
+      return false;
+    }) as typeof process.stdout.write);
+    const logs = captureLogs();
+    let verdicts: boolean[] = [];
+    try {
+      verdicts = await saveBatch(
+        CONFIG.replace('silent = true', 'silent = false'),
+        {
+          ...emptyResults(),
+          smtpTlsReports: domainMapTlsReports().slice(0, 1),
+        },
+      );
+    } finally {
+      logs.restore();
+    }
+
+    expect(written).toHaveLength(1);
+    expect(written[0]).toContain('"smtp_tls_reports"');
+    expect(verdicts).toEqual([false]);
+    expect(logs.output.join('\n')).toContain(
+      'Standard output exception Error: write EPIPE',
+    );
+  });
+
   describe('a webhook that does not take the reports', () => {
     let server: Server;
     let status = 200;

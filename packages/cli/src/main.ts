@@ -67,6 +67,7 @@ import {
 import { expandFilePathArgs, excludeArchivedPaths } from './paths';
 import {
   filterSmtpTlsReportsForIndexPrefix,
+  guardStdout,
   processReports,
   type RunState,
 } from './process-reports';
@@ -1123,6 +1124,9 @@ async function reloadConfiguration(
 export async function run(
   argv: readonly string[] = process.argv.slice(2),
 ): Promise<number> {
+  // `--help`, `--version` and the reports go to stdout, which may be a
+  // pipe whose reader is gone.
+  guardStdout();
   try {
     await main(argv);
     return 0;

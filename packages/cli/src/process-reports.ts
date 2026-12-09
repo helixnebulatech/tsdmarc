@@ -144,10 +144,38 @@ function jsonText(value: unknown, opts: CliOptions): string {
   return pyJsonDumps(toSnakeCaseKeys(value), opts.prettifyJson ? 2 : null);
 }
 
-/** Write `text` to stdout (parsedmarc's `print`). */
-export const stdout: { write: (text: string) => void } = {
-  write(text: string): void {
-    process.stdout.write(text);
+function ignoreStdoutError(): void {
+  // Reported by the write callback instead (see `stdout.write`).
+}
+
+/**
+ * Keep a write error on stdout (EPIPE when the reader of a pipe is gone,
+ * as with `tsdmarc ... | head -0`) from ending the process: the stream
+ * reports it as an `error` event, which crashes the process when nobody
+ * listens. Safe to call more than once.
+ */
+export function guardStdout(): void {
+  if (!process.stdout.listeners('error').includes(ignoreStdoutError)) {
+    process.stdout.on('error', ignoreStdoutError);
+  }
+}
+
+/**
+ * Write `text` to stdout (parsedmarc's `print`). Resolves once the text is
+ * written and rejects when the write fails, like `print` raising `OSError`.
+ */
+export const stdout: { write: (text: string) => Promise<void> | void } = {
+  write(text: string): Promise<void> {
+    guardStdout();
+    return new Promise((resolve, reject) => {
+      process.stdout.write(text, error => {
+        if (error) {
+          reject(error);
+        } else {
+          resolve();
+        }
+      });
+    });
   },
 };
 
@@ -463,15 +491,18 @@ export async function processReports(
 
   if (!opts.silent) {
     // A small report can expand past the longest string the runtime allows.
-    let text: string | null = null;
-    await attempt(context, 'JSON output', () => {
+    let text: string | undefined;
+    try {
       text = `${jsonText(reports, opts)}\n\n`;
-    });
-    if (text !== null) {
-      const output: string = text;
-      // A write that fails at once (a closed stdout) must not escape.
-      await attempt(context, 'Standard output exception', () => {
-        stdout.write(output);
+    } catch (error) {
+      context.logOutputError('JSON output', errorMessage(error));
+    }
+    if (text !== undefined) {
+      const output = text;
+      // A closed pipe is an output error, not the end of the run; the label
+      // is the one parsedmarc uses for a failed print.
+      await attempt(context, 'Standard output exception', async () => {
+        await stdout.write(output);
       });
     }
   }

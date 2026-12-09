@@ -6,6 +6,7 @@ import {
   DEFAULT_MAX_WORKER_HEAP_MB,
   ExpiringDict,
   IP_ADDRESS_CACHE,
+  newIpAddressCache,
   newSeenAggregateReportIds,
   parserConfigFromState,
   parserConfigToState,
@@ -218,6 +219,20 @@ describe('ExpiringDict', () => {
     cache.set('d', 4);
     expect(has('a')).toBe(false);
     expect(has('c')).toBe(true);
+  });
+
+  it('sizes the caches like parsedmarc', () => {
+    // parsedmarc lowered the seen-report cache from 100,000,000 entries,
+    // which let a flood of distinct report IDs grow it without bound.
+    expect(newSeenAggregateReportIds()).toMatchObject({
+      maxLen: 100_000,
+      maxAgeSeconds: 3600,
+    });
+    expect(SEEN_AGGREGATE_REPORT_IDS.maxLen).toBe(100_000);
+    expect(newIpAddressCache()).toMatchObject({
+      maxLen: 10_000,
+      maxAgeSeconds: 14_400,
+    });
   });
 
   it('rejects invalid limits', () => {
