@@ -127,7 +127,7 @@ pnpm fixtures       # regenerate fixtures/ with parsedmarc (needs .venv)
 2. The API is camelCase; output content is unchanged.
 3. Environment variables are `TSDMARC_*`, and `PARSEDMARC_*` is still accepted (`TSDMARC_*` wins).
 4. Mailbox connections expose `kind` instead of relying on `instanceof` checks across packages, and have `close()`.
-5. JSON output is equal in content to parsedmarc's, not byte-for-byte (non-ASCII is not `\u`-escaped). The JSON files of `appendJson()`/`saveOutput()` do match `json.dump(..., ensure_ascii=False, indent=2)` byte for byte, including existing entries (big ints, `1.0`, `NaN`).
+5. JSON output is equal in content to parsedmarc's, not byte-for-byte (non-ASCII is not `\u`-escaped). The JSON files of `appendJson()`/`saveOutput()` do match `json.dump(..., ensure_ascii=False, indent=2)` byte for byte, including existing entries (big ints, `1.0`, `NaN`). A new report's whole-valued Python floats are the exception: JS numbers don't keep the int/float distinction, so a failure sample's Received `delay` of `18362.0` is written as `18362` (the same value; CSV is unaffected).
 6. Kafka with a username/password uses TLS + SASL PLAIN as parsedmarc documents. parsedmarc sets `security_protocol="SSL"`, so kafka-python silently skips SASL and never authenticates.
 7. Kafka and PostgreSQL clients connect lazily; call `KafkaClient.create()` / `PostgreSQLClient.create()` (or `connect()`) to fail at startup like Python's constructors. The PostgreSQL client runs its transactions one at a time (they share one connection, like psycopg's).
 8. Splunk's `host` field uses `os.hostname()` (no synchronous FQDN lookup in JS). HTTP timeouts (Splunk, webhook) bound the whole request rather than each phase.
