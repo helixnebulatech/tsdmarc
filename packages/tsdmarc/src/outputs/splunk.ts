@@ -252,6 +252,9 @@ export class HECClient {
       return;
     }
 
+    // Logged before the events are built, as parsedmarc 11.3 does since it
+    // moved the SMTP TLS loop into its `try`.
+    this.#logSkippedVerification();
     const jsonLines: string[] = [];
     for (const report of reportList) {
       const data: JsonObject = { ...this.#commonData, sourcetype: 'smtp:tls' };
@@ -262,12 +265,21 @@ export class HECClient {
       data.event = snake(report);
       jsonLines.push(`${pyJsonDumps(data, HEC_JSON)}\n`);
     }
-    await this.#post(jsonLines);
+    await this.#post(jsonLines, { verificationLogged: true });
   }
 
-  async #post(jsonLines: string[]): Promise<void> {
+  #logSkippedVerification(): void {
     if (!this.verify) {
       logger.debug('Skipping certificate verification for Splunk HEC');
+    }
+  }
+
+  async #post(
+    jsonLines: string[],
+    { verificationLogged = false } = {},
+  ): Promise<void> {
+    if (!verificationLogged) {
+      this.#logSkippedVerification();
     }
     let response: unknown;
     try {
