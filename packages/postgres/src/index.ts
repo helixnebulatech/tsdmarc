@@ -356,10 +356,7 @@ export class PostgreSQLClient {
   /** Run `task` after every earlier connect/transaction/close has settled. */
   #exclusive<T>(task: () => Promise<T>): Promise<T> {
     const result = this.#lock.then(task);
-    this.#lock = result.then(
-      () => undefined,
-      () => undefined,
-    );
+    this.#lock = result.then(() => undefined).catch(() => undefined);
     return result;
   }
 

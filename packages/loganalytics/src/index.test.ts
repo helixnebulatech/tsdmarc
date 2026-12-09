@@ -641,10 +641,8 @@ describe('publishResults stream failures', () => {
         true,
         true,
       )
-      .then(
-        () => undefined,
-        (reason: unknown) => reason,
-      );
+      .then(() => undefined)
+      .catch((reason: unknown) => reason);
     return { error, streams };
   }
 

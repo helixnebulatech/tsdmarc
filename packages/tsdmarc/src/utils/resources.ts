@@ -48,9 +48,8 @@ let ipinfoLitePath: Promise<string | null> | null = null;
  * that optional package is not installed.
  */
 export function getBundledIpDbPath(): Promise<string | null> {
-  ipinfoLitePath ??= import('@tsdmarc/ipinfo-lite').then(
-    (module: { ipinfoLiteDbPath: string }) => module.ipinfoLiteDbPath,
-    () => null,
-  );
+  ipinfoLitePath ??= import('@tsdmarc/ipinfo-lite')
+    .then((module: { ipinfoLiteDbPath: string }) => module.ipinfoLiteDbPath)
+    .catch(() => null);
   return ipinfoLitePath;
 }

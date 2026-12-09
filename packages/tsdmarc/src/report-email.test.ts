@@ -849,12 +849,9 @@ describe('deeply nested MIME parts (RecursionError like Python)', () => {
       (text: string) =>
         parseReportFile(new TextEncoder().encode(text), unlimited),
     ]) {
-      const error = await parse(
-        failureReport(nested(STR_PART_MAX_NESTING + 1)),
-      ).then(
-        () => null,
-        (rejection: unknown) => rejection,
-      );
+      const error = await parse(failureReport(nested(STR_PART_MAX_NESTING + 1)))
+        .then(() => null)
+        .catch((rejection: unknown) => rejection);
       expect(error).toBeInstanceOf(ParserError);
       expect((error as Error).message).toBe(
         'Unable to parse message with subject "s": maximum recursion depth exceeded',

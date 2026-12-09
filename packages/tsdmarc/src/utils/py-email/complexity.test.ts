@@ -369,7 +369,9 @@ describe('address headers', () => {
     const field = `[${'(x'.repeat(480)}${'y'.repeat(4 * MIB)}${')'.repeat(480)}] <b@c>`;
     const start = process.cpuUsage();
     parse(field);
-    expect(cpuMsSince(start)).toBeLessThan(5000);
+    // About 2 s of CPU alone; process CPU time also counts GC threads, which
+    // grow under the full parallel run. A quadratic scan takes minutes.
+    expect(cpuMsSince(start)).toBeLessThan(10_000);
   });
 
   it('reports a defect per invalid address, however many', () => {

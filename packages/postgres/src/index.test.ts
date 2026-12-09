@@ -1626,6 +1626,9 @@ function rendered(error: unknown): string {
 }
 
 async function failure(promise: Promise<unknown>): Promise<PostgreSQLError> {
+  // Two-argument then(): the fulfilled handler's own throw must not be
+  // caught as the rejection under test.
+  // oxlint-disable-next-line promise/prefer-catch
   const error = await promise.then(
     () => {
       throw new Error('expected a rejection');

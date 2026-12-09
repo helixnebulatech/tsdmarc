@@ -879,22 +879,22 @@ export class IMAPClient {
     this.idleResponses = [];
     this.idling = true;
     this.idleEnded = false;
-    const session: Promise<void> = flow.idle().then(
-      () => {
+    const session: Promise<void> = flow
+      .idle()
+      .then(() => {
         // IDLE ended without idleDone() (e.g. the server closed it with a
         // tagged OK): the loop re-enters IDLE.
         this.idleEnded ||=
           this.idling && this.flow === flow && this.idleSession === session;
         return undefined;
-      },
-      (error: unknown) => {
+      })
+      .catch((error: unknown) => {
         if (this.flow !== flow) {
           return;
         }
         this.connectionError ??= toImapError(error);
         this.wakeIdleCheck?.();
-      },
-    );
+      });
     this.idleSession = session;
     await Promise.resolve();
   }

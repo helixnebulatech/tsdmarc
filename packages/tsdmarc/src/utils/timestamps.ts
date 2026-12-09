@@ -689,9 +689,13 @@ function assignHms(res: ParseResult, valueRepr: string, hms: number): void {
       res.minute = sixtiethsOfFraction(value);
     }
   } else if (hms === 1) {
-    [res.minute, res.second] = parseMinSec(value);
+    const [parsedMinute, parsedSecond] = parseMinSec(value);
+    res.minute = parsedMinute;
+    res.second = parsedSecond;
   } else if (hms === 2) {
-    [res.second, res.microsecond] = parseMs(valueRepr);
+    const [parsedSecond, parsedMicrosecond] = parseMs(valueRepr);
+    res.second = parsedSecond;
+    res.microsecond = parsedMicrosecond;
   }
 }
 
@@ -736,7 +740,9 @@ function parseNumericToken(
     } else {
       res.hour = pyInt(slice(0, 2));
       res.minute = pyInt(slice(2, 4));
-      [res.second, res.microsecond] = parseMs(slice(4));
+      const [parsedSecond, parsedMicrosecond] = parseMs(slice(4));
+      res.second = parsedSecond;
+      res.microsecond = parsedMicrosecond;
     }
   } else if (tokenLength === 8 || tokenLength === 12 || tokenLength === 14) {
     // YYYYMMDD[hhmm[ss]]
@@ -765,9 +771,13 @@ function parseNumericToken(
     // HH:MM[:SS[.ss]]
     res.hour = value.whole;
     value = toDecimal(tokens.get(index + 2));
-    [res.minute, res.second] = parseMinSec(value);
+    const [parsedMinute, parsedSecond] = parseMinSec(value);
+    res.minute = parsedMinute;
+    res.second = parsedSecond;
     if (index + 4 < length && tokens.get(index + 3) === ':') {
-      [res.second, res.microsecond] = parseMs(tokens.get(index + 4));
+      const [parsedSecond, parsedMicrosecond] = parseMs(tokens.get(index + 4));
+      res.second = parsedSecond;
+      res.microsecond = parsedMicrosecond;
       index += 2;
     }
     index += 2;
@@ -950,7 +960,10 @@ function parseTokens(input: string, currentYear: number): ParseResult | null {
       }
       index += 1;
     }
-    [res.year, res.month, res.day] = ymd.resolve();
+    const [parsedYear, parsedMonth, parsedDay] = ymd.resolve();
+    res.year = parsedYear;
+    res.month = parsedMonth;
+    res.day = parsedDay;
     res.centurySpecified = ymd.centurySpecified;
   } catch (error) {
     if (error instanceof TokenError || error instanceof RangeError) {
