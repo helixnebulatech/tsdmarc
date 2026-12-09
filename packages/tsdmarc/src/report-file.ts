@@ -141,7 +141,9 @@ function tooLarge(): ParserError {
 
 /**
  * Read a file up to `limit` bytes (`_read_up_to`): a file that grows after
- * its size was checked is still read no further than one byte past the cap.
+ * its size was checked is still read no further than `limit`. The first
+ * buffer is sized from the file (one byte more, to see growth), so a small
+ * report doesn't allocate the whole cap.
  */
 async function readFileUpTo(
   filePath: string,
@@ -149,17 +151,46 @@ async function readFileUpTo(
 ): Promise<Uint8Array> {
   const handle = await open(filePath, 'r');
   try {
-    const buffer = new Uint8Array(limit);
-    let size = 0;
-    while (size < limit) {
-      // oxlint-disable-next-line no-await-in-loop -- one read after another
-      const { bytesRead } = await handle.read(buffer, size, limit - size, null);
-      if (bytesRead === 0) {
+    const { size: fileSize } = await handle.stat();
+    const chunks: Uint8Array[] = [];
+    let total = 0;
+    let chunkSize = Math.min(limit, fileSize + 1);
+    while (total < limit) {
+      const chunk = new Uint8Array(Math.min(chunkSize, limit - total));
+      let filled = 0;
+      while (filled < chunk.length) {
+        // oxlint-disable-next-line no-await-in-loop -- one read after another
+        const { bytesRead } = await handle.read(
+          chunk,
+          filled,
+          chunk.length - filled,
+          null,
+        );
+        if (bytesRead === 0) {
+          break;
+        }
+        filled += bytesRead;
+      }
+      if (filled > 0) {
+        chunks.push(chunk.subarray(0, filled));
+        total += filled;
+      }
+      if (filled < chunk.length) {
         break;
       }
-      size += bytesRead;
+      // The file grew since stat(): keep reading in larger chunks.
+      chunkSize = Math.max(chunkSize, 64 * 1024);
     }
-    return buffer.subarray(0, size);
+    if (chunks.length === 1) {
+      return chunks[0] as Uint8Array;
+    }
+    const result = new Uint8Array(total);
+    let offset = 0;
+    for (const chunk of chunks) {
+      result.set(chunk, offset);
+      offset += chunk.length;
+    }
+    return result;
   } finally {
     await handle.close();
   }
